@@ -4,20 +4,20 @@
  * Usage:
  *   node --no-warnings ./test/run-tests.mjs
  */
+import { parseJson, realUserProfile, sandbox, uiCraftCli as UI_CRAFT_CLI } from './isolated-home.mjs';
+import { runV03RegressionSuite } from './v03-regression.test.mjs';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import { createRequire } from 'node:module';
-import os from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { performance } from 'node:perf_hooks';
 import { DatabaseSync } from 'node:sqlite';
 
 import {
   DATA_DIR,
-  DB_PATH,
-  HOOK_EVENTS_LOG,
   PLUGIN_DIR,
   ROOT_DIR,
   UI_DIR,
@@ -44,15 +44,6 @@ import {
 } from '../src/forensics/index.mjs';
 import { startServer } from '../src/server/server.mjs';
 
-const UI_CRAFT_CLI = path.join(
-  os.homedir(),
-  '.gemini',
-  'config',
-  'skills',
-  'ui-craft',
-  'scripts',
-  'ui-craft.mjs'
-);
 const FIXTURES_DIR = path.join(ROOT_DIR, 'test', 'fixtures');
 const QA_SHOTS_DIR = path.join(DATA_DIR, 'qa-shots');
 
@@ -164,7 +155,7 @@ await runCheck('security', 'Blocked credential basenames & OmniRoute column allo
   return `SAFE_CONNECTION_COLUMNS=[${SAFE_CONNECTION_COLUMNS.join(',')}]`;
 });
 
-await runCheck('security', 'Source code scan: zero credential file reads, zero Antigravity core edits, zero "Net Kâr"', () => {
+await runCheck('security', 'Source code scan: zero credential file reads, zero Antigravity core edits, zero "Net Kâr"', async () => {
   const dirs = ['src', 'plugins', 'bin', 'ui'].map((d) => path.join(ROOT_DIR, d));
   const files = dirs.flatMap((d) => walkCodeFiles(d));
   assert.ok(files.length >= 20, `Expected >=20 source files, got ${files.length}`);
@@ -176,7 +167,7 @@ await runCheck('security', 'Source code scan: zero credential file reads, zero A
   for (const file of files) {
     if (/\.(png|webp|jpg|jpeg|ico|woff2|sqlite|db)$/i.test(file)) continue;
     const rel = path.relative(ROOT_DIR, file);
-    const content = fs.readFileSync(file, 'utf8');
+    const content = await fs.promises.readFile(file, 'utf8');
     const lines = content.split(/\r?\n/);
 
     lines.forEach((line, i) => {
@@ -242,43 +233,6 @@ await runCheck('security', 'Plugin manifest, hooks.json & sidecar.json update-pr
   const skillMd = path.join(PLUGIN_DIR, 'skills', 'wiretok', 'SKILL.md');
   assert.equal(fs.existsSync(skillMd), true, 'Plugin SKILL.md must exist');
   return `Sidecar target verified -> ${path.relative(ROOT_DIR, resolvedServer)}`;
-});
-
-await runCheck('security', 'SQLite & JSONL data audit: zero stored tokens, keys, cookies, or forbidden terms', () => {
-  const secretRe =
-    /(?:Bearer\s+[A-Za-z0-9._~+/=-]{12,}|\bsk-(?:proj-|ant-|live-|or-)?[A-Za-z0-9_-]{16,}\b|\bya29\.[A-Za-z0-9_-]{16,}\b|\b1\/\/0[A-Za-z0-9_-]{16,}\b|\bAIza[0-9A-Za-z_-]{25,}\b|"access_token"\s*:\s*"[^"]+"|"refresh_token"\s*:\s*"[^"]+")/;
-
-  let scannedRows = 0;
-  if (fs.existsSync(DB_PATH)) {
-    const roDb = new DatabaseSync(DB_PATH, { readOnly: true });
-    try {
-      const tables = roDb
-        .prepare("SELECT name FROM sqlite_master WHERE type='table'")
-        .all()
-        .map((r) => r.name);
-      for (const tbl of tables) {
-        const rows = roDb.prepare(`SELECT * FROM "${tbl}"`).all();
-        scannedRows += rows.length;
-        for (const row of rows) {
-          const s = JSON.stringify(row);
-          const m = secretRe.exec(s);
-          assert.equal(m, null, `Secret pattern leaked in SQLite table ${tbl}: ${m?.[0]?.slice(0, 16)}`);
-          assert.equal(/net\s*k[aâ]r|net\s*profit/i.test(s), false, `Forbidden term in SQLite table ${tbl}`);
-        }
-      }
-    } finally {
-      roDb.close();
-    }
-  }
-
-  for (const jf of ['hook_events.jsonl', 'ingest_events.jsonl', 'forensics_captures.jsonl']) {
-    const p = path.join(DATA_DIR, jf);
-    if (fs.existsSync(p)) {
-      const raw = fs.readFileSync(p, 'utf8');
-      assert.equal(secretRe.exec(raw), null, `Secret pattern leaked in ${jf}`);
-    }
-  }
-  return `Audited ${scannedRows.toLocaleString('en-US')} SQLite rows + JSONL logs — 0 leaks`;
 });
 
 /* ========================================================================== */
@@ -414,13 +368,12 @@ console.log('\n[Suite 3] Lifecycle Hook Contract Verification');
 
 await runCheck('hooks', 'capture.mjs: SessionStart, PreInvocation, PostInvocation, Stop (fast, exit 0, exact JSON)', () => {
   const hookScript = path.join(PLUGIN_DIR, 'hooks', 'capture.mjs');
-  const hadLog = fs.existsSync(HOOK_EVENTS_LOG);
-  const logBackup = hadLog ? fs.readFileSync(HOOK_EVENTS_LOG) : null;
-
+  const hookTmpDir = fs.mkdtempSync(path.join(sandbox, 'capture-'));
+  const env = { ...process.env, WIRETOK_DATA_DIR: hookTmpDir };
   try {
     // Warm OS/Node binary cache once before timing
     spawnSync(process.execPath, ['--no-warnings', hookScript], {
-      cwd: PLUGIN_DIR,
+      cwd: PLUGIN_DIR, env,
       input: '{}',
       encoding: 'utf8',
     });
@@ -478,8 +431,8 @@ await runCheck('hooks', 'capture.mjs: SessionStart, PreInvocation, PostInvocatio
       for (let attempt = 0; attempt < 4; attempt++) {
         const t0 = performance.now();
         const r = spawnSync(process.execPath, ['--no-warnings', hookScript], {
-          cwd: PLUGIN_DIR,
-          input: JSON.stringify(c.payload),
+          cwd: PLUGIN_DIR, env,
+          input: JSON.stringify({ ...c.payload, access_token: 'private-hook-fixture' }),
           encoding: 'utf8',
         });
         const elapsed = performance.now() - t0;
@@ -498,7 +451,7 @@ await runCheck('hooks', 'capture.mjs: SessionStart, PreInvocation, PostInvocatio
 
     // Malformed JSON resilience check
     const badRes = spawnSync(process.execPath, ['--no-warnings', hookScript], {
-      cwd: PLUGIN_DIR,
+      cwd: PLUGIN_DIR, env,
       input: '{malformed-json',
       encoding: 'utf8',
     });
@@ -507,20 +460,20 @@ await runCheck('hooks', 'capture.mjs: SessionStart, PreInvocation, PostInvocatio
 
     // Verify appended hook_events.jsonl records contain zero secrets
     const lines = fs
-      .readFileSync(HOOK_EVENTS_LOG, 'utf8')
+      .readFileSync(path.join(hookTmpDir, 'hook_events.jsonl'), 'utf8')
       .trim()
       .split('\n')
       .filter((l) => l.includes('wt-test-conv'))
-      .map((l) => JSON.parse(l));
+      .map((l) => parseJson(l, 'hook_events line'));
     assert.ok(lines.length >= 3, 'Expected hook events appended to JSONL');
     for (const rec of lines) {
       assert.equal('access_token' in rec || 'refresh_token' in rec, false);
+      assert.equal(JSON.stringify(rec).includes('private-hook-fixture'), false);
     }
 
     return `${timings.join(', ')}, Stop={"decision":"allow"}`;
   } finally {
-    if (hadLog && logBackup !== null) fs.writeFileSync(HOOK_EVENTS_LOG, logBackup);
-    else if (!hadLog && fs.existsSync(HOOK_EVENTS_LOG)) fs.unlinkSync(HOOK_EVENTS_LOG);
+    fs.rmSync(hookTmpDir, { recursive: true, force: true });
   }
 });
 
@@ -560,17 +513,14 @@ await runCheck('db-pricing', 'Pricing & Cost Engine: cache savings, subscription
   return 'api_list=$0.80, cache_savings=$1.80, sub_billed=$0, multiplier=20x';
 });
 
-const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wiretok-test-'));
+const tmpDir = fs.mkdtempSync(path.join(sandbox, 'legacy-'));
 const tmpDbPath = path.join(tmpDir, 'wt_test.sqlite');
 
 try {
   await runCheck('collectors-server', 'Live Collector Sync + Full Server REST/SSE + CLI E2E', async () => {
-    // Seed temp DB from real local collectors (read-only on external sources); on bare CI runners seed synthetic OpenCode fixture
     const db = openDatabase(tmpDbPath, { freshInstance: true });
-    let syncRes = await runSyncAll(db);
-    assert.equal(Array.isArray(syncRes.errors), true);
-    let totalSynced = Object.values(syncRes.syncedCounts || {}).reduce((a, b) => a + Number(b || 0), 0);
-    if (totalSynced === 0) {
+    let totalSynced;
+    try {
       const ciOcPath = path.join(tmpDir, 'ci_opencode.db');
       const ciOc = new DatabaseSync(ciOcPath);
       ciOc.exec(`
@@ -588,20 +538,24 @@ try {
       );
       ciOc.prepare('INSERT INTO part VALUES (?, ?, ?)').run('p1', 'msg_ci_1', JSON.stringify({ type: 'reasoning', time: { start: 1794900000400, end: 1794900001400 } }));
       ciOc.prepare('INSERT INTO part VALUES (?, ?, ?)').run('p2', 'msg_ci_1', JSON.stringify({ type: 'text', time: { start: 1794900001400, end: 1794900002400 } }));
+      ciOc.prepare('INSERT INTO message VALUES (?, ?, ?, ?, ?)').run(
+        'msg_ci_2', 'ses_ci_1', 1794900010000, 1794900012000,
+        JSON.stringify({ role: 'assistant', modelID: 'gpt-6.1-sol',
+          tokens: { input: 100, output: 10 }, time: { created: 1794900010000, completed: 1794900012000 } })
+      );
       ciOc.close();
-      syncRes = await runSyncAll(db, { sources: ['opencode'], opencodeDb: ciOcPath });
-      totalSynced = Object.values(syncRes.syncedCounts || {}).reduce((a, b) => a + Number(b || 0), 0);
+      const opts = { sources: ['opencode'], opencodeDb: ciOcPath, useRustScanner: false };
+      const first = await runSyncAll(db, opts);
+      assert.deepEqual(first.errors, []);
+      totalSynced = first.syncedCounts.opencode;
+      assert.equal(totalSynced, 2);
+      const second = await runSyncAll(db, opts);
+      assert.deepEqual(second.errors, []);
+      assert.equal(second.syncedCounts.opencode, 0);
+      assert.equal(db.prepare('SELECT COUNT(*) AS n FROM requests').get().n, 2);
+    } finally {
+      closeDatabase(db, tmpDbPath);
     }
-    assert.ok(totalSynced > 0, `Expected >0 synced requests, got ${totalSynced}`);
-
-    // Second incremental sync must produce zero duplicate dedup_keys (note: the active
-    // Antigravity turn running this test may emit 0-2 genuine new transcript steps mid-run).
-    const syncRes2 = await runSyncAll(db, { sources: ['claude-code', 'codex'] });
-    const totalSynced2 = Object.values(syncRes2.syncedCounts || {}).reduce((a, b) => a + Number(b || 0), 0);
-    assert.equal(totalSynced2, 0, `Expected 0 duplicate inserts on 2nd static-source sync, got ${totalSynced2}`);
-    const dupRow = db.prepare('SELECT COUNT(*) AS c FROM (SELECT dedup_key FROM requests GROUP BY dedup_key HAVING COUNT(*) > 1)').get();
-    assert.equal(Number(dupRow?.c || 0), 0, 'Expected 0 duplicate dedup_key rows in SQLite');
-    closeDatabase(db, tmpDbPath);
 
     // Start mock upstream for /api/forensics/probe
     const sseFixture = await fs.promises.readFile(path.join(FIXTURES_DIR, 'sample_gpt6_astra_responses.sse'), 'utf8');
@@ -629,7 +583,7 @@ try {
       // 1. /api/health
       const health = await (await localFetch(`${base}/api/health`)).json();
       assert.equal(health.ok, true);
-      assert.equal(health.version, '0.2.0');
+      assert.equal(health.version, '0.3.0');
 
       // 2. /api/overview (era=all & era=live)
       const ovAll = await (await localFetch(`${base}/api/overview?era=all`)).json();
@@ -642,9 +596,8 @@ try {
         await localFetch(`${base}/api/requests?era=all&limit=10&sort=api_list_cost_usd&dir=desc`)
       ).json();
       assert.ok(reqs.rows.length > 0 && reqs.total >= totalSynced);
-      if (reqs.rows.length >= 2) {
-        assert.ok(reqs.rows[0].api_list_cost_usd >= reqs.rows[1].api_list_cost_usd);
-      }
+      assert.deepEqual(reqs.rows.map(r => r.dedup_key), ['opencode:msg_ci_1', 'opencode:msg_ci_2']);
+      assert.ok(reqs.rows[0].api_list_cost_usd > reqs.rows[1].api_list_cost_usd);
 
       // 4. /api/sessions, /api/swarm-trees, /api/context-live
       const sess = await (await localFetch(`${base}/api/sessions?era=all&limit=10`)).json();
@@ -733,7 +686,7 @@ try {
 
       const expJsonRes = await localFetch(`${base}/api/export?era=all&format=json&limit=20`);
       assert.equal(expJsonRes.status, 200);
-      const expJson = JSON.parse(await expJsonRes.text());
+      const expJson = parseJson(await expJsonRes.text(), '/api/export json');
       assert.ok(expJson);
 
       // 10. /api/events SSE stream
@@ -803,6 +756,40 @@ try {
     }
 
     return `Synced ${totalSynced.toLocaleString('en-US')} requests (0 dup on re-run), all REST/SSE/CLI endpoints 200 OK`;
+  });
+
+  await runCheck('security', 'SQLite & JSONL data audit: zero stored tokens, keys, cookies, or forbidden terms', () => {
+    const secretRe =
+      /(?:Bearer\s+[A-Za-z0-9._~+/=-]{12,}|\bsk-(?:proj-|ant-|live-|or-)?[A-Za-z0-9_-]{16,}\b|\bya29\.[A-Za-z0-9_-]{16,}\b|\b1\/\/0[A-Za-z0-9_-]{16,}\b|\bAIza[0-9A-Za-z_-]{25,}\b|"access_token"\s*:\s*"[^"]+"|"refresh_token"\s*:\s*"[^"]+")/;
+
+    let scannedRows = 0;
+    {
+      const roDb = new DatabaseSync(tmpDbPath, { readOnly: true });
+      try {
+        const tables = roDb
+          .prepare("SELECT name FROM sqlite_master WHERE type='table'")
+          .all()
+          .map((r) => r.name);
+        for (const tbl of tables) {
+          const rows = roDb.prepare(`SELECT * FROM "${tbl}"`).all();
+          scannedRows += rows.length;
+          for (const row of rows) {
+            const s = JSON.stringify(row);
+            const m = secretRe.exec(s);
+            assert.equal(m, null, `Secret pattern leaked in SQLite table ${tbl}: ${m?.[0]?.slice(0, 16)}`);
+            assert.equal(/net\s*k[aâ]r|net\s*profit/i.test(s), false, `Forbidden term in SQLite table ${tbl}`);
+          }
+        }
+      } finally {
+        roDb.close();
+      }
+    }
+
+    assert.ok(scannedRows > 0);
+    const ingest = fs.readFileSync(path.join(tmpDir, 'ingest_events.jsonl'), 'utf8');
+    assert.match(ingest, /wt:ingest:1/);
+    assert.equal(secretRe.exec(ingest), null, 'Secret pattern leaked in ingest log');
+    return `Audited ${scannedRows.toLocaleString('en-US')} SQLite rows + JSONL logs — 0 leaks`;
   });
 
   await runCheck('v0.2-core', 'v0.2 OpenCode Dual-Schema (v1+v2+compaction), TTFT/TPOT timing, defaults & 371-day heatmap', async () => {
@@ -915,36 +902,26 @@ try {
     const base = `http://127.0.0.1:${srv.ports[0]}`;
     const localFetch = (u, init) => fetch(assertLocalhostUrl(u), { signal: AbortSignal.timeout(8000), ...init });
     try {
-      const hudRes = await localFetch(`${base}/?view=hud`);
+      const hudRes = await localFetch(`${base}/hud`);
       assert.equal(hudRes.status, 200);
-      assert.ok((await hudRes.text()).includes('hud-root'));
+      assert.ok((await hudRes.text()).includes('hud-stage'));
 
       const manifestRes = await localFetch(`${base}/site.webmanifest`);
       assert.equal(manifestRes.status, 200);
-      const manifest = JSON.parse(await manifestRes.text());
+      const manifest = parseJson(await manifestRes.text(), 'site.webmanifest');
       assert.equal(manifest.short_name, 'Wiretok');
 
       const swRes = await localFetch(`${base}/sw.js`);
       assert.equal(swRes.status, 200);
       assert.ok((await swRes.text()).includes('/api/'));
 
-      const i18nRes = await localFetch(`${base}/i18n.js`);
-      assert.equal(i18nRes.status, 200);
-      assert.ok((await i18nRes.text()).includes("defaultLang: 'en'"));
 
       // recentLimit parameter + sessionId request filtering
       const ovLimit3 = await (await localFetch(`${base}/api/overview?era=all&recentLimit=3`)).json();
       assert.ok(Array.isArray(ovLimit3.recentSessions) && ovLimit3.recentSessions.length <= 3, 'recentLimit=3 must cap recentSessions');
-      const sampleSess = ovLimit3.activeSessions?.[0] || ovLimit3.recentSessions?.[0];
-      if (sampleSess?.session_id) {
-        const sessReqs = await (
-          await localFetch(`${base}/api/requests?era=all&limit=20&sessionId=${encodeURIComponent(sampleSess.session_id)}`)
-        ).json();
-        assert.ok(Array.isArray(sessReqs.rows));
-        for (const r of sessReqs.rows) {
-          assert.equal(r.session_id, sampleSess.session_id, 'sessionId filter must return only rows for that session');
-        }
-      }
+      assert.ok(ovLimit3.recentSessions.length > 0);
+      const sessReqs = await (await localFetch(`${base}/api/requests?era=all&sessionId=ses_ci_1`)).json();
+      assert.deepEqual(sessReqs.rows.map(r => r.session_id), ['ses_ci_1', 'ses_ci_1']);
 
       // SSRF block on 169.254.169.254 metadata
       const ssrfRes = await localFetch(`${base}/api/forensics/probe`, {
@@ -1009,14 +986,14 @@ try {
         encoding: 'utf8',
       });
       assert.equal(r.status, 0, `ui-craft audit --strict failed (exit ${r.status}): ${r.stdout}`);
-      const parsed = JSON.parse(r.stdout);
+      const parsed = parseJson(r.stdout, 'ui-craft audit output');
       assert.equal(parsed.passed, true);
       assert.equal(parsed.errorCount, 0);
       assert.equal(parsed.warningCount, 0);
       return `passed=true, files=${parsed.fileCount}, errors=0, warnings=0`;
     });
 
-    await runCheck('ui-craft', 'Phase 5: Multi-viewport dom-check (375..2560x1600), i18n, Density Auto/Manual & Clickable Recent Sessions', async () => {
+    await runCheck('ui-craft', 'Multi-viewport DOM audit (375..2560x1600)', async () => {
       const srv = await startServer({
         port: 0,
         dbPath: tmpDbPath,
@@ -1028,34 +1005,46 @@ try {
 
       try {
         fs.mkdirSync(QA_SHOTS_DIR, { recursive: true });
-        const r = await spawnAsync(process.execPath, [
-          UI_CRAFT_CLI,
-          'dom-check',
-          `${base}/?era=all&wizard=0#overview`,
-          '--screenshots',
-          QA_SHOTS_DIR,
-          '--viewports',
-          '375x812,768x1024,1440x900,1920x1200,2560x1600',
-          '--json',
-        ]);
-        assert.equal(r.status, 0, `dom-check exited with ${r.status}: ${r.stdout || r.stderr}`);
-        const report = JSON.parse(r.stdout);
-        assert.equal(report.passed, true, 'dom-check report.passed must be true');
-
+        // Use the CLI's audit function directly: its CDP fallback keeps the CLI process alive
+        // even after it has produced the completed report and closed its test contexts.
+        const audit = path.join(path.dirname(UI_CRAFT_CLI), 'lib', 'dom-check.mjs');
+        const { runDomCheck } = await import(pathToFileURL(audit).href);
+        const prevUserProfile = process.env.USERPROFILE;
+        if (realUserProfile) process.env.USERPROFILE = realUserProfile;
+        let report;
+        try {
+          report = await runDomCheck(base + '/#/overview', {
+            screenshots: QA_SHOTS_DIR, viewports: '375x812,768x1024,1440x900,1920x1200,2560x1600',
+          });
+        } finally {
+          process.env.USERPROFILE = prevUserProfile;
+        }
+        assert.equal(report.viewports.length, 5);
         for (const vp of report.viewports) {
-          assert.equal(vp.passed, true, `Viewport ${vp.viewport} failed`);
           assert.equal(vp.horizontalOverflow, false, `Horizontal overflow at ${vp.viewport}`);
           assert.equal(vp.consoleErrors.length, 0, `Console errors at ${vp.viewport}: ${JSON.stringify(vp.consoleErrors)}`);
           assert.equal(vp.networkErrors.length, 0, `Network/404 errors at ${vp.viewport}: ${JSON.stringify(vp.networkErrors)}`);
           assert.equal(vp.overlappingInteractive.length, 0, `Overlaps at ${vp.viewport}`);
-          assert.equal(vp.tapTargetErrors.length, 0, `Tap target errors at ${vp.viewport}`);
-          assert.equal(vp.axeViolations.length, 0, `Axe a11y violations at ${vp.viewport}`);
+          assert.equal(vp.tapTargetErrors.length, 0, `Tap target errors at ${vp.viewport}: ${JSON.stringify(vp.tapTargetErrors)}`);
+          assert.deepEqual(vp.axeViolations, [], `Axe a11y violations at ${vp.viewport}`);
+          assert.equal(vp.passed, true, JSON.stringify(vp));
         }
 
+        assert.equal(report.passed, true);
+      } finally {
+        await srv.close();
+      }
+    });
+
+    await runCheck('ui-craft', 'Dashboard navigation, session selection, i18n and density', async () => {
+      const srv = await startServer({ port: 0, dbPath: tmpDbPath, enableSyncLoop: false, quiet: true });
+      const base = `http://127.0.0.1:${srv.ports[0]}`;
+      try {
         const uiCraftPkg = path.resolve(path.dirname(UI_CRAFT_CLI), '..', 'package.json');
         const uiCraftReq = createRequire(uiCraftPkg);
         const { chromium } = uiCraftReq('playwright-core');
         const chromeCandidates = [
+          chromium.executablePath(),
           'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
           'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
           process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, 'Google\\Chrome\\Application\\chrome.exe') : '',
@@ -1069,135 +1058,63 @@ try {
 
         const browser = await chromium.launch({ headless: true, executablePath });
         try {
-          // Check A: #forensics at 375x812 — #seg-mode buttons must NOT overflow their button box
-          const pageMobile = await browser.newPage({ viewport: { width: 375, height: 812 } });
-          await pageMobile.goto(`${base}/?wizard=0#forensics`, { waitUntil: 'networkidle' });
-          const segOverflow = await pageMobile.evaluate(() => {
-            const btns = [...document.querySelectorAll('#seg-mode button')];
-            return btns
-              .map((b) => ({
-                text: b.textContent.trim(),
-                clientWidth: b.clientWidth,
-                scrollWidth: b.scrollWidth,
-              }))
-              .filter((x) => x.scrollWidth > x.clientWidth + 2);
-          });
-          assert.deepEqual(
-            segOverflow,
-            [],
-            `375x812 #seg-mode button text bleeds outside button bounds: ${JSON.stringify(segOverflow)}`
-          );
-          await pageMobile.close();
+          const mobile = await browser.newPage({ viewport: { width: 375, height: 812 } });
+          await mobile.goto(`${base}/#/forensics`, { waitUntil: 'domcontentloaded' });
+          const modes = mobile.getByTestId('seg-lab-mode').getByRole('button');
+          await modes.first().waitFor();
+          assert.ok(await modes.count() >= 2, 'Expected a choice of forensic modes');
+          assert.deepEqual(await modes.evaluateAll(buttons => buttons
+            .filter(b => b.scrollWidth > b.clientWidth + 2).map(b => b.textContent)), []);
+          await mobile.close();
 
-          // Check B: 1920x1200 (Auto -> compact) + EN default + TR switch + Clickable Recent Sessions + KPI geometry
-          const page1920 = await browser.newPage({ viewport: { width: 1920, height: 1200 } });
-          await page1920.goto(`${base}/?era=all&wizard=0#overview`, { waitUntil: 'networkidle' });
-          const initMeta = await page1920.evaluate(() => ({
-            lang: document.documentElement.lang,
-            density: document.documentElement.dataset.density,
-            titleText: document.getElementById('ctx-title')?.textContent?.trim(),
-          }));
-          assert.equal(initMeta.lang, 'en', 'Default UI language must be English (en)');
-          assert.equal(initMeta.density, 'compact', 'Auto density at 1920x1200 must resolve to compact');
-          assert.ok(initMeta.titleText.includes('Active Context Pressure'), `Expected English ctx title, got ${initMeta.titleText}`);
+          const page = await browser.newPage({ locale: 'en-US', viewport: { width: 1920, height: 1200 } });
+          await page.goto(`${base}/#/overview`, { waitUntil: 'domcontentloaded' });
+          const heading = page.getByRole('heading', { level: 1 });
+          await page.getByRole('heading', { name: 'Overview', exact: true }).waitFor();
+          const html = page.locator('html');
+          assert.equal(await html.getAttribute('lang'), 'en');
+          assert.equal(await html.getAttribute('data-density'), 'compact');
+          await page.getByRole('button', { name: 'TR', exact: true }).click();
+          await page.getByRole('heading', { name: 'Genel Bakış', exact: true }).waitFor();
+          assert.equal(await html.getAttribute('lang'), 'tr');
+          await page.getByRole('button', { name: 'EN', exact: true }).click();
+          assert.equal(await heading.textContent(), 'Overview');
 
-          // Toggle to TR and back to EN
-          await page1920.click('#seg-lang button[data-lang="tr"]');
-          const trLang = await page1920.evaluate(() => ({
-            lang: document.documentElement.lang,
-            titleText: document.getElementById('ctx-title')?.textContent?.trim(),
-          }));
-          assert.equal(trLang.lang, 'tr');
-          assert.ok(trLang.titleText.includes('Aktif Bağlam Baskısı'));
-          await page1920.click('#seg-lang button[data-lang="en"]');
+          const sessionButtons = page.getByTestId('sessions-rail').locator('li button');
+          await sessionButtons.first().click();
+          assert.equal(await sessionButtons.first().getAttribute('aria-pressed'), 'true');
+          assert.deepEqual(await sessionButtons.evaluateAll(buttons => buttons.filter(b =>
+            b.querySelector('.session-main').getBoundingClientRect().right >
+            b.querySelector('.session-pct').getBoundingClientRect().left + 1
+          ).map(b => b.title)), []);
+          const kpis = page.getByTestId('kpi-row').locator('.kpi-value');
+          assert.ok(await kpis.count() > 0);
+          assert.deepEqual(await kpis.evaluateAll(values => values.filter(el =>
+            el.getBoundingClientRect().height > parseFloat(getComputedStyle(el).lineHeight) * 1.55
+          ).map(el => el.textContent)), []);
+          await page.getByRole('button', { name: 'View Requests' }).click();
+          const chip = page.getByTestId('req-session-chip');
+          await chip.waitFor();
+          assert.equal(await chip.getAttribute('title'), 'ses_ci_1');
+          await page.getByTestId('req-session-clear').click();
+          await chip.waitFor({ state: 'detached' });
 
-          // Manual density override Normal -> Auto
-          await page1920.click('#seg-density button[data-density="normal"]');
-          assert.equal(await page1920.evaluate(() => document.documentElement.dataset.density), 'normal');
-          await page1920.click('#seg-density button[data-density="auto"]');
-          assert.equal(await page1920.evaluate(() => document.documentElement.dataset.density), 'compact');
+          await page.getByTestId('nav-models').click();
+          const search = page.getByRole('main').getByRole('searchbox');
+          await search.fill('gpt-6-astra');
+          const modelRows = page.getByRole('main').locator('table tbody tr');
+          await page.waitForFunction(() => document.querySelectorAll('main table tbody tr').length === 1);
+          assert.equal(await modelRows.first().getByTitle('gpt-6-astra', { exact: true }).count(), 1);
 
-          // Expand Recent Sessions, verify non-overlapping ellipsis & clickable tracking -> View Requests
-          const hasRecentBtn = await page1920.evaluate(() => {
-            const b = document.getElementById('btn-recent-sessions');
-            return Boolean(b && !b.hidden);
-          });
-          if (hasRecentBtn) {
-            await page1920.click('#btn-recent-sessions');
-            const recentOverlap = await page1920.evaluate(() => {
-              const items = [...document.querySelectorAll('.ctx-recent-item')];
-              return items
-                .map((it) => {
-                  const main = it.querySelector('.ctx-recent-main')?.getBoundingClientRect();
-                  const stat = it.querySelector('.ctx-recent-stat')?.getBoundingClientRect();
-                  if (!main || !stat) return null;
-                  return { overlap: main.right > stat.left + 1, mainRight: main.right, statLeft: stat.left };
-                })
-                .filter((x) => x && x.overlap);
-            });
-            assert.deepEqual(recentOverlap, [], `Recent session text overlapped stat metrics: ${JSON.stringify(recentOverlap)}`);
-
-            const firstRecent = page1920.locator('.ctx-recent-item').first();
-            if ((await firstRecent.count()) > 0) {
-              await firstRecent.click();
-              const tracked = await page1920.evaluate(() => ({
-                hasLiveBody: Boolean(document.querySelector('#ctx-body [data-ctx-live="1"]')),
-                hasViewReqs: Boolean(document.querySelector('#ctx-body [data-ref="view-reqs"]')),
-              }));
-              assert.equal(tracked.hasLiveBody, true, 'Clicking a recent session must render its telemetry in #ctx-body');
-              assert.equal(tracked.hasViewReqs, true, 'Tracked session must expose View Requests action');
-              await page1920.click('#ctx-body [data-ref="view-reqs"]');
-              await page1920.waitForSelector('#panel-requests:not([hidden])');
-              const hasSessChip = await page1920.evaluate(() =>
-                Boolean(document.querySelector('#active-chips [data-filter="sessionId"]'))
-              );
-              assert.equal(hasSessChip, true, 'Clicking View Requests must apply removable Session filter chip');
-              await page1920.click('#active-chips [data-filter="sessionId"]');
-              await page1920.click('#tab-overview');
-            }
-          }
-
-          const wrappedKpis = await page1920.evaluate(() => {
-            const vals = [...document.querySelectorAll('.kpi .kpi-value')];
-            return vals
-              .map((el) => {
-                const cs = getComputedStyle(el);
-                const lh = parseFloat(cs.lineHeight) || parseFloat(cs.fontSize) * 1.25;
-                return {
-                  text: el.textContent.trim(),
-                  height: Math.round(el.getBoundingClientRect().height * 10) / 10,
-                  lineHeight: Math.round(lh * 10) / 10,
-                };
-              })
-              .filter((x) => x.height > x.lineHeight * 1.55);
-          });
-          assert.deepEqual(
-            wrappedKpis,
-            [],
-            `1920x1200 .kpi-value wraps mid-number onto multiple lines: ${JSON.stringify(wrappedKpis)}`
-          );
-
-          // Check C: /#models — #model-table must be bounded or paginated
-          await page1920.goto(`${base}/?wizard=0#models`, { waitUntil: 'networkidle' });
-          const modelTableHeight = await page1920.evaluate(() => {
-            const el = document.getElementById('model-table');
-            return el ? el.getBoundingClientRect().height : 0;
-          });
-          assert.ok(
-            modelTableHeight > 0 && modelTableHeight <= 1400,
-            `#model-table is unbounded (${Math.round(modelTableHeight)}px tall), burying Integrations & Export cards`
-          );
-          await page1920.close();
-
-          // Check D: 2560x1600 (Auto -> normal)
-          const page2560 = await browser.newPage({ viewport: { width: 2560, height: 1600 } });
-          await page2560.goto(`${base}/?era=all&wizard=0#overview`, { waitUntil: 'networkidle' });
-          assert.equal(
-            await page2560.evaluate(() => document.documentElement.dataset.density),
-            'normal',
-            'Auto density at 2560x1600 must resolve to normal'
-          );
-          await page2560.close();
+          await page.goto(`${base}/#/settings?tab=appearance`, { waitUntil: 'domcontentloaded' });
+          const density = page.getByTestId('seg-set-density');
+          await density.getByRole('button', { name: 'Normal', exact: true }).click();
+          assert.equal(await html.getAttribute('data-density'), 'normal');
+          await density.getByRole('button', { name: 'Auto', exact: true }).click();
+          assert.equal(await html.getAttribute('data-density'), 'compact');
+          await page.setViewportSize({ width: 2560, height: 1600 });
+          await page.waitForFunction(() => document.documentElement.dataset.density === 'normal');
+          await page.close();
         } finally {
           await browser.close();
         }
@@ -1205,17 +1122,17 @@ try {
         await srv.close();
       }
 
-      return '375..2560x1600 dom-check, EN/TR i18n, Auto/Manual density & clickable ellipsized sessions PASS';
+      return 'Verified EN/TR, responsive density, filtered requests and model search';
     });
   } else {
     console.log('  [SKIP] Local ui-craft CLI absent (CI runner); skipping Playwright browser checks.');
   }
+
+  console.log('\n[Suite 6] v0.3 regressions');
+  await runV03RegressionSuite((name, fn) => runCheck('v0.3', name, fn));
+
 } finally {
-  try {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
-  } catch {
-    // ignore Windows WAL lock cleanup race
-  }
+  fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5 });
 }
 
 console.log('\n======================================================================');
@@ -1224,6 +1141,4 @@ console.log(
 );
 console.log('======================================================================');
 
-if (failedCount > 0) {
-  process.exit(1);
-}
+process.exit(failedCount ? 1 : 0);
