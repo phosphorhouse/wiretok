@@ -1,4 +1,5 @@
 {
+  "version": "0.3.0",
   "command": "node",
   "args": [
     "--no-warnings",
@@ -7,7 +8,7 @@
   ],
   "restart_policy": "always",
   "display_name": "Wiretok",
-  "description": "Update-proof context, token, cache, per-request cost & SSE forensics tracker",
+  "description": "Update-proof context pressure, token, cache, quota, per-request cost, and SSE forensics tracker",
   "has_web_ui": true,
   "agent_permissions": {
     "allows_user_interactions": false

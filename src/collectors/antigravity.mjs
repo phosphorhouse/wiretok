@@ -13,11 +13,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {
-  getLocalSourcePaths,
   HOOK_EVENTS_LOG,
   SEED_MODELS,
 } from '../contracts.mjs';
 import {
+  ANTIGRAVITY_DEFAULT_CONTEXT_WINDOW,
+  computeSpeedMetrics,
   debugLog,
   emptyResult,
   exists,
@@ -26,10 +27,12 @@ import {
   getMeta,
   hasTable,
   knownModelSet,
+  makeDedupSig,
   num,
   openReadOnly,
   parseJsonSafe,
   readJsonlIncremental,
+  resolveLocalPaths,
   resolveModel,
   statSafe,
   tableColumns,
@@ -371,13 +374,31 @@ function peekNextStepCreatedMs(lines, startIdx) {
   return null;
 }
 
+function calibratedAntigravityWindow(observedPeak, rootMedianPeak) {
+  const peak = num(observedPeak) || num(rootMedianPeak);
+  if (peak > 560000) {
+    return peak <= 1048576 ? 1048576 : Math.ceil(peak / 65536) * 65536;
+  }
+  if (peak >= 480000 && peak <= 560000) {
+    return ANTIGRAVITY_DEFAULT_CONTEXT_WINDOW;
+  }
+  return ANTIGRAVITY_DEFAULT_CONTEXT_WINDOW;
+}
+
+function medianOf(nums) {
+  if (!nums.length) return 0;
+  const sorted = [...nums].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 === 1 ? sorted[mid] : Math.round((sorted[mid - 1] + sorted[mid]) / 2);
+}
+
 /**
  * @param {import('node:sqlite').DatabaseSync|null} db  wiretok DB (for cursors / milestone / known models); may be null for dry runs
- * @param {{milestoneAt?:string, roots?:string[], antigravityRoots?:Array<{tool:string, dir:string}>, useGeminiCliEmail?:boolean, limitConversations?:number, hookFile?:string}} [opts]
+ * @param {{milestoneAt?:string, roots?:string[], antigravityRoots?:Array<{tool:string, dir:string}>, useGeminiCliEmail?:boolean, limitConversations?:number, hookFile?:string, customPaths?:object}} [opts]
  */
 export function collectAntigravity(db, opts = {}) {
   const res = emptyResult('antigravity');
-  const paths = getLocalSourcePaths();
+  const paths = resolveLocalPaths(opts.customPaths);
   const baseRoots = Array.isArray(opts.antigravityRoots)
     ? opts.antigravityRoots
     : [
@@ -413,9 +434,10 @@ export function collectAntigravity(db, opts = {}) {
     const acctDef = defaultAccountMeta(root.tool);
     try {
       const summaries = loadSummaries(root.dir);
+      const sessionStateMap = new Map();
       // Emit sessionStates for ALL conversations in summaries so live status flags refresh on every sync
       for (const [convId, s] of summaries.entries()) {
-        res.sessionStates.push({
+        const entry = {
           session_id: convId,
           source_tool: root.tool,
           run_status: s.run_status || '',
@@ -428,13 +450,16 @@ export function collectAntigravity(db, opts = {}) {
           parent_session_id: s.parent || null,
           agent_name: s.agent_name || null,
           group_id: s.group_id || null,
-        });
+        };
+        sessionStateMap.set(convId, entry);
+        res.sessionStates.push(entry);
       }
 
       const members = loadSwarmMembers(root.dir);
       const loadedMembers = members;
       const convs = listConversationDirs(root.dir);
       const finalModel = new Map();
+      const observedPeaks = [];
       const startIdx = res.events.length;
 
       for (const conv of convs) {
@@ -448,20 +473,23 @@ export function collectAntigravity(db, opts = {}) {
           if (!r) continue;
           const state = r.reset ? {} : { ...(cur.extra || {}) };
           if (state.model) finalModel.set(conv.id, { model_id: state.model, effort: state.effort, raw: state.raw_model });
+          if (num(state.observed_compaction_peak) > 0) observedPeaks.push(num(state.observed_compaction_peak));
           if (!r.lines.length && !r.reset) continue;
           counts.filesChanged++;
           const sum = summaries.get(conv.id) || {};
           const member = members.get(conv.id) || null;
           const stamps = stampsAll.get(conv.id) || null;
+          let checkpointTouched = false;
 
           for (let li = 0; li < r.lines.length; li++) {
             const ln = r.lines[li];
             const t = ln.text;
             if (!t) continue;
             const hasPlanner = t.includes('"PLANNER_RESPONSE"');
+            const hasCheckpoint = t.includes('"CHECKPOINT"');
             const hasTrigger = t.includes('"USER_INPUT"') || t.includes('"TOOL_RESPONSE"');
             const hasSetting = t.includes('Model Selection');
-            if (!hasPlanner && !hasTrigger && !hasSetting) continue;
+            if (!hasPlanner && !hasCheckpoint && !hasTrigger && !hasSetting) continue;
             const o = parseJsonSafe(t);
             if (!o) continue;
 
@@ -469,6 +497,9 @@ export function collectAntigravity(db, opts = {}) {
               const trigIso = toIso(o.created_at);
               const trigMs = trigIso ? Date.parse(trigIso) : 0;
               if (trigMs) state.lastTriggerMs = trigMs;
+              if (o.type === 'USER_INPUT') {
+                state.lastUserChars = typeof o.content === 'string' ? o.content.length : 0;
+              }
             }
 
             if (hasSetting && o.type === 'USER_INPUT' && typeof o.content === 'string') {
@@ -481,6 +512,28 @@ export function collectAntigravity(db, opts = {}) {
               }
             }
             if (hasSetting && state.model) finalModel.set(conv.id, { model_id: state.model, effort: state.effort, raw: state.raw_model });
+
+            if (o.type === 'CHECKPOINT') {
+              checkpointTouched = true;
+              const cpPeak = num(o.input_tokens) + num(o.cache_read_tokens);
+              const cpSummary = num(o.output_tokens);
+              const cpIso = toIso(o.created_at);
+              state.compaction_count = num(state.compaction_count) + 1;
+              if (cpIso) state.last_compaction_at = cpIso;
+              if (Number.isFinite(o.step_index)) {
+                state.last_compaction_step = o.step_index;
+                state.lastCheckpointStep = o.step_index;
+              }
+              state.last_compaction_summary_tokens = cpSummary;
+              if (cpPeak > 0) {
+                state.observed_compaction_peak = Math.max(num(state.observed_compaction_peak), cpPeak);
+                observedPeaks.push(cpPeak);
+              }
+              state.compacted_since_last_response = 1;
+              state.awaitingPostCompactionTurn = true;
+              continue;
+            }
+
             if (o.type !== 'PLANNER_RESPONSE') continue;
 
             // Step indices can restart inside one transcript (context checkpoints / resumed trajectories). Keep the first
@@ -488,22 +541,47 @@ export function collectAntigravity(db, opts = {}) {
             if (Number.isFinite(o.step_index)) {
               if (state.lastStep !== undefined && o.step_index <= state.lastStep) state.gen = (state.gen || 0) + 1;
               state.lastStep = o.step_index;
+              state.lastPlannerStep = o.step_index;
             }
             const inTok = num(o.input_tokens);
             const outTok = num(o.output_tokens);
             const cacheRead = num(o.cache_read_tokens);
             if (inTok + outTok + cacheRead <= 0) continue;
+            const totalCtx = inTok + cacheRead;
             const createdIso = toIso(o.created_at);
             const tsMs = createdIso ? Date.parse(createdIso) : 0;
             const toolCallsCount = Array.isArray(o.tool_calls) ? o.tool_calls.length : 0;
 
-            // Model precedence: exact hook stamp > paired hook invocation > settings change > latest hook stamp > swarm member > unknown
+            // Derive steady baseline instructions_tokens on first turn or first post-compaction turn
+            if (state.instructions_tokens === undefined || state.awaitingPostCompactionTurn) {
+              const prevSummary = state.awaitingPostCompactionTurn ? num(state.last_compaction_summary_tokens) : 0;
+              const estUserTokens = Math.round(num(state.lastUserChars) / 4);
+              const derived = Math.max(0, Math.min(totalCtx, totalCtx - prevSummary - estUserTokens));
+              state.instructions_tokens = derived;
+              state.awaitingPostCompactionTurn = false;
+            }
+            const instructions_tokens = Math.max(0, Math.min(totalCtx, num(state.instructions_tokens)));
+            state.lastUserChars = 0;
+            state.compacted_since_last_response = 0;
+            state.latest_context_tokens = totalCtx;
+
+            // Model precedence: transcript o.model > exact hook stamp > paired hook invocation > settings change > latest hook stamp > swarm member > unknown
             const { exact, before, paired } = pickStamp(stamps, o.step_index, tsMs);
             let model_id = null;
             let effort = null;
             let raw_model = null;
             let modelSource = null;
-            if (exact?.model) {
+            const directModel = typeof o.model === 'string' && o.model.trim() ? o.model.trim() : null;
+            if (directModel) {
+              const rm = resolveModel(directModel, known);
+              ({ model_id, effort } = rm);
+              raw_model = directModel;
+              modelSource = 'transcript_model';
+              state.model = model_id;
+              state.effort = effort;
+              state.raw_model = raw_model;
+              finalModel.set(conv.id, { model_id, effort, raw: raw_model });
+            } else if (exact?.model) {
               const rm = resolveModel(exact.model, known);
               ({ model_id, effort } = rm);
               raw_model = exact.model;
@@ -575,6 +653,13 @@ export function collectAntigravity(db, opts = {}) {
             }
             state.lastTriggerMs = null;
 
+            const speed = computeSpeedMetrics(outTok, latency_ms ?? 0, {
+              minMs: 250,
+              minTokens: 8,
+              maxTps: 800,
+              confidence: latencySource === 'step_delta_1s' ? 'estimated' : 'medium',
+            });
+
             // Account identity: Antigravity 2.0 defaults to antigravity-main / '' / 'Antigravity 2.0'
             let account_id = acctDef.id;
             let account_email = '';
@@ -594,8 +679,10 @@ export function collectAntigravity(db, opts = {}) {
 
             const era = milestoneMs === null || tsMs >= milestoneMs ? 'live' : 'pre_milestone';
             const workspace = sum.workspace || paired?.workspace || exact?.workspace || before?.workspace || null;
+            const effWindow = calibratedAntigravityWindow(state.observed_compaction_peak, 0);
             res.events.push({
               dedup_key: `agy:${conv.id}:${o.step_index}${state.gen ? `~g${state.gen}` : ''}`,
+              dedup_sig: makeDedupSig(root.tool, createdIso, model_id, inTok, outTok, cacheRead),
               source_tool: root.tool,
               created_at: createdIso,
               completed_at:
@@ -619,10 +706,15 @@ export function collectAntigravity(db, opts = {}) {
               cache_read_tokens: cacheRead,
               cache_write_tokens: 0,
               reasoning_tokens: 0,
-              context_tokens: inTok + cacheRead,
-              context_window: ctxWindow.get(model_id) ?? null,
+              instructions_tokens,
+              context_tokens: totalCtx,
+              context_window: effWindow,
               ttft_ms: null,
+              tpot_ms: speed.tpot_ms,
+              tok_per_sec: speed.tok_per_sec,
+              speed_confidence: speed.speed_confidence,
               latency_ms,
+              is_probe: 0,
               status: o.error ? 'error' : 'ok',
               era,
               workspace,
@@ -635,19 +727,72 @@ export function collectAntigravity(db, opts = {}) {
               not_fully_idle: sum.not_fully_idle ? 1 : 0,
               killed: sum.killed ? 1 : 0,
               nesting_depth: num(sum.nesting_depth, 0),
+              compaction_count: num(state.compaction_count, 0),
+              last_compaction_at: state.last_compaction_at || null,
+              last_compaction_step: state.last_compaction_step ?? null,
+              last_compaction_summary_tokens: num(state.last_compaction_summary_tokens, 0),
+              compacted_since_last_response: 0,
+              observed_compaction_peak: num(state.observed_compaction_peak, 0),
               meta_json: JSON.stringify({
                 model_source: modelSource,
                 latency_source: latencySource || undefined,
+                speed_confidence: speed.speed_confidence,
                 tool_calls: toolCallsCount,
                 swarm_role: member?.role || undefined,
                 run_status: sum.run_status || undefined,
                 not_fully_idle: sum.not_fully_idle ? 1 : undefined,
                 killed: sum.killed ? 1 : undefined,
                 nesting_depth: sum.nesting_depth || undefined,
+                nominal_context_window: ctxWindow.get(model_id) ?? undefined,
               }),
             });
             counts.events++;
           }
+
+          // Always reflect latest compaction & instructions state into sessionStates (even if CHECKPOINT was last line)
+          if (checkpointTouched || state.compaction_count || state.instructions_tokens !== undefined) {
+            const compactedNow =
+              state.compacted_since_last_response === 1 ||
+              (Number.isFinite(state.lastCheckpointStep) &&
+                Number.isFinite(state.lastPlannerStep) &&
+                state.lastCheckpointStep > state.lastPlannerStep)
+                ? 1
+                : 0;
+            const existingState = sessionStateMap.get(conv.id);
+            const patch = {
+              session_id: conv.id,
+              source_tool: root.tool,
+              instructions_tokens: num(state.instructions_tokens, 0),
+              compaction_count: num(state.compaction_count, 0),
+              last_compaction_at: state.last_compaction_at || null,
+              last_compaction_step: state.last_compaction_step ?? null,
+              last_compaction_summary_tokens: num(state.last_compaction_summary_tokens, 0),
+              compacted_since_last_response: compactedNow,
+              observed_compaction_peak: num(state.observed_compaction_peak, 0),
+              effort: state.effort || undefined,
+              primary_model_id: state.model || undefined,
+            };
+            if (compactedNow) {
+              patch.latest_context_tokens =
+                num(state.instructions_tokens, 0) + num(state.last_compaction_summary_tokens, 0);
+            } else if (num(state.latest_context_tokens) > 0) {
+              patch.latest_context_tokens = num(state.latest_context_tokens);
+            }
+            if (existingState) {
+              Object.assign(existingState, patch);
+            } else {
+              const full = {
+                run_status: sum.run_status || '',
+                not_fully_idle: sum.not_fully_idle ? 1 : 0,
+                killed: sum.killed ? 1 : 0,
+                nesting_depth: num(sum.nesting_depth, 0),
+                ...patch,
+              };
+              sessionStateMap.set(conv.id, full);
+              res.sessionStates.push(full);
+            }
+          }
+
           res.cursorUpdates.push({
             key: ckey,
             byte_offset: r.newOffset,
@@ -658,6 +803,18 @@ export function collectAntigravity(db, opts = {}) {
           });
         } catch (e) {
           res.errors.push(`antigravity[${root.tool}/${conv.id}]: ${e.message}`);
+        }
+      }
+
+      // Apply root-level calibrated context window across events when observed checkpoint peaks exist
+      const rootMedianPeak = medianOf(observedPeaks);
+      if (rootMedianPeak > 0) {
+        const rootWin = calibratedAntigravityWindow(0, rootMedianPeak);
+        for (let i = startIdx; i < res.events.length; i++) {
+          const ev = res.events[i];
+          if (!ev.observed_compaction_peak) {
+            ev.context_window = rootWin;
+          }
         }
       }
 
@@ -683,7 +840,7 @@ export function collectAntigravity(db, opts = {}) {
             ev.model_id = m.model_id;
             ev.effort = m.effort || null;
             ev.raw_model = m.raw || null;
-            ev.context_window = ctxWindow.get(m.model_id) ?? null;
+            ev.context_window = calibratedAntigravityWindow(ev.observed_compaction_peak, rootMedianPeak);
             ev.provider = m.model_id.startsWith('claude') ? 'anthropic' : m.model_id.startsWith('gpt') ? 'openai' : 'google';
             ev.meta_json = ev.meta_json.replace('"model_source":"none"', '"model_source":"inherited_parent"');
             break;

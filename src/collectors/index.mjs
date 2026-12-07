@@ -4,15 +4,57 @@
  *   const { syncedCounts, errors, durationMs, syncedAt } = await runSyncAll(db, opts)
  *
  * Every collector runs inside its own try/catch: a missing/locked tool never fails the sync.
- * Cursors are committed only AFTER the collector's events, session states, and timing backfills were persisted,
- * so a crash re-reads (and dedups) rather than loses data.
+ * Cursors are committed only AFTER the collector's events, session states, quotas, intel,
+ * and timing backfills were persisted, so a crash re-reads (and dedups) rather than loses data.
  */
+import { execFileSync } from 'node:child_process';
+import path from 'node:path';
+import { ROOT_DIR } from '../contracts.mjs';
 import { collectAntigravity } from './antigravity.mjs';
-import { collectOmniroute } from './omniroute.mjs';
-import { collectClaudeCode, collectCodex, collectOpencode, collect9Router, collectIngest } from './external.mjs';
-import { debugLog, insertAdaptive, num, setCursor, sha1, tableColumns } from './util.mjs';
+import { collectOmniroute, fetchOmnirouteLiveUsage } from './omniroute.mjs';
+import { collectClaudeCode, collectCodex, collectOpencode, collect9Router, collectIngest, findOpencodeDb } from './external.mjs';
+import {
+  collectCherryStudio,
+  collectCursor,
+  collectCopilotCli,
+  collectSillyTavern,
+  collectHermes,
+  findCherryStudioDb,
+  findCursorStateDb,
+  findCopilotSessionDir,
+  findSillyTavernRoots,
+  findHermesRoots,
+} from './extra-harnesses.mjs';
+import { collectPassiveIntel, enrichPassiveIntelLive } from './passive-intel.mjs';
+import {
+  debugLog,
+  exists,
+  insertAdaptive,
+  num,
+  parseJsonSafe,
+  resolveLocalPaths,
+  setCursor,
+  sha1,
+  tableColumns,
+} from './util.mjs';
 
-export { collectAntigravity, collectOmniroute, collectClaudeCode, collectCodex, collectOpencode, collect9Router, collectIngest };
+export {
+  collectAntigravity,
+  collectOmniroute,
+  fetchOmnirouteLiveUsage,
+  collectClaudeCode,
+  collectCodex,
+  collectOpencode,
+  collect9Router,
+  collectIngest,
+  collectCherryStudio,
+  collectCursor,
+  collectCopilotCli,
+  collectSillyTavern,
+  collectHermes,
+  collectPassiveIntel,
+  enrichPassiveIntelLive,
+};
 
 export const COLLECTORS = /** @type {const} */ ([
   { id: 'antigravity', run: collectAntigravity },
@@ -21,13 +63,93 @@ export const COLLECTORS = /** @type {const} */ ([
   { id: 'codex', run: collectCodex },
   { id: 'opencode', run: collectOpencode },
   { id: '9router', run: collect9Router },
+  { id: 'cherry-studio', run: collectCherryStudio },
+  { id: 'cursor', run: collectCursor },
+  { id: 'copilot-cli', run: collectCopilotCli },
+  { id: 'sillytavern', run: collectSillyTavern },
+  { id: 'hermes', run: collectHermes },
   { id: 'ingest', run: collectIngest },
+  { id: 'passive-intel', run: collectPassiveIntel },
 ]);
+
+/**
+ * Detect which local harnesses exist on disk (strictly read-only access checks).
+ * @param {object} [customPaths]
+ * @returns {Record<string, { detected: boolean, path: string | null }>}
+ */
+export function detectInstalledHarnesses(customPaths = {}) {
+  const paths = resolveLocalPaths(customPaths);
+  const ocDb = findOpencodeDb(paths.opencodeDirs);
+  const r9Dir = (paths.router9Dirs || []).find(exists) || null;
+  const cherryDb = findCherryStudioDb(paths.cherryStudioDirs);
+  const cursorDb = findCursorStateDb(paths.cursorDirs);
+  const copilotDir = findCopilotSessionDir(paths.copilotCliDirs);
+  const stRoots = findSillyTavernRoots(paths.sillytavernDirs);
+  const hermesRoots = findHermesRoots(paths.hermesDirs);
+
+  return {
+    antigravity: { detected: exists(paths.antigravityDir), path: exists(paths.antigravityDir) ? paths.antigravityDir : null },
+    'antigravity-ide': { detected: exists(paths.antigravityIdeDir), path: exists(paths.antigravityIdeDir) ? paths.antigravityIdeDir : null },
+    'antigravity-cli': { detected: exists(paths.antigravityCliDir), path: exists(paths.antigravityCliDir) ? paths.antigravityCliDir : null },
+    omniroute: { detected: exists(paths.omnirouteDb), path: exists(paths.omnirouteDb) ? paths.omnirouteDb : null },
+    'claude-code': { detected: exists(paths.claudeProjectsDir), path: exists(paths.claudeProjectsDir) ? paths.claudeProjectsDir : null },
+    codex: { detected: exists(paths.codexSessionsDir), path: exists(paths.codexSessionsDir) ? paths.codexSessionsDir : null },
+    opencode: { detected: !!ocDb, path: ocDb },
+    '9router': { detected: !!r9Dir, path: r9Dir },
+    'cherry-studio': { detected: !!cherryDb, path: cherryDb },
+    cursor: { detected: !!cursorDb, path: cursorDb },
+    'copilot-cli': { detected: !!copilotDir, path: copilotDir },
+    sillytavern: { detected: stRoots.length > 0, path: stRoots[0] || null },
+    hermes: { detected: hermesRoots.length > 0, path: hermesRoots[0] || null },
+  };
+}
+
+/**
+ * Locate optional Rust fast JSONL pre-scanner binary (`bin/wiretok-scan.exe` or `bin/wiretok-scan`).
+ */
+export function resolveRustScannerBin() {
+  const name = process.platform === 'win32' ? 'wiretok-scan.exe' : 'wiretok-scan';
+  const candidate = path.join(ROOT_DIR, 'bin', name);
+  return exists(candidate) ? candidate : null;
+}
+
+/**
+ * Optional fast-path pre-scan via `bin/wiretok-scan` (strictly `shell: false`, timeout-bounded).
+ * Returns parsed summary array or null to fall back transparently to pure Node.js.
+ */
+export function runRustPreScan(mode, rootDir, sinceMtimeMs = 0) {
+  const bin = resolveRustScannerBin();
+  if (!bin || !rootDir || !exists(rootDir)) return null;
+  const allowedModes = new Set(['antigravity', 'codex', 'jsonl']);
+  if (!allowedModes.has(mode)) return null;
+  try {
+    const args = ['--mode', mode, '--root', path.resolve(rootDir), '--json'];
+    if (Number.isFinite(sinceMtimeMs) && sinceMtimeMs > 0) {
+      args.push('--since-mtime', String(Math.floor(sinceMtimeMs)));
+    }
+    const stdout = execFileSync(bin, args, {
+      shell: false,
+      timeout: 15000,
+      maxBuffer: 16 * 1024 * 1024,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    const out = [];
+    for (const ln of String(stdout || '').split(/\r?\n/)) {
+      if (!ln.trim()) continue;
+      const obj = parseJsonSafe(ln);
+      if (obj && typeof obj === 'object') out.push(obj);
+    }
+    return out;
+  } catch (err) {
+    debugLog(err, 'runRustPreScan');
+    return null;
+  }
+}
 
 /** Fill NOT NULL text columns without overwriting explicit caller values. */
 export function sanitizeEvent(e) {
   const out = { ...e };
-  // account_id left empty => insertRequestBatch applies `${source_tool}-default` and its own plan inference.
   if (out.account_email === undefined || out.account_email === null) {
     out.account_email = String(out.account_id || '').includes('@') ? out.account_id : '';
   }
@@ -42,8 +164,15 @@ export function sanitizeEvent(e) {
   out.workspace = out.workspace ?? '';
   out.status = out.status || 'ok';
   out.created_at = out.created_at || new Date().toISOString();
+  out.is_probe = out.is_probe ? 1 : 0;
+  if (!out.speed_confidence) {
+    out.speed_confidence = out.tok_per_sec !== null && out.tok_per_sec !== undefined ? 'medium' : 'unknown';
+  }
   for (const k of ['input_tokens', 'output_tokens', 'cache_read_tokens', 'cache_write_tokens', 'reasoning_tokens']) {
     out[k] = Number(out[k]) || 0;
+  }
+  if (out.instructions_tokens !== undefined && out.instructions_tokens !== null) {
+    out.instructions_tokens = Math.max(0, Math.round(Number(out.instructions_tokens) || 0));
   }
   if (out.uncached_input_tokens === undefined || out.uncached_input_tokens === null) {
     out.uncached_input_tokens = out.input_tokens;
@@ -58,24 +187,36 @@ export function sanitizeEvent(e) {
 
 function countRequests(db) {
   try {
-    return db.prepare('SELECT COUNT(*) AS c FROM requests').get().c;
+    return db ? db.prepare('SELECT COUNT(*) AS c FROM requests').get().c : 0;
   } catch (err) {
     debugLog(err, 'countRequests');
     return 0;
   }
 }
 
-function writeQuotas(db, quotas, upsert) {
+function writeQuotas(db, quotas, upsertBatch, upsertSingle) {
+  if (!db || !Array.isArray(quotas) || !quotas.length) return { count: 0, ok: true };
+  if (typeof upsertBatch === 'function') {
+    try {
+      const r = upsertBatch(db, quotas);
+      const c = typeof r === 'number' ? r : Number(r?.inserted ?? r?.updated ?? quotas.length) || quotas.length;
+      return { count: c, ok: true };
+    } catch (err) {
+      debugLog(err, 'writeQuotas:batch');
+    }
+  }
   let n = 0;
+  let allOk = true;
   const now = new Date().toISOString();
   for (const q of quotas) {
-    if (upsert) {
+    if (typeof upsertSingle === 'function') {
       try {
-        upsert(db, q);
+        upsertSingle(db, q);
         n++;
         continue;
       } catch (err) {
         debugLog(err, 'writeQuotas:upsert');
+        allOk = false;
       }
     }
     const ok = insertAdaptive(
@@ -92,41 +233,78 @@ function writeQuotas(db, quotas, upsert) {
       { orIgnore: true },
     );
     if (ok) n++;
+    else allOk = false;
   }
-  return n;
+  return { count: n, ok: allOk };
 }
 
 function applySessionStates(db, states, dbHelper) {
-  if (!db || !Array.isArray(states) || !states.length) return 0;
+  if (!db || !Array.isArray(states) || !states.length) return { count: 0, ok: true };
   if (typeof dbHelper === 'function') {
     try {
       const res = dbHelper(db, states);
-      return typeof res === 'number' ? res : Number(res?.updated ?? states.length) || 0;
+      const c = typeof res === 'number' ? res : Number(res?.updated ?? states.length) || 0;
+      return { count: c, ok: true };
     } catch (err) {
       debugLog(err, 'applySessionStates:helper');
     }
   }
-  const cols = tableColumns(db, 'sessions');
+  const cols = new Set(tableColumns(db, 'sessions'));
   const required = ['run_status', 'not_fully_idle', 'killed', 'nesting_depth'];
-  if (!required.every((c) => cols.includes(c))) return 0;
-  const stmt = db.prepare(
+  if (!required.every((c) => cols.has(c))) return { count: 0, ok: true };
+
+  const hasCompaction =
+    cols.has('compaction_count') &&
+    cols.has('last_compaction_at') &&
+    cols.has('compacted_since_last_response') &&
+    cols.has('instructions_tokens');
+
+  const stmtBase = db.prepare(
     'UPDATE sessions SET run_status = ?, not_fully_idle = ?, killed = ?, nesting_depth = ? WHERE session_id = ?',
   );
+  const stmtExt = hasCompaction
+    ? db.prepare(
+        `UPDATE sessions
+            SET run_status = ?,
+                not_fully_idle = ?,
+                killed = ?,
+                nesting_depth = ?,
+                instructions_tokens = COALESCE(?, instructions_tokens),
+                compaction_count = COALESCE(?, compaction_count),
+                last_compaction_at = COALESCE(?, last_compaction_at),
+                compacted_since_last_response = COALESCE(?, compacted_since_last_response)
+          WHERE session_id = ?`,
+      )
+    : null;
+
   let updated = 0;
   db.exec('BEGIN');
   try {
     for (const s of states) {
       if (!s?.session_id) continue;
-      const r = stmt.run(
-        String(s.run_status || ''),
-        s.not_fully_idle ? 1 : 0,
-        s.killed ? 1 : 0,
-        num(s.nesting_depth, 0),
-        String(s.session_id),
-      );
+      const r = stmtExt
+        ? stmtExt.run(
+            String(s.run_status || ''),
+            s.not_fully_idle ? 1 : 0,
+            s.killed ? 1 : 0,
+            num(s.nesting_depth, 0),
+            s.instructions_tokens !== undefined ? num(s.instructions_tokens) : null,
+            s.compaction_count !== undefined ? num(s.compaction_count) : null,
+            s.last_compaction_at ?? null,
+            s.compacted_since_last_response !== undefined ? (s.compacted_since_last_response ? 1 : 0) : null,
+            String(s.session_id),
+          )
+        : stmtBase.run(
+            String(s.run_status || ''),
+            s.not_fully_idle ? 1 : 0,
+            s.killed ? 1 : 0,
+            num(s.nesting_depth, 0),
+            String(s.session_id),
+          );
       updated += Number(r?.changes) || 0;
     }
     db.exec('COMMIT');
+    return { count: updated, ok: true };
   } catch (err) {
     try {
       db.exec('ROLLBACK');
@@ -134,16 +312,105 @@ function applySessionStates(db, states, dbHelper) {
       debugLog(rbErr, 'applySessionStates:rollback');
     }
     debugLog(err, 'applySessionStates:fallback');
+    return { count: updated, ok: false };
   }
-  return updated;
+}
+
+function applyAccountIntel(db, items, dbHelper) {
+  if (!db || !Array.isArray(items) || !items.length) return { count: 0, ok: true };
+  if (typeof dbHelper === 'function') {
+    try {
+      const res = dbHelper(db, items);
+      const c = typeof res === 'number' ? res : Number(res?.updated ?? res?.upserted ?? items.length) || items.length;
+      return { count: c, ok: true };
+    } catch (err) {
+      debugLog(err, 'applyAccountIntel:helper');
+      return { count: 0, ok: false };
+    }
+  }
+  return { count: 0, ok: true };
+}
+
+function applyCostUpdates(db, updates) {
+  if (!db || !Array.isArray(updates) || !updates.length) return { count: 0, ok: true };
+  const cols = new Set(tableColumns(db, 'requests'));
+  if (!cols.has('provider_cost_usd') || !cols.has('billed_cost_usd')) return { count: 0, ok: true };
+
+  const selectStmt = db.prepare(
+    'SELECT id, session_id, plan_type, provider_cost_usd, billed_cost_usd, service_tier FROM requests WHERE dedup_key = ? LIMIT 1',
+  );
+  const updateReqStmt = db.prepare(
+    `UPDATE requests
+        SET provider_cost_usd = ?,
+            billed_cost_usd = ?,
+            service_tier = ?
+      WHERE id = ?`,
+  );
+  const updateSessStmt = db.prepare(
+    'UPDATE sessions SET total_billed_cost_usd = MAX(0, total_billed_cost_usd + ?) WHERE session_id = ?',
+  );
+
+  let updated = 0;
+  db.exec('BEGIN');
+  try {
+    for (const u of updates) {
+      if (!u?.dedup_key) continue;
+      const existing = selectStmt.get(String(u.dedup_key));
+      if (!existing) continue;
+      const curProv = existing.provider_cost_usd === null || existing.provider_cost_usd === undefined ? 0 : num(existing.provider_cost_usd);
+      const curBilled = num(existing.billed_cost_usd);
+      const nextProv =
+        curProv === 0 && u.provider_cost_usd !== null && u.provider_cost_usd > 0
+          ? u.provider_cost_usd
+          : existing.provider_cost_usd;
+      let nextBilled = curBilled;
+      if (curBilled === 0 && u.billed_cost_usd !== null && u.billed_cost_usd > 0) {
+        nextBilled = u.billed_cost_usd;
+      } else if (
+        curProv === 0 &&
+        u.provider_cost_usd !== null &&
+        u.provider_cost_usd > 0 &&
+        existing.plan_type === 'api'
+      ) {
+        nextBilled = u.provider_cost_usd;
+      }
+      const nextTier = existing.service_tier || u.service_tier || null;
+      if (
+        nextProv === existing.provider_cost_usd &&
+        nextBilled === curBilled &&
+        nextTier === existing.service_tier
+      ) {
+        continue;
+      }
+      const r = updateReqStmt.run(nextProv, nextBilled, nextTier, existing.id);
+      if (Number(r?.changes) > 0) {
+        updated++;
+        const delta = Math.round((nextBilled - curBilled) * 1e6) / 1e6;
+        if (existing.session_id && delta !== 0) {
+          updateSessStmt.run(delta, existing.session_id);
+        }
+      }
+    }
+    db.exec('COMMIT');
+    return { count: updated, ok: true };
+  } catch (err) {
+    try {
+      db.exec('ROLLBACK');
+    } catch (rbErr) {
+      debugLog(rbErr, 'applyCostUpdates:rollback');
+    }
+    debugLog(err, 'applyCostUpdates');
+    return { count: updated, ok: false };
+  }
 }
 
 function applyTimingBackfills(db, updates, dbHelper) {
-  if (!db || !Array.isArray(updates) || !updates.length) return 0;
+  if (!db || !Array.isArray(updates) || !updates.length) return { count: 0, ok: true };
   if (typeof dbHelper === 'function') {
     try {
       const res = dbHelper(db, updates);
-      return typeof res === 'number' ? res : Number(res?.updated ?? updates.length) || 0;
+      const c = typeof res === 'number' ? res : Number(res?.updated ?? updates.length) || 0;
+      return { count: c, ok: true };
     } catch (err) {
       debugLog(err, 'applyTimingBackfills:helper');
     }
@@ -175,6 +442,7 @@ function applyTimingBackfills(db, updates, dbHelper) {
       updated += Number(r?.changes) || 0;
     }
     db.exec('COMMIT');
+    return { count: updated, ok: true };
   } catch (err) {
     try {
       db.exec('ROLLBACK');
@@ -182,75 +450,149 @@ function applyTimingBackfills(db, updates, dbHelper) {
       debugLog(rbErr, 'applyTimingBackfills:rollback');
     }
     debugLog(err, 'applyTimingBackfills:fallback');
+    return { count: updated, ok: false };
   }
-  return updated;
+}
+
+function toDisabledSet(disabledSources) {
+  if (!disabledSources) return new Set();
+  if (disabledSources instanceof Set) return new Set([...disabledSources].map((s) => String(s).toLowerCase()));
+  if (Array.isArray(disabledSources)) return new Set(disabledSources.map((s) => String(s).toLowerCase()));
+  return new Set();
 }
 
 /**
- * @param {import('node:sqlite').DatabaseSync} db  open wiretok database (schema initialised)
- * @param {{sources?:string[], milestoneAt?:string, chunkSize?:number, dryRun?:boolean, insertRequestBatch?:Function, upsertQuotaSnapshot?:Function, updateSessionStates?:Function, backfillRequestTimings?:Function}} [opts]
- * @returns {Promise<{syncedCounts:Record<string,number>, errors:string[], durationMs:number, syncedAt:string, notes:string[], quotaRows:number, sessionStatesUpdated:number, timingBackfilled:number}>}
+ * @param {import('node:sqlite').DatabaseSync|null} db  open wiretok database (schema initialised)
+ * @param {{sources?:string[], disabledSources?:Set<string>|string[], paused?:boolean, force?:boolean, milestoneAt?:string, chunkSize?:number, dryRun?:boolean, customPaths?:object, useRustScanner?:boolean, fetchLiveUsage?:boolean, insertRequestBatch?:Function, upsertQuotaSnapshot?:Function, upsertQuotaSnapshots?:Function, updateSessionStates?:Function, backfillRequestTimings?:Function, upsertAccountIntel?:Function}} [opts]
+ * @returns {Promise<{paused:boolean, syncedCounts:Record<string,number>, errors:string[], durationMs:number, syncedAt:string, notes:string[], quotaRows:number, sessionStatesUpdated:number, timingBackfilled:number, accountIntelUpdated:number, rustScannerUsed:boolean}>}
  */
 export async function runSyncAll(db, opts = {}) {
   const t0 = Date.now();
+  const syncedAt = new Date().toISOString();
+  if (opts.paused === true && !opts.force) {
+    return {
+      paused: true,
+      syncedCounts: {},
+      errors: [],
+      durationMs: Date.now() - t0,
+      syncedAt,
+      notes: ['sync paused'],
+      quotaRows: 0,
+      sessionStatesUpdated: 0,
+      timingBackfilled: 0,
+      accountIntelUpdated: 0,
+      rustScannerUsed: false,
+    };
+  }
+
   const errors = [];
   const notes = [];
   const syncedCounts = {};
   let quotaRows = 0;
   let sessionStatesUpdated = 0;
   let timingBackfilled = 0;
+  let costUpdatesApplied = 0;
+  let accountIntelUpdated = 0;
   const chunkSize = opts.chunkSize || 2000;
+  const disabled = toDisabledSet(opts.disabledSources);
+  const rustScannerUsed = opts.useRustScanner !== false && !!resolveRustScannerBin();
 
   let insertRequestBatch = opts.insertRequestBatch;
   let upsertQuota = opts.upsertQuotaSnapshot;
+  let upsertQuotasBatch = opts.upsertQuotaSnapshots;
   let updateSessionStates = opts.updateSessionStates;
   let backfillRequestTimings = opts.backfillRequestTimings;
-  if ((!insertRequestBatch || !updateSessionStates || !backfillRequestTimings) && !opts.dryRun) {
+  let upsertAccountIntel = opts.upsertAccountIntel;
+  if ((!insertRequestBatch || !updateSessionStates || !backfillRequestTimings || !upsertAccountIntel) && !opts.dryRun) {
     try {
       const mod = await import('../db/index.mjs');
       insertRequestBatch = insertRequestBatch || mod.insertRequestBatch;
       upsertQuota = upsertQuota || mod.upsertQuotaSnapshot;
+      upsertQuotasBatch = upsertQuotasBatch || mod.upsertQuotaSnapshots;
       updateSessionStates = updateSessionStates || mod.updateSessionStates;
       backfillRequestTimings = backfillRequestTimings || mod.backfillRequestTimings;
+      upsertAccountIntel = upsertAccountIntel || mod.upsertAccountIntel;
     } catch (e) {
       errors.push(`db: cannot load ../db/index.mjs (${e.message})`);
     }
   }
 
-  const selected = COLLECTORS.filter((c) => !opts.sources || opts.sources.includes(c.id));
+  const selected = COLLECTORS.filter((c) => {
+    if (opts.sources && !opts.sources.includes(c.id)) return false;
+    if (disabled.has(c.id)) return false;
+    return true;
+  });
+
   for (const c of selected) {
     try {
-      const r = c.run(db, opts);
+      let cOpts = opts;
+      if (c.id === 'antigravity' && (disabled.has('antigravity-ide') || disabled.has('antigravity-cli'))) {
+        const allowedRoots = ['antigravity', 'antigravity-ide', 'antigravity-cli'].filter((rt) => !disabled.has(rt));
+        cOpts = { ...opts, roots: opts.roots ? opts.roots.filter((rt) => allowedRoots.includes(rt)) : allowedRoots };
+      }
+
+      let r = c.run(db, cOpts);
+      if (c.id === 'passive-intel' && opts.fetchLiveUsage !== false && !opts.dryRun) {
+        r = await enrichPassiveIntelLive(r, opts);
+      }
+
       for (const e of r.errors || []) errors.push(e);
       for (const n of r.notes || []) notes.push(n);
       const events = (r.events || []).map(sanitizeEvent);
       const before = countRequests(db);
       if (opts.dryRun) {
-        syncedCounts[c.id] = events.length;
+        syncedCounts[c.id] = c.id === 'passive-intel' ? (r.accountIntel?.length || 0) : events.length;
         continue;
       }
-      if (!insertRequestBatch) {
-        syncedCounts[c.id] = 0;
-        continue;
+
+      let auxOk = true;
+      if (events.length) {
+        if (!insertRequestBatch) {
+          syncedCounts[c.id] = 0;
+          continue;
+        }
+        let reported = 0;
+        for (let i = 0; i < events.length; i += chunkSize) {
+          const br = insertRequestBatch(db, events.slice(i, i + chunkSize));
+          reported += typeof br === 'number' ? br : Number(br?.inserted) || 0;
+        }
+        const inserted = Math.max(countRequests(db) - before, reported);
+        syncedCounts[c.id] = inserted;
+        if (inserted < events.length) notes.push(`${c.id}: ${events.length - inserted} duplicate/ignored of ${events.length}`);
+      } else {
+        syncedCounts[c.id] = c.id === 'passive-intel' ? (r.accountIntel?.length || 0) : 0;
       }
-      let reported = 0;
-      for (let i = 0; i < events.length; i += chunkSize) {
-        const br = insertRequestBatch(db, events.slice(i, i + chunkSize));
-        reported += typeof br === 'number' ? br : Number(br?.inserted) || 0;
+
+      if (r.quotas?.length) {
+        const qr = writeQuotas(db, r.quotas, upsertQuotasBatch, upsertQuota);
+        quotaRows += qr.count;
+        if (!qr.ok) auxOk = false;
       }
-      const inserted = Math.max(countRequests(db) - before, reported);
-      syncedCounts[c.id] = inserted;
-      if (events.length && inserted < events.length) notes.push(`${c.id}: ${events.length - inserted} duplicate/ignored of ${events.length}`);
-      if (r.quotas?.length) quotaRows += writeQuotas(db, r.quotas, upsertQuota);
       if (r.sessionStates?.length) {
-        sessionStatesUpdated += applySessionStates(db, r.sessionStates, updateSessionStates);
+        const sr = applySessionStates(db, r.sessionStates, updateSessionStates);
+        sessionStatesUpdated += sr.count;
+        if (!sr.ok) auxOk = false;
+      }
+      if (r.accountIntel?.length) {
+        const ir = applyAccountIntel(db, r.accountIntel, upsertAccountIntel);
+        accountIntelUpdated += ir.count;
+        if (!ir.ok) auxOk = false;
       }
       if (r.timingBackfills?.length) {
-        timingBackfilled += applyTimingBackfills(db, r.timingBackfills, backfillRequestTimings);
+        const tr = applyTimingBackfills(db, r.timingBackfills, backfillRequestTimings);
+        timingBackfilled += tr.count;
+        if (!tr.ok) auxOk = false;
       }
-      for (const cu of r.cursorUpdates || []) {
-        const { key, ...rest } = cu;
-        setCursor(db, key, { ...rest, source_tool: c.id });
+      if (r.costUpdates?.length) {
+        const cr = applyCostUpdates(db, r.costUpdates);
+        costUpdatesApplied += cr.count;
+        if (!cr.ok) auxOk = false;
+      }
+      if (auxOk) {
+        for (const cu of r.cursorUpdates || []) {
+          const { key, ...rest } = cu;
+          setCursor(db, key, { ...rest, source_tool: c.id });
+        }
       }
     } catch (e) {
       syncedCounts[c.id] = syncedCounts[c.id] ?? 0;
@@ -258,6 +600,7 @@ export async function runSyncAll(db, opts = {}) {
     }
   }
   return {
+    paused: false,
     syncedCounts,
     errors,
     durationMs: Date.now() - t0,
@@ -266,7 +609,11 @@ export async function runSyncAll(db, opts = {}) {
     quotaRows,
     sessionStatesUpdated,
     timingBackfilled,
+    costUpdatesApplied,
+    accountIntelUpdated,
+    rustScannerUsed,
   };
 }
 
+export const collectAll = runSyncAll;
 export default runSyncAll;

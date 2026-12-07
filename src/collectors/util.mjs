@@ -8,10 +8,13 @@
  * SECURITY: nothing in here reads credential files. Callers must never pass such paths.
  */
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
-import { normalizeModelId, SEED_MODELS } from '../contracts.mjs';
+import { getLocalSourcePaths, normalizeModelId, SEED_MODELS } from '../contracts.mjs';
+
+export const ANTIGRAVITY_DEFAULT_CONTEXT_WINDOW = 524288;
 
 export const BLOCKED_BASENAMES = new Set([
   'oauth_creds.json',
@@ -19,6 +22,13 @@ export const BLOCKED_BASENAMES = new Set([
   'auth.json',
   'credentials.json',
   'cookies.sqlite',
+  'secrets.json',
+  '.env',
+  '.env.local',
+  '.env.production',
+  '.env.development',
+  'token.json',
+  'tokens.json',
 ]);
 
 export function debugLog(err, ctx = '') {
@@ -29,7 +39,30 @@ export function debugLog(err, ctx = '') {
 }
 
 export function isBlockedPath(p) {
-  return BLOCKED_BASENAMES.has(path.basename(String(p)).toLowerCase());
+  const base = path.basename(String(p || '')).toLowerCase();
+  if (BLOCKED_BASENAMES.has(base)) return true;
+  if (base.startsWith('.env.') && base !== '.env.example') return true;
+  return false;
+}
+
+export function safeReadText(filePath, maxBytes = 2 * 1024 * 1024) {
+  if (!filePath || isBlockedPath(filePath)) return '';
+  try {
+    const st = fs.statSync(filePath);
+    if (!st.isFile() || st.size === 0) return '';
+    if (st.size <= maxBytes) return fs.readFileSync(filePath, 'utf8');
+    const fd = fs.openSync(filePath, 'r');
+    try {
+      const buf = Buffer.allocUnsafe(maxBytes);
+      fs.readSync(fd, buf, 0, maxBytes, 0);
+      return buf.toString('utf8');
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch (err) {
+    debugLog(err, 'safeReadText');
+    return '';
+  }
 }
 
 export function exists(p) {
@@ -63,6 +96,7 @@ export function walkFiles(dir, predicate, maxDepth = 8, out = []) {
   for (const e of entries) {
     const p = path.join(dir, e.name);
     if (e.isDirectory()) {
+      if (e.name === 'node_modules' || e.name === '.git') continue;
       if (maxDepth > 0) walkFiles(p, predicate, maxDepth - 1, out);
     } else if (e.isFile() && !isBlockedPath(p) && predicate(p, e.name)) {
       out.push(p);
@@ -134,20 +168,132 @@ export function mergeIntervalsMs(intervals) {
 }
 
 /**
- * Compute bounded TPOT (ms/tok) and generation throughput (tok/s).
- * Guards against noisy sub-20ms clocks and >2000 tok/s spikes.
+ * Compute bounded TPOT (ms/tok) and generation throughput (tok/s) with confidence.
+ * Guards against noisy sub-threshold clocks, tiny output bursts, and impossible >800 tok/s spikes.
  */
-export function computeSpeedMetrics(genTokens, genMs) {
-  if (!Number.isFinite(genMs) || genMs < 20 || !Number.isFinite(genTokens) || genTokens <= 0) {
-    return { tpot_ms: null, tok_per_sec: null };
+export function computeSpeedMetrics(genTokens, genMs, opts = {}) {
+  const minMs = Number.isFinite(opts.minMs) ? opts.minMs : 250;
+  const minTokens = Number.isFinite(opts.minTokens) ? opts.minTokens : 8;
+  const maxTps = Number.isFinite(opts.maxTps) ? opts.maxTps : 800;
+  const confidence = typeof opts.confidence === 'string' && opts.confidence ? opts.confidence : 'medium';
+
+  if (!Number.isFinite(genMs) || genMs < minMs || !Number.isFinite(genTokens) || genTokens < minTokens) {
+    return { tpot_ms: null, tok_per_sec: null, speed_confidence: 'unknown' };
   }
   const tps = genTokens / (genMs / 1000);
-  if (!Number.isFinite(tps) || tps <= 0 || tps > 2000) {
-    return { tpot_ms: null, tok_per_sec: null };
+  if (!Number.isFinite(tps) || tps <= 0 || tps > maxTps) {
+    return { tpot_ms: null, tok_per_sec: null, speed_confidence: 'unknown' };
   }
   return {
     tpot_ms: Math.round((genMs / genTokens) * 100) / 100,
-    tok_per_sec: Math.round(((genTokens / genMs) * 1000) * 10) / 10,
+    tok_per_sec: Math.round(tps * 10) / 10,
+    speed_confidence: confidence,
+  };
+}
+
+/** Deterministic cross-run / cross-session dedup signature rounded to whole seconds. */
+export function makeDedupSig(source, createdIso, modelId, inTok, outTok, cacheRead = 0) {
+  const ms = createdIso ? Date.parse(createdIso) : NaN;
+  const sec = Number.isFinite(ms) ? Math.floor(ms / 1000) : 0;
+  const m = String(modelId || 'unknown').trim().toLowerCase();
+  return `${String(source || 'unknown')}|${sec}|${m}|${Math.max(0, Math.round(num(inTok)))}|${Math.max(0, Math.round(num(outTok)))}|${Math.max(0, Math.round(num(cacheRead)))}`;
+}
+
+function splitEnvDirs(envVal) {
+  return String(envVal || '')
+    .split(path.delimiter)
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+/**
+ * Resolve all local source paths combining contracts.mjs, env overrides, and Settings customPaths.
+ */
+export function resolveLocalPaths(customPaths = {}) {
+  const base = getLocalSourcePaths();
+  const home = base.home || os.homedir();
+  const isMac = process.platform === 'darwin';
+  const localAppData =
+    process.env.LOCALAPPDATA ||
+    (isMac ? path.join(home, 'Library', 'Application Support') : process.env.XDG_DATA_HOME || path.join(home, '.local', 'share'));
+  const appData =
+    process.env.APPDATA ||
+    (isMac ? path.join(home, 'Library', 'Application Support') : process.env.XDG_CONFIG_HOME || path.join(home, '.config'));
+  const cp = customPaths && typeof customPaths === 'object' ? customPaths : {};
+
+  const uniq = (arr) => [...new Set(arr.filter((v) => typeof v === 'string' && v.trim()).map((v) => path.resolve(v.trim())))];
+
+  const cherryStudioDirs = uniq([
+    cp.cherryStudioDir || cp.cherryDir || cp['cherry-studio'],
+    ...splitEnvDirs(process.env.WIRETOK_CHERRY_DIR),
+    ...(Array.isArray(base.cherryStudioDirs) ? base.cherryStudioDirs : []),
+    base.cherryStudioDir,
+    path.join(appData, 'CherryStudio'),
+    path.join(localAppData, 'CherryStudio'),
+    path.join(home, '.config', 'CherryStudio'),
+  ]);
+
+  const cursorDirs = uniq([
+    cp.cursorDir || cp.cursor,
+    ...splitEnvDirs(process.env.WIRETOK_CURSOR_DIR),
+    ...(Array.isArray(base.cursorDirs) ? base.cursorDirs : []),
+    base.cursorDir,
+    path.join(appData, 'Cursor'),
+    path.join(home, '.cursor'),
+    path.join(home, '.config', 'Cursor'),
+  ]);
+
+  const copilotCliDirs = uniq([
+    cp.copilotCliDir || cp.copilotDir || cp['copilot-cli'],
+    ...splitEnvDirs(process.env.WIRETOK_COPILOT_DIR),
+    ...(Array.isArray(base.copilotCliDirs) ? base.copilotCliDirs : []),
+    base.copilotCliDir,
+    path.join(home, '.copilot'),
+    path.join(appData, 'github-copilot'),
+    path.join(home, '.config', 'github-copilot'),
+  ]);
+
+  const sillytavernDirs = uniq([
+    cp.sillytavernDir || cp.sillytavern,
+    ...splitEnvDirs(process.env.WIRETOK_SILLYTAVERN_DIR),
+    ...(Array.isArray(base.sillytavernDirs) ? base.sillytavernDirs : []),
+    base.sillytavernDir,
+    process.platform === 'win32' ? path.join('C:', 'Ai', 'SillyTavern') : null,
+    path.join(home, 'SillyTavern'),
+    path.join(home, 'Desktop', 'SillyTavern'),
+    path.join(appData, 'SillyTavern'),
+    path.join(home, '.local', 'share', 'SillyTavern'),
+  ]);
+
+  const hermesDirs = uniq([
+    cp.hermesDir || cp.hermes,
+    ...splitEnvDirs(process.env.WIRETOK_HERMES_DIR),
+    ...(Array.isArray(base.hermesDirs) ? base.hermesDirs : []),
+    base.hermesDir,
+    path.join(home, '.hermes'),
+    path.join(home, 'hermes-agent'),
+    path.join(appData, 'hermes'),
+  ]);
+
+  return {
+    ...base,
+    antigravityDir: cp.antigravityDir || base.antigravityDir,
+    antigravityIdeDir: cp.antigravityIdeDir || base.antigravityIdeDir,
+    antigravityCliDir: cp.antigravityCliDir || base.antigravityCliDir,
+    omnirouteDb: cp.omnirouteDb || base.omnirouteDb,
+    claudeProjectsDir: cp.claudeProjectsDir || base.claudeProjectsDir,
+    codexSessionsDir: cp.codexSessionsDir || base.codexSessionsDir,
+    opencodeDirs: uniq([cp.opencodeDir, ...(base.opencodeDirs || [])]),
+    cherryStudioDir: cherryStudioDirs[0] || path.join(appData, 'CherryStudio'),
+    cherryStudioDirs,
+    cursorDir: cursorDirs[0] || path.join(appData, 'Cursor'),
+    cursorDirs,
+    copilotCliDir: copilotCliDirs[0] || path.join(home, '.copilot'),
+    copilotCliDirs,
+    sillytavernDir: sillytavernDirs[0] || path.join(home, 'SillyTavern'),
+    sillytavernDirs,
+    hermesDir: hermesDirs[0] || path.join(home, '.hermes'),
+    hermesDirs,
   };
 }
 
@@ -341,15 +487,18 @@ export function readJsonlIncremental(file, cursor, { maxBytes = 256 * 1024 * 102
   if (st.size === offset) return base;
   const len = Math.min(st.size - offset, maxBytes);
   const buf = Buffer.allocUnsafe(len);
+  let bytesRead = 0;
   const fd = fs.openSync(file, 'r');
   try {
-    fs.readSync(fd, buf, 0, len, offset);
+    bytesRead = fs.readSync(fd, buf, 0, len, offset);
   } finally {
     fs.closeSync(fd);
   }
-  const lastNl = buf.lastIndexOf(0x0a);
+  if (bytesRead <= 0) return base;
+  const view = buf.subarray(0, bytesRead);
+  const lastNl = view.lastIndexOf(0x0a);
   if (lastNl < 0) return base; // only a partial line so far
-  const text = buf.subarray(0, lastNl + 1).toString('utf8');
+  const text = view.subarray(0, lastNl + 1).toString('utf8');
   let pos = offset;
   const lines = [];
   let start = 0;
@@ -469,6 +618,8 @@ export function emptyResult(source) {
     quotas: [],
     sessionStates: [],
     timingBackfills: [],
+    costUpdates: [],
+    accountIntel: [],
     counts: {},
     errors: [],
     notes: [],

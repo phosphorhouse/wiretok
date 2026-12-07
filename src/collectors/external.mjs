@@ -12,7 +12,7 @@
  * `control_account` tables.
  */
 import path from 'node:path';
-import { getLocalSourcePaths, INGEST_EVENTS_LOG, SEED_MODELS, SOURCE_TOOLS, ENDPOINT_MODES } from '../contracts.mjs';
+import { INGEST_EVENTS_LOG, SEED_MODELS, SOURCE_TOOLS, ENDPOINT_MODES } from '../contracts.mjs';
 import {
   computeSpeedMetrics,
   debugLog,
@@ -24,12 +24,14 @@ import {
   hasTable,
   isBlockedPath,
   knownModelSet,
+  makeDedupSig,
   mergeIntervalsMs,
   num,
   numOrNull,
   openReadOnly,
   parseJsonSafe,
   readJsonlIncremental,
+  resolveLocalPaths,
   resolveModel,
   sha1,
   tableColumns,
@@ -75,7 +77,8 @@ function parseMs(val) {
 /* ================================================================== */
 export function collectClaudeCode(db, opts = {}) {
   const res = emptyResult('claude-code');
-  const root = opts.claudeProjectsDir || getLocalSourcePaths().claudeProjectsDir;
+  const paths = resolveLocalPaths(opts.customPaths);
+  const root = opts.claudeProjectsDir || paths.claudeProjectsDir;
   if (!exists(root)) {
     res.notes.push('claude-code: ~/.claude/projects not found');
     return res;
@@ -123,9 +126,15 @@ export function collectClaudeCode(db, opts = {}) {
             const ev = byMsg.get(lastMsgKey);
             ev.latency_ms = Math.round(durMs);
             const genTokens = ev.output_tokens + ev.reasoning_tokens;
-            const { tpot_ms, tok_per_sec } = computeSpeedMetrics(genTokens, ev.latency_ms);
-            ev.tpot_ms = tpot_ms;
-            ev.tok_per_sec = tok_per_sec;
+            const speed = computeSpeedMetrics(genTokens, ev.latency_ms, {
+              minMs: 250,
+              minTokens: 8,
+              maxTps: 800,
+              confidence: 'medium',
+            });
+            ev.tpot_ms = speed.tpot_ms;
+            ev.tok_per_sec = speed.tok_per_sec;
+            ev.speed_confidence = speed.speed_confidence;
           }
           continue;
         }
@@ -139,9 +148,9 @@ export function collectClaudeCode(db, opts = {}) {
         const msgKey = `${sessionId}:${mid}`;
         const { model_id, effort } = resolveModel(msg.model, known);
         const cc = u.cache_creation || {};
-        const w5 = num(u.claude_cache_creation_5_m_tokens ?? cc.ephemeral_5m_input_tokens);
-        const w1 = num(u.claude_cache_creation_1_h_tokens ?? cc.ephemeral_1h_input_tokens);
-        const cacheWrite = num(u.cache_creation_input_tokens) || w5 + w1;
+        const w5 = num(u.claude_cache_creation_5_m_tokens ?? cc.ephemeral_5m_input_tokens ?? u.ephemeral_5m_input_tokens);
+        const w1 = num(u.claude_cache_creation_1_h_tokens ?? cc.ephemeral_1h_input_tokens ?? u.ephemeral_1h_input_tokens);
+        const cacheWrite = w5 + w1 > 0 ? Math.max(num(u.cache_creation_input_tokens), w5 + w1) : num(u.cache_creation_input_tokens);
         const inTok = num(u.input_tokens);
         const outTok = num(u.output_tokens);
         const cacheRead = num(u.cache_read_input_tokens);
@@ -181,12 +190,17 @@ export function collectClaudeCode(db, opts = {}) {
           reqStart && tInfo.firstTextMs && tInfo.firstTextMs >= reqStart
             ? Math.max(1, Math.round(tInfo.firstTextMs - reqStart))
             : null;
-        // Keep ttft_ms = null when first-token timestamp isn't cleanly recorded
         const ttft_ms = null;
-        const { tpot_ms, tok_per_sec } = computeSpeedMetrics(outTok, latency_ms || 0);
+        const speed = computeSpeedMetrics(outTok, latency_ms ?? 0, {
+          minMs: 250,
+          minTokens: 8,
+          maxTps: 800,
+          confidence: 'medium',
+        });
 
         byMsg.set(msgKey, {
           dedup_key: `cc:${sessionId}:${mid}`,
+          dedup_sig: makeDedupSig('claude-code', created, model_id, inTok, outTok, cacheRead),
           source_tool: 'claude-code',
           created_at: created,
           completed_at: latency_ms && tsMs ? created : null,
@@ -194,7 +208,7 @@ export function collectClaudeCode(db, opts = {}) {
           account_id: null,
           model_id,
           raw_model: msg.model,
-          provider: null,
+          provider: 'anthropic',
           endpoint_mode: endpointModeFromId(msg.id) || 'messages',
           endpoint: null,
           input_tokens: inTok,
@@ -209,9 +223,11 @@ export function collectClaudeCode(db, opts = {}) {
           ttft_ms,
           ttfr_ms,
           ttfa_ms,
-          tpot_ms,
-          tok_per_sec,
+          tpot_ms: speed.tpot_ms,
+          tok_per_sec: speed.tok_per_sec,
+          speed_confidence: speed.speed_confidence,
           latency_ms,
+          is_probe: 0,
           status: 'ok',
           era: mkEra(created, milestoneMs),
           workspace: o.cwd || null,
@@ -221,6 +237,9 @@ export function collectClaudeCode(db, opts = {}) {
             message_id: msg.id || undefined,
             request_id: o.requestId || undefined,
             service_tier: u.service_tier || undefined,
+            speed_confidence: speed.speed_confidence,
+            cache_write_5m_tokens: w5 || undefined,
+            cache_write_1h_tokens: w1 || undefined,
             is_sidechain: o.isSidechain || undefined,
             web_search_requests: u.server_tool_use?.web_search_requests || undefined,
           }),
@@ -253,7 +272,8 @@ export function collectClaudeCode(db, opts = {}) {
 /* ================================================================== */
 export function collectCodex(db, opts = {}) {
   const res = emptyResult('codex');
-  const root = opts.codexSessionsDir || getLocalSourcePaths().codexSessionsDir;
+  const paths = resolveLocalPaths(opts.customPaths);
+  const root = opts.codexSessionsDir || paths.codexSessionsDir;
   if (!exists(root)) {
     res.notes.push('codex: ~/.codex/sessions not found');
     return res;
@@ -263,6 +283,9 @@ export function collectCodex(db, opts = {}) {
   const milestoneMs = milestoneOf(db, opts);
   let files = 0;
   let changed = 0;
+  let latestRateLimit = null;
+  let latestRateTs = 0;
+
   for (const file of walkFiles(root, (p, n) => n.endsWith('.jsonl'), 6)) {
     try {
       files++;
@@ -281,10 +304,11 @@ export function collectCodex(db, opts = {}) {
           t.includes('"token_count"') ||
           t.includes('"user_message"') ||
           t.includes('"task_started"') ||
+          t.includes('"task_complete"') ||
           t.includes('"agent_reasoning"') ||
           t.includes('"agent_message"') ||
-          t.includes('"function_call_output"') ||
-          t.includes('"custom_tool_call_output"') ||
+          t.includes('"function_call') ||
+          t.includes('"custom_tool_call') ||
           t.includes('"response_item"');
         if (!mightMatter) continue;
         const o = parseJsonSafe(t);
@@ -304,42 +328,66 @@ export function collectCodex(db, opts = {}) {
           st.model = p.model || st.model;
           st.effort = p.effort || p.reasoning_effort || p.collaboration_mode?.settings?.reasoning_effort || st.effort || null;
           st.cwd = p.cwd || st.cwd;
-          continue;
-        }
-        if (
-          o.type === 'response_item' &&
-          ((p.type === 'message' && p.role === 'user') ||
-            p.type === 'function_call_output' ||
-            p.type === 'custom_tool_call_output')
-        ) {
-          if (tsMs) {
-            st.turnStartMs = tsMs;
-            st.firstReasonMs = null;
-            st.firstMsgMs = null;
+          if (tsMs && !st.currentTurnStartMs) {
+            st.currentTurnStartMs = tsMs;
           }
           continue;
         }
         if (o.type === 'event_msg' && (p.type === 'user_message' || p.type === 'task_started')) {
           if (tsMs) {
-            st.turnStartMs = tsMs;
+            st.currentTurnStartMs = tsMs;
+            st.nextTurnStartMs = null;
+            st.lastGenEndMs = null;
             st.firstReasonMs = null;
             st.firstMsgMs = null;
           }
           continue;
         }
+        if (o.type === 'response_item') {
+          if (p.type === 'message' && p.role === 'user') {
+            if (tsMs) {
+              st.currentTurnStartMs = tsMs;
+              st.nextTurnStartMs = null;
+              st.lastGenEndMs = null;
+              st.firstReasonMs = null;
+              st.firstMsgMs = null;
+            }
+          } else if (p.type === 'function_call' || p.type === 'custom_tool_call' || (p.type === 'message' && p.role === 'assistant')) {
+            // LLM generation finished here (before tool execution and before token_count flush)
+            if (tsMs && st.currentTurnStartMs && tsMs >= st.currentTurnStartMs) {
+              st.lastGenEndMs = tsMs;
+            }
+          } else if (p.type === 'function_call_output' || p.type === 'custom_tool_call_output') {
+            // Tool execution finished; marks the start of the NEXT LLM call, NOT the just-finished one!
+            if (tsMs) st.nextTurnStartMs = tsMs;
+          }
+          continue;
+        }
         if (o.type === 'event_msg' && p.type === 'agent_reasoning') {
-          if (tsMs && st.turnStartMs && tsMs >= st.turnStartMs && !st.firstReasonMs) {
-            st.firstReasonMs = tsMs;
+          if (tsMs && st.currentTurnStartMs && tsMs >= st.currentTurnStartMs) {
+            if (!st.firstReasonMs) st.firstReasonMs = tsMs;
+            st.lastGenEndMs = tsMs;
           }
           continue;
         }
         if (o.type === 'event_msg' && p.type === 'agent_message') {
-          if (tsMs && st.turnStartMs && tsMs >= st.turnStartMs && !st.firstMsgMs) {
-            st.firstMsgMs = tsMs;
+          if (tsMs && st.currentTurnStartMs && tsMs >= st.currentTurnStartMs) {
+            if (!st.firstMsgMs) st.firstMsgMs = tsMs;
+            st.lastGenEndMs = tsMs;
           }
           continue;
         }
-        if (o.type === 'event_msg' && p.type === 'token_count' && p.info) {
+        if (o.type === 'event_msg' && p.type === 'token_count') {
+          // Capture non-secret rate_limits metadata whenever present
+          if (p.rate_limits && typeof p.rate_limits === 'object' && tsMs && tsMs >= latestRateTs) {
+            latestRateTs = tsMs;
+            latestRateLimit = {
+              rl: p.rate_limits,
+              originator: st.originator || null,
+              provider: st.model_provider || 'openai',
+            };
+          }
+          if (!p.info) continue;
           const last = p.info.last_token_usage;
           const total = p.info.total_token_usage;
           if (!last) continue;
@@ -357,10 +405,15 @@ export function collectCodex(db, opts = {}) {
           const sid = st.session_id || path.basename(file, '.jsonl');
 
           const reqStart =
-            st.turnStartMs && tsMs && tsMs > st.turnStartMs && tsMs - st.turnStartMs <= 600000
-              ? st.turnStartMs
+            st.currentTurnStartMs && tsMs && tsMs > st.currentTurnStartMs && tsMs - st.currentTurnStartMs <= 600000
+              ? st.currentTurnStartMs
               : null;
-          const latency_ms = reqStart && tsMs ? Math.round(tsMs - reqStart) : null;
+          // Prefer real LLM generation end (custom_tool_call/function_call/agent_message) over tool-output-delayed token_count
+          const genEnd =
+            reqStart && st.lastGenEndMs && st.lastGenEndMs > reqStart && st.lastGenEndMs <= tsMs
+              ? st.lastGenEndMs
+              : tsMs;
+          const latency_ms = reqStart && genEnd && genEnd > reqStart ? Math.round(genEnd - reqStart) : null;
           const ttfr_ms =
             reqStart && st.firstReasonMs && st.firstReasonMs >= reqStart
               ? Math.max(1, Math.round(st.firstReasonMs - reqStart))
@@ -369,15 +422,20 @@ export function collectCodex(db, opts = {}) {
             reqStart && st.firstMsgMs && st.firstMsgMs >= reqStart
               ? Math.max(1, Math.round(st.firstMsgMs - reqStart))
               : null;
-          // Do not fabricate ttft_ms when first-token timestamp isn't recorded cleanly
           const ttft_ms = null;
-          const { tpot_ms, tok_per_sec } = computeSpeedMetrics(outTok + reasoning, latency_ms || 0);
+          const speed = computeSpeedMetrics(outTok + reasoning, latency_ms ?? 0, {
+            minMs: 250,
+            minTokens: 8,
+            maxTps: 800,
+            confidence: st.lastGenEndMs ? 'medium' : 'estimated',
+          });
 
           res.events.push({
             dedup_key: `codex:${sid}:${ln.lineNo}`,
+            dedup_sig: makeDedupSig('codex', created, model_id, inTok, outTok, cached),
             source_tool: 'codex',
             created_at: created,
-            completed_at: latency_ms && created ? created : null,
+            completed_at: latency_ms && genEnd ? new Date(genEnd).toISOString() : null,
             session_id: sid,
             account_id: null,
             model_id,
@@ -395,9 +453,11 @@ export function collectCodex(db, opts = {}) {
             ttft_ms,
             ttfr_ms,
             ttfa_ms,
-            tpot_ms,
-            tok_per_sec,
+            tpot_ms: speed.tpot_ms,
+            tok_per_sec: speed.tok_per_sec,
+            speed_confidence: speed.speed_confidence,
             latency_ms,
+            is_probe: 0,
             status: 'ok',
             era: mkEra(created, milestoneMs),
             workspace: st.cwd || null,
@@ -405,10 +465,14 @@ export function collectCodex(db, opts = {}) {
             effort: effort || st.effort || null,
             meta_json: JSON.stringify({
               originator: st.originator || undefined,
+              speed_confidence: speed.speed_confidence,
               total_tokens_so_far: totalTokens >= 0 ? totalTokens : undefined,
             }),
           });
-          if (tsMs) st.turnStartMs = tsMs;
+          // Advance turn start to the tool output completion (for the next turn) or this timestamp
+          st.currentTurnStartMs = st.nextTurnStartMs || tsMs || st.currentTurnStartMs;
+          st.nextTurnStartMs = null;
+          st.lastGenEndMs = null;
           st.firstReasonMs = null;
           st.firstMsgMs = null;
         }
@@ -417,6 +481,29 @@ export function collectCodex(db, opts = {}) {
     } catch (e) {
       res.errors.push(`codex[${path.basename(file)}]: ${e.message}`);
     }
+  }
+  if (latestRateLimit?.rl) {
+    const rl = latestRateLimit.rl;
+    const pUsed = numOrNull(rl.primary?.used_percent);
+    const sUsed = numOrNull(rl.secondary?.used_percent);
+    res.accountIntel.push({
+      account_id: 'codex-default',
+      source_tool: 'codex',
+      provider: latestRateLimit.provider || 'openai',
+      display_name: latestRateLimit.originator ? `Codex (${latestRateLimit.originator})` : 'Codex',
+      detected_plan: typeof rl.plan_type === 'string' && rl.plan_type.trim() ? rl.plan_type.trim().toLowerCase() : null,
+      detected_tier_source: 'codex_stream_rate_limits',
+      detected_tier_confidence: rl.plan_type ? 'high' : 'medium',
+      fast_tier: false,
+      quota_5h_remaining_pct: pUsed !== null ? Math.max(0, Math.min(100, 100 - pUsed)) : null,
+      quota_5h_reset_at: toIso(rl.primary?.resets_at),
+      quota_7d_remaining_pct: sUsed !== null ? Math.max(0, Math.min(100, 100 - sUsed)) : null,
+      quota_7d_reset_at: toIso(rl.secondary?.resets_at),
+      metadata_json: {
+        originator: latestRateLimit.originator || undefined,
+        limit_id: rl.limit_id || undefined,
+      },
+    });
   }
   res.counts.codex = res.events.length;
   res.notes.push(`codex: ${files} files, ${changed} changed, +${res.events.length} requests`);
@@ -459,7 +546,7 @@ function loadOpencodePartTimings(src, messageIds) {
   return byMsg;
 }
 
-function computeOpencodeLegacyTiming(reqStart, completedMs, outTok, reasoning, parts) {
+function computeOpencodeLegacyTiming(reqStart, completedMs, outTok, reasoning, parts, finish = null) {
   let firstReason = null;
   let firstText = null;
   const intervals = [];
@@ -491,14 +578,36 @@ function computeOpencodeLegacyTiming(reqStart, completedMs, outTok, reasoning, p
   const ttfa_ms = firstText !== null && reqStart > 0 ? Math.max(1, Math.round(firstText - reqStart)) : null;
   const ttft_ms = firstTok !== null && reqStart > 0 ? Math.max(1, Math.round(firstTok - reqStart)) : null;
 
-  const genMs = mergeIntervalsMs(intervals);
-  const { tpot_ms, tok_per_sec } = computeSpeedMetrics(outTok + reasoning, genMs);
   const latency_ms =
     completedMs !== null && reqStart > 0 && completedMs >= reqStart
       ? Math.max(0, Math.round(completedMs - reqStart))
       : null;
 
-  return { ttft_ms, ttfr_ms, ttfa_ms, tpot_ms, tok_per_sec, latency_ms };
+  const genTokens = outTok + reasoning;
+  const partMs = mergeIntervalsMs(intervals);
+  let speed = { tpot_ms: null, tok_per_sec: null, speed_confidence: 'unknown' };
+  // For tool-calls turns, reasoning+text parts exclude tool argument streaming tokens; prefer completed-firstTok span
+  if (finish !== 'tool-calls' && partMs >= 250) {
+    speed = computeSpeedMetrics(genTokens, partMs, { minMs: 250, minTokens: 8, maxTps: 800, confidence: 'high' });
+  }
+  if (speed.tok_per_sec === null && completedMs !== null && firstTok !== null && completedMs - firstTok >= 250) {
+    speed = computeSpeedMetrics(genTokens, completedMs - firstTok, {
+      minMs: 250,
+      minTokens: 8,
+      maxTps: 800,
+      confidence: finish === 'tool-calls' ? 'estimated' : 'medium',
+    });
+  }
+
+  return {
+    ttft_ms,
+    ttfr_ms,
+    ttfa_ms,
+    tpot_ms: speed.tpot_ms,
+    tok_per_sec: speed.tok_per_sec,
+    speed_confidence: speed.speed_confidence,
+    latency_ms,
+  };
 }
 
 function computeOpencodeV2Timing(d, rowTimeCreated, outTok, reasoning) {
@@ -529,23 +638,43 @@ function computeOpencodeV2Timing(d, rowTimeCreated, outTok, reasoning) {
   const ttft_ms = firstTok !== null && reqStart > 0 ? Math.max(1, Math.round(firstTok - reqStart)) : null;
 
   let genMs = 0;
+  let confidence = 'medium';
   if (streamEnd !== null) {
-    if (firstReason !== null && streamEnd > firstReason) genMs = streamEnd - firstReason;
-    else if (firstText !== null && streamEnd > firstText) genMs = streamEnd - firstText;
-    else if (reqStart > 0 && streamEnd > reqStart) genMs = streamEnd - reqStart;
+    if (firstTok !== null && streamEnd > firstTok) {
+      genMs = streamEnd - firstTok;
+      confidence = 'high';
+    } else if (reqStart > 0 && streamEnd > reqStart) {
+      genMs = streamEnd - reqStart;
+      confidence = 'medium';
+    }
   }
-  const { tpot_ms, tok_per_sec } = computeSpeedMetrics(outTok + reasoning, genMs);
+  const speed = computeSpeedMetrics(outTok + reasoning, genMs, {
+    minMs: 250,
+    minTokens: 8,
+    maxTps: 800,
+    confidence,
+  });
   const latency_ms =
     streamEnd !== null && reqStart > 0 && streamEnd >= reqStart
       ? Math.max(0, Math.round(streamEnd - reqStart))
       : null;
 
-  return { ttft_ms, ttfr_ms, ttfa_ms, tpot_ms, tok_per_sec, latency_ms, streamEnd };
+  return {
+    ttft_ms,
+    ttfr_ms,
+    ttfa_ms,
+    tpot_ms: speed.tpot_ms,
+    tok_per_sec: speed.tok_per_sec,
+    speed_confidence: speed.speed_confidence,
+    latency_ms,
+    streamEnd,
+  };
 }
 
 export function collectOpencode(db, opts = {}) {
   const res = emptyResult('opencode');
-  const file = opts.opencodeDb || findOpencodeDb(getLocalSourcePaths().opencodeDirs);
+  const paths = resolveLocalPaths(opts.customPaths);
+  const file = opts.opencodeDb || findOpencodeDb(paths.opencodeDirs);
   if (!file) {
     res.notes.push('opencode: opencode.db not found');
     return res;
@@ -562,21 +691,52 @@ export function collectOpencode(db, opts = {}) {
     const dirTag = path.basename(path.dirname(file));
     const maxRows = opts.maxRows ?? 500000;
     const emittedDedupKeys = new Set();
+    // Cross-session clone/fork dedup map: dedup_sig -> first session_id seen
+    const seenSigSession = new Map();
+    let clonedSkipped = 0;
     let legacyChanged = 0;
     let v2Changed = 0;
+
+    // Seed cross-run dedup_sig awareness from DB when dedup_sig column is available
+    if (db) {
+      try {
+        const reqCols = tableColumns(db, 'requests');
+        if (reqCols.includes('dedup_sig')) {
+          const existing = db
+            .prepare("SELECT dedup_sig, session_id FROM requests WHERE source_tool = 'opencode' AND dedup_sig IS NOT NULL LIMIT 250000")
+            .all();
+          for (const er of existing) {
+            if (er.dedup_sig && !seenSigSession.has(er.dedup_sig)) {
+              seenSigSession.set(er.dedup_sig, er.session_id || '');
+            }
+          }
+        }
+      } catch (err) {
+        debugLog(err, 'collectOpencode:seedDedupSig');
+      }
+    }
 
     /* ---- Pass 1: Legacy `message` + `part` schema ---- */
     if (hasTable(src, 'message')) {
       const key = `opencode:${dirTag}`;
       const cur = getCursor(db, key);
       const last = num(cur.last_id, 0);
+      const lastMsgId = typeof cur.extra?.lastMsgId === 'string' ? cur.extra.lastMsgId : '';
       const msgCols = tableColumns(src, 'message');
       const timeCol = msgCols.includes('time_updated') ? 'time_updated' : 'time_created';
-      const rows = src
-        .prepare(
-          `SELECT id, session_id, time_created, ${timeCol} AS time_updated, data FROM message WHERE ${timeCol} > ? ORDER BY ${timeCol} ASC, id ASC LIMIT ?`,
-        )
-        .all(last, maxRows);
+      const rows = last > 0 && lastMsgId
+        ? src
+            .prepare(
+              `SELECT id, session_id, time_created, ${timeCol} AS time_updated, data FROM message
+                WHERE (${timeCol} > ?) OR (${timeCol} = ? AND id > ?)
+                ORDER BY ${timeCol} ASC, id ASC LIMIT ?`,
+            )
+            .all(last, last, lastMsgId, maxRows)
+        : src
+            .prepare(
+              `SELECT id, session_id, time_created, ${timeCol} AS time_updated, data FROM message WHERE ${timeCol} > ? ORDER BY ${timeCol} ASC, id ASC LIMIT ?`,
+            )
+            .all(last, maxRows);
       legacyChanged = rows.length;
 
       // session metadata: ONLY these columns (never the credential/account tables)
@@ -592,8 +752,13 @@ export function collectOpencode(db, opts = {}) {
       const parsedRows = [];
       const assistantIds = [];
       let maxUpdated = last;
+      let maxUpdatedId = lastMsgId;
       for (const m of rows) {
-        maxUpdated = Math.max(maxUpdated, num(m.time_updated));
+        const tu = num(m.time_updated);
+        if (tu > maxUpdated || (tu === maxUpdated && String(m.id || '') > maxUpdatedId)) {
+          maxUpdated = tu;
+          maxUpdatedId = String(m.id || '');
+        }
         const d = parseJsonSafe(m.data);
         if (!d || d.role !== 'assistant') continue;
         parsedRows.push({ m, d });
@@ -617,13 +782,29 @@ export function collectOpencode(db, opts = {}) {
         const reqStart = num(d.time?.created) || num(m.time_created);
         const created = toIso(reqStart || m.time_created);
         const completedIso = toIso(completed);
+        const dedup_sig = makeDedupSig('opencode', created, model_id, inTok, outTok, cr);
+        const prevSess = seenSigSession.get(dedup_sig);
+        if (prevSess !== undefined && prevSess !== (m.session_id || '')) {
+          clonedSkipped++;
+          continue;
+        }
+        if (prevSess === undefined) seenSigSession.set(dedup_sig, m.session_id || '');
+
         const sess = sessions.get(m.session_id) || {};
-        const timing = computeOpencodeLegacyTiming(reqStart, numOrNull(completed), outTok, reasoning, partTimings.get(m.id));
+        const timing = computeOpencodeLegacyTiming(
+          reqStart,
+          numOrNull(completed),
+          outTok,
+          reasoning,
+          partTimings.get(m.id),
+          d.finish || null,
+        );
         const dedup_key = `opencode:${m.id}`;
         emittedDedupKeys.add(dedup_key);
 
         res.events.push({
           dedup_key,
+          dedup_sig,
           source_tool: 'opencode',
           created_at: created,
           completed_at: completedIso,
@@ -646,7 +827,9 @@ export function collectOpencode(db, opts = {}) {
           ttfa_ms: timing.ttfa_ms,
           tpot_ms: timing.tpot_ms,
           tok_per_sec: timing.tok_per_sec,
+          speed_confidence: timing.speed_confidence,
           latency_ms: timing.latency_ms,
+          is_probe: 0,
           reported_cost_usd: numOrNull(d.cost),
           status: d.error ? 'error' : 'ok',
           era: mkEra(created, milestoneMs),
@@ -655,10 +838,22 @@ export function collectOpencode(db, opts = {}) {
           parent_session_id: sess.parent_id || null,
           agent_name: d.agent || d.mode || null,
           effort: d.variant || effort || null,
-          meta_json: JSON.stringify({ finish: d.finish || undefined, error: d.error?.name || undefined, schema: 'v1' }),
+          meta_json: JSON.stringify({
+            finish: d.finish || undefined,
+            error: d.error?.name || undefined,
+            speed_confidence: timing.speed_confidence,
+            schema: 'v1',
+          }),
         });
       }
-      if (rows.length) res.cursorUpdates.push({ key, last_id: String(maxUpdated), line_no: rows.length });
+      if (rows.length) {
+        res.cursorUpdates.push({
+          key,
+          last_id: String(maxUpdated),
+          line_no: rows.length,
+          extra: { lastMsgId: maxUpdatedId },
+        });
+      }
     }
 
     /* ---- Pass 2: OpenCode v2 `session_message` + `session_v2` schema ---- */
@@ -666,6 +861,7 @@ export function collectOpencode(db, opts = {}) {
       const keyV2 = `opencode_v2:${dirTag}`;
       const curV2 = getCursor(db, keyV2);
       const lastV2 = num(curV2.last_id, 0);
+      const lastMsgIdV2 = typeof curV2.extra?.lastMsgId === 'string' ? curV2.extra.lastMsgId : '';
       const smCols = tableColumns(src, 'session_message');
       const timeColV2 = smCols.includes('time_updated') ? 'time_updated' : 'time_created';
       const hasSessV2 = hasTable(src, 'session_v2');
@@ -683,18 +879,33 @@ export function collectOpencode(db, opts = {}) {
         if (svCols.includes('title')) selectParts.push('sv.title AS sess_title');
         if (svCols.includes('directory')) selectParts.push('sv.directory AS sess_directory');
         if (svCols.includes('parent_id')) selectParts.push('sv.parent_id AS sess_parent_id');
+        if (svCols.includes('fork_session_id')) selectParts.push('sv.fork_session_id AS sess_fork_id');
       }
       const joinSql = hasSessV2 ? 'LEFT JOIN session_v2 sv ON sv.id = sm.session_id ' : '';
-      const v2Rows = src
-        .prepare(
-          `SELECT ${selectParts.join(', ')} FROM session_message sm ${joinSql}WHERE sm.type IN ('assistant', 'compaction') AND sm.${timeColV2} > ? ORDER BY sm.${timeColV2} ASC, sm.id ASC LIMIT ?`,
-        )
-        .all(lastV2, maxRows);
+      const v2Rows = lastV2 > 0 && lastMsgIdV2
+        ? src
+            .prepare(
+              `SELECT ${selectParts.join(', ')} FROM session_message sm ${joinSql}
+                WHERE sm.type IN ('assistant', 'compaction')
+                  AND ((sm.${timeColV2} > ?) OR (sm.${timeColV2} = ? AND sm.id > ?))
+                ORDER BY sm.${timeColV2} ASC, sm.id ASC LIMIT ?`,
+            )
+            .all(lastV2, lastV2, lastMsgIdV2, maxRows)
+        : src
+            .prepare(
+              `SELECT ${selectParts.join(', ')} FROM session_message sm ${joinSql}WHERE sm.type IN ('assistant', 'compaction') AND sm.${timeColV2} > ? ORDER BY sm.${timeColV2} ASC, sm.id ASC LIMIT ?`,
+            )
+            .all(lastV2, maxRows);
       v2Changed = v2Rows.length;
 
       let maxUpdatedV2 = lastV2;
+      let maxUpdatedIdV2 = lastMsgIdV2;
       for (const sm of v2Rows) {
-        maxUpdatedV2 = Math.max(maxUpdatedV2, num(sm.time_updated));
+        const tu = num(sm.time_updated);
+        if (tu > maxUpdatedV2 || (tu === maxUpdatedV2 && String(sm.id || '') > maxUpdatedIdV2)) {
+          maxUpdatedV2 = tu;
+          maxUpdatedIdV2 = String(sm.id || '');
+        }
         const dedup_key = `opencode:${sm.id}`;
         if (emittedDedupKeys.has(dedup_key)) continue;
         const d = parseJsonSafe(sm.data);
@@ -714,10 +925,18 @@ export function collectOpencode(db, opts = {}) {
         const timing = computeOpencodeV2Timing(d, sm.time_created, outTok, reasoning);
         const created = toIso(d.time?.created ?? sm.time_created);
         const completedIso = toIso(timing.streamEnd);
+        const dedup_sig = makeDedupSig('opencode', created, model_id, inTok, outTok, cr);
+        const prevSess = seenSigSession.get(dedup_sig);
+        if (prevSess !== undefined && prevSess !== (sm.session_id || '')) {
+          clonedSkipped++;
+          continue;
+        }
+        if (prevSess === undefined) seenSigSession.set(dedup_sig, sm.session_id || '');
         emittedDedupKeys.add(dedup_key);
 
         res.events.push({
           dedup_key,
+          dedup_sig,
           source_tool: 'opencode',
           created_at: created,
           completed_at: completedIso,
@@ -740,24 +959,34 @@ export function collectOpencode(db, opts = {}) {
           ttfa_ms: timing.ttfa_ms,
           tpot_ms: timing.tpot_ms,
           tok_per_sec: timing.tok_per_sec,
+          speed_confidence: timing.speed_confidence,
           latency_ms: timing.latency_ms,
+          is_probe: 0,
           reported_cost_usd: numOrNull(d.cost),
           status: d.error ? 'error' : 'ok',
           era: mkEra(created, milestoneMs),
           workspace: d.path?.cwd || sm.sess_directory || null,
           title: sm.sess_title || null,
-          parent_session_id: sm.sess_parent_id || null,
+          parent_session_id: sm.sess_parent_id || sm.sess_fork_id || null,
           agent_name: d.agent || d.mode || (sm.type === 'compaction' ? 'compaction' : null),
           effort: variant || effort || null,
           meta_json: JSON.stringify({
             finish: d.finish || undefined,
             error: d.error?.name || undefined,
             msg_type: sm.type || undefined,
+            speed_confidence: timing.speed_confidence,
             schema: 'v2',
           }),
         });
       }
-      if (v2Rows.length) res.cursorUpdates.push({ key: keyV2, last_id: String(maxUpdatedV2), line_no: v2Rows.length });
+      if (v2Rows.length) {
+        res.cursorUpdates.push({
+          key: keyV2,
+          last_id: String(maxUpdatedV2),
+          line_no: v2Rows.length,
+          extra: { lastMsgId: maxUpdatedIdV2 },
+        });
+      }
     }
 
     /* ---- Pass 3: One-time historical timing backfill for pre-v0.2 OpenCode rows ---- */
@@ -800,6 +1029,7 @@ export function collectOpencode(db, opts = {}) {
               num(tk.output),
               num(tk.reasoning),
               partMap.get(m.id),
+              d.finish || null,
             );
             if (
               timing.ttft_ms !== null ||
@@ -853,7 +1083,9 @@ export function collectOpencode(db, opts = {}) {
           }
         }
 
-        res.cursorUpdates.push({ key: bfKey, last_id: 'done', line_no: res.timingBackfills.length });
+        if (missingRows.length < 50000) {
+          res.cursorUpdates.push({ key: bfKey, last_id: 'done', line_no: res.timingBackfills.length });
+        }
       } catch (err) {
         debugLog(err, 'collectOpencode:timingBackfill');
       }
@@ -861,7 +1093,7 @@ export function collectOpencode(db, opts = {}) {
 
     res.counts.opencode = res.events.length;
     res.notes.push(
-      `opencode: v1=${legacyChanged}, v2=${v2Changed} changed messages, +${res.events.length} requests, ${res.timingBackfills.length} timing backfills`,
+      `opencode: v1=${legacyChanged}, v2=${v2Changed} changed messages, +${res.events.length} requests, ${clonedSkipped} cloned/forked dupes skipped, ${res.timingBackfills.length} timing backfills`,
     );
   } catch (e) {
     res.errors.push(`opencode: ${e.message}`);
@@ -896,11 +1128,30 @@ export function normalizeGenericRecord(o, { defaultTool, known, ctx, milestoneMs
   const { model_id, effort } = resolveModel(rawModel || 'unknown', known);
   const created = toIso(o.created_at ?? o.timestamp ?? o.ts ?? o.time ?? o.createdAt);
   const tool = SOURCE_TOOLS.includes(o.source_tool) ? o.source_tool : defaultTool;
-  const inTok = num(input);
+  const isInclusiveInput =
+    o.uncached_input_tokens === undefined &&
+    (o.prompt_tokens !== undefined || u.prompt_tokens !== undefined || u.input_tokens_details?.cached_tokens !== undefined);
+  const isInclusiveOutput =
+    o.completion_tokens !== undefined ||
+    u.completion_tokens !== undefined ||
+    u.output_tokens_details?.reasoning_tokens !== undefined ||
+    u.completion_tokens_details?.reasoning_tokens !== undefined;
+  const rawIn = num(input);
+  const rawOut = num(output);
   const cr = num(cacheRead);
+  const reas = num(reasoning);
+  const inTok = isInclusiveInput && cr > 0 && rawIn >= cr ? rawIn - cr : rawIn;
+  const outTok = isInclusiveOutput && reas > 0 && rawOut >= reas ? rawOut - reas : rawOut;
   const mode = ENDPOINT_MODES.includes(o.endpoint_mode) ? o.endpoint_mode : endpointModeFromId(o.id || o.response_id || o.request_id) || 'unknown';
+  const rawTps = numOrNull(o.tok_per_sec ?? o.tokPerSec);
+  const latMs = numOrNull(o.latency_ms ?? o.duration_ms ?? o.duration ?? o.latencyMs);
+  const guardedSpeed =
+    rawTps !== null && rawTps > 0 && rawTps <= 800
+      ? { tpot_ms: numOrNull(o.tpot_ms ?? o.tpotMs), tok_per_sec: rawTps, speed_confidence: 'medium' }
+      : computeSpeedMetrics(outTok + reas, latMs ?? 0, { minMs: 250, minTokens: 8, maxTps: 800, confidence: 'medium' });
   return {
     dedup_key: o.dedup_key || `${tool}:${o.id || o.request_id || o.response_id || sha1(seed)}`,
+    dedup_sig: o.dedup_sig || makeDedupSig(tool, created, model_id, inTok, outTok, cr),
     source_tool: tool,
     created_at: created,
     completed_at: toIso(o.completed_at),
@@ -913,21 +1164,23 @@ export function normalizeGenericRecord(o, { defaultTool, known, ctx, milestoneMs
     endpoint_mode: mode,
     endpoint: o.endpoint ?? o.path ?? null,
     input_tokens: inTok,
-    output_tokens: num(output),
+    output_tokens: outTok,
     cache_read_tokens: cr,
     cache_write_tokens: num(cacheWrite),
     cache_write_5m_tokens: numOrNull(o.cache_write_5m_tokens) ?? undefined,
     cache_write_1h_tokens: numOrNull(o.cache_write_1h_tokens) ?? undefined,
-    reasoning_tokens: num(reasoning),
+    reasoning_tokens: reas,
     compressed_tokens: numOrNull(o.compressed_tokens ?? o.tokens_compressed),
     context_tokens: o.context_tokens !== undefined ? num(o.context_tokens) : inTok + cr,
     context_window: numOrNull(o.context_window) ?? ctx.get(model_id) ?? null,
     ttft_ms: numOrNull(o.ttft_ms ?? o.ttftMs),
     ttfr_ms: numOrNull(o.ttfr_ms ?? o.ttfrMs),
     ttfa_ms: numOrNull(o.ttfa_ms ?? o.ttfaMs),
-    tpot_ms: numOrNull(o.tpot_ms ?? o.tpotMs),
-    tok_per_sec: numOrNull(o.tok_per_sec ?? o.tokPerSec),
-    latency_ms: numOrNull(o.latency_ms ?? o.duration_ms ?? o.duration ?? o.latencyMs),
+    tpot_ms: guardedSpeed.tpot_ms,
+    tok_per_sec: guardedSpeed.tok_per_sec,
+    speed_confidence: guardedSpeed.speed_confidence,
+    latency_ms: latMs,
+    is_probe: inTok + outTok + cr + num(cacheWrite) + reas <= 0 ? 1 : 0,
     provider_cost_usd: numOrNull(o.provider_cost_usd),
     reported_cost_usd: numOrNull(o.reported_cost_usd ?? o.cost_usd ?? o.cost),
     combo_name: o.combo_name ?? null,
@@ -983,7 +1236,8 @@ export function collectIngest(db, opts = {}) {
 /** 9Router: any *.jsonl usage logs and SQLite files with a usage-like table (best-effort, read-only). */
 export function collect9Router(db, opts = {}) {
   const res = emptyResult('9router');
-  const dirs = (opts.router9Dirs || getLocalSourcePaths().router9Dirs).filter(exists);
+  const paths = resolveLocalPaths(opts.customPaths);
+  const dirs = (opts.router9Dirs || paths.router9Dirs).filter(exists);
   if (!dirs.length) {
     res.notes.push('9router: no data dir found');
     return res;
