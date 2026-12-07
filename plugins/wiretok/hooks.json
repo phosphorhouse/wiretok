@@ -3,28 +3,52 @@
     "SessionStart": [
       {
         "type": "command",
-        "command": "node --no-warnings ./hooks/capture.mjs",
+        "command": "..\\..\\bin\\wiretok-hook.exe || node --no-warnings ./hooks/capture.mjs",
         "timeout": 5
       }
     ],
     "PreInvocation": [
       {
         "type": "command",
-        "command": "node --no-warnings ./hooks/capture.mjs",
+        "command": "..\\..\\bin\\wiretok-hook.exe || node --no-warnings ./hooks/capture.mjs",
         "timeout": 3
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "..\\..\\bin\\wiretok-hook.exe || node --no-warnings ./hooks/capture.mjs",
+            "timeout": 2
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "..\\..\\bin\\wiretok-hook.exe || node --no-warnings ./hooks/capture.mjs",
+            "timeout": 2
+          }
+        ]
       }
     ],
     "PostInvocation": [
       {
         "type": "command",
-        "command": "node --no-warnings ./hooks/capture.mjs",
+        "command": "..\\..\\bin\\wiretok-hook.exe || node --no-warnings ./hooks/capture.mjs",
         "timeout": 5
       }
     ],
     "Stop": [
       {
         "type": "command",
-        "command": "node --no-warnings ./hooks/capture.mjs",
+        "command": "..\\..\\bin\\wiretok-hook.exe || node --no-warnings ./hooks/capture.mjs",
         "timeout": 5
       }
     ]

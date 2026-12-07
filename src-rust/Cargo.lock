@@ -4547,7 +4547,7 @@ dependencies = [
 
 [[package]]
 name = "wiretok"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -4558,8 +4558,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "wiretok-hook"
+version = "0.4.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "wiretok-scan"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "rayon",
  "serde",

@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  Portable Windows x64 release builder for Wiretok Rust binaries (`wiretok-scan.exe` and `wiretok.exe`).
+  Portable Windows x64 release builder for `wiretok-hook.exe`, `wiretok-scan.exe`, and `wiretok.exe`.
 .DESCRIPTION
   Discovers Visual Studio MSVC linker (`link.exe`) and Windows SDK libraries automatically so MSYS2
   or GNU tools earlier on PATH never break MSVC linking. Contains zero hardcoded user paths.
@@ -63,27 +63,43 @@ try {
         if ($LASTEXITCODE -ne 0) { throw "cargo test failed with exit code $LASTEXITCODE" }
     }
 
-    Write-Host "[wiretok-build] Building release binaries (wiretok-scan + wiretok)..."
+    Write-Host "[wiretok-build] Building release binaries (wiretok-hook + wiretok-scan + wiretok)..."
     cargo build --release --workspace
     if ($LASTEXITCODE -ne 0) { throw "cargo build --release failed with exit code $LASTEXITCODE" }
 
-    $releaseDir = Join-Path $scriptRoot "target\release"
-    $scanExe = Join-Path $releaseDir "wiretok-scan.exe"
-    $appExe = Join-Path $releaseDir "wiretok.exe"
+    # Build the shipped hook without JSON features unified in from the desktop package.
+    Write-Host "[wiretok-build] Building the standalone release hook..."
+    cargo build --release -p wiretok-hook
+    if ($LASTEXITCODE -ne 0) { throw "wiretok-hook release build failed with exit code $LASTEXITCODE" }
 
-    foreach ($bin in @($scanExe, $appExe)) {
-        if (-not (Test-Path $bin)) {
+    $targetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $scriptRoot "target" }
+    $releaseDir = Join-Path $targetDir "release"
+    $binaryNames = @("wiretok-hook.exe", "wiretok-scan.exe", "wiretok.exe")
+
+    foreach ($name in $binaryNames) {
+        $bin = Join-Path $releaseDir $name
+        if (-not (Test-Path -LiteralPath $bin -PathType Leaf)) {
             throw "Expected binary missing after build: $bin"
         }
-        $item = Get-Item $bin
+        $item = Get-Item -LiteralPath $bin
         $mb = [Math]::Round($item.Length / 1MB, 2)
         Write-Host ("[wiretok-build] Built {0} ({1} MB / {2} bytes)" -f $item.Name, $mb, $item.Length)
+        if ($name -eq "wiretok-hook.exe" -and $item.Length -ge 300000) {
+            throw "The standalone hook must be under 300,000 bytes. Built $($item.Length) bytes."
+        }
+    }
+
+    if (-not $SkipChecks) {
+        Write-Host "[wiretok-build] Running wiretok-hook --self-test..."
+        & (Join-Path $releaseDir "wiretok-hook.exe") --self-test
+        if ($LASTEXITCODE -ne 0) { throw "wiretok-hook --self-test failed with exit code $LASTEXITCODE" }
     }
 
     if ($OutDir -ne "") {
         New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
-        Copy-Item -Force $scanExe (Join-Path $OutDir "wiretok-scan.exe")
-        Copy-Item -Force $appExe (Join-Path $OutDir "wiretok.exe")
+        foreach ($name in $binaryNames) {
+            Copy-Item -Force -LiteralPath (Join-Path $releaseDir $name) -Destination (Join-Path $OutDir $name)
+        }
         Write-Host "[wiretok-build] Staged release binaries to $OutDir"
     }
 } finally {

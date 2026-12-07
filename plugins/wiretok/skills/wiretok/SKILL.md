@@ -9,7 +9,7 @@ description: >-
   GitHub Copilot CLI, SillyTavern, and Hermes Agent.
 ---
 
-# Wiretok Skill (`v0.3`)
+# Wiretok Skill (`v0.4`)
 
 Wiretok tracks passive, update-proof telemetry in `~/.wiretok/wiretok.sqlite` across Antigravity 2.0, Antigravity IDE/CLI, OmniRoute, 9Router, Claude Code, Codex CLI, OpenCode, Cherry Studio, Cursor, GitHub Copilot CLI, SillyTavern, Hermes Agent, and raw SSE captures.
 
@@ -19,6 +19,10 @@ Resolve the CLI cleanly using global `wiretok` or relative to `$PLUGIN_ROOT`:
 WT="node --no-warnings \"$PLUGIN_ROOT/../../bin/wiretok.mjs\""
 # or if installed globally: wiretok <subcommand> --json
 ```
+
+## Hook Telemetry
+
+On Windows, the plugin uses `wiretok-hook.exe` when available and falls back to the Node.js hook otherwise. `PreToolUse` and `PostToolUse` record timestamps and tool call IDs for timing without logging tool arguments or raw errors.
 
 ## Quick CLI Commands (Always pass `--json` for structured facts)
 
@@ -38,6 +42,10 @@ WT="node --no-warnings \"$PLUGIN_ROOT/../../bin/wiretok.mjs\""
   `wiretok sessions --limit 20 --json`
 - **Incremental sync across all local sources:**
   `wiretok sync --all --json`
+- **Backfill timing from existing data (`--dry-run` previews changes):**
+  `wiretok backfill-timing [--dry-run] [--source <name>] --json`
+- **Check for UTF-8 BOMs and hook health (`--fix` applies repairs):**
+  `wiretok doctor [--fix] --json`
 - **Pause or resume background collection:**
   `wiretok pause --json` · `wiretok resume --json`
 - **Database maintenance (preview dedup, run dedup, create backup, purge probe noise):**

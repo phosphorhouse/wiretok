@@ -1,0 +1,10 @@
+[package]
+name = "wiretok-hook"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Native lifecycle hook and local context-budget policy for Wiretok"
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"

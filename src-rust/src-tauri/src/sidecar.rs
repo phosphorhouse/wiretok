@@ -779,7 +779,7 @@ mod tests {
         assert!(parse_wiretok_health(r#"{"ok":true,"service":""}"#).is_none());
         assert!(parse_wiretok_health(r#"{"ok":true,"service":"other"}"#).is_none());
         assert!(parse_wiretok_health(r#"{"ok":false,"service":"wiretok"}"#).is_none());
-        let valid = parse_wiretok_health(r#"{"ok":true,"service":"wiretok","version":"0.3.0"}"#);
+        let valid = parse_wiretok_health(r#"{"ok":true,"service":"wiretok","version":"0.4.0"}"#);
         assert!(valid.is_some());
         assert_eq!(valid.unwrap().service.as_deref(), Some("wiretok"));
     }

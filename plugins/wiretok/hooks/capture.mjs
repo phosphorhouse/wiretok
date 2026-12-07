@@ -2,14 +2,16 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
+const homeDir = process.env.USERPROFILE || process.env.HOME || os.homedir();
 const defaultDataDir = process.env.WIRETOK_DATA_DIR
   ? path.resolve(process.env.WIRETOK_DATA_DIR)
-  : path.join(os.homedir(), '.wiretok');
+  : path.join(homeDir, '.wiretok');
 const hookEventsLog = path.join(defaultDataDir, 'hook_events.jsonl');
 const compactPolicyPath = path.join(defaultDataDir, 'compact-policy.json');
 const compactStatePath = path.join(defaultDataDir, 'compact-state.json');
-const googleAccountsJson = path.join(os.homedir(), '.gemini', 'google_accounts.json');
+const googleAccountsJson = path.join(homeDir, '.gemini', 'google_accounts.json');
 
+const MAX_STDIN_BYTES = 256 * 1024;
 const VALID_MODES = new Set(['notify', 'gate', 'auto_inject']);
 const TAIL_STEPS = [65536, 262144, 1048576];
 const STATE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
@@ -27,9 +29,9 @@ function isSafeKey(k) {
 
 function parseJsonSafe(raw) {
   try {
-    return JSON.parse(raw);
-  } catch (err) {
-    debugHook(err);
+    return JSON.parse(raw.replace(/^\uFEFF/, ''));
+  } catch {
+    // Syntax errors can quote input that is not safe to log.
     return null;
   }
 }
@@ -37,17 +39,30 @@ function parseJsonSafe(raw) {
 function readStdin() {
   return new Promise((resolve) => {
     if (process.stdin.isTTY) return resolve('');
-    const chunks = [];
+    const buffer = Buffer.allocUnsafe(MAX_STDIN_BYTES);
+    let length = 0;
     let settled = false;
-    const done = () => {
+    const done = (raw = buffer.toString('utf8', 0, length)) => {
       if (settled) return;
       settled = true;
-      resolve(Buffer.concat(chunks).toString('utf8'));
+      clearTimeout(timer);
+      process.stdin.pause();
+      resolve(raw);
     };
-    process.stdin.on('data', (chunk) => chunks.push(chunk));
-    process.stdin.on('end', done);
-    process.stdin.on('error', done);
-    setTimeout(done, 800).unref();
+    const timer = setTimeout(done, 500);
+    process.stdin.on('data', (chunk) => {
+      if (settled) return;
+      length += chunk.copy(buffer, length);
+      const raw = buffer.toString('utf8', 0, length);
+      const trimmed = raw.trim();
+      // A complete object does not need EOF, which inherited pipes may never send.
+      if (length === MAX_STDIN_BYTES ||
+          (trimmed.startsWith('{') && trimmed.endsWith('}') && parseJsonSafe(trimmed))) {
+        done(raw);
+      }
+    });
+    process.stdin.on('end', () => done());
+    process.stdin.on('error', () => done());
   });
 }
 
@@ -85,11 +100,15 @@ function resolveCompactTarget(targets, rawModel) {
   if (!targets || typeof targets !== 'object') return null;
   const model = normalizeModelSlug(rawModel);
   const rules = [];
-  for (const [k, v] of Object.entries(targets)) {
-    if (k === '__proto__' || k === 'constructor' || k === 'prototype' || !isSafeKey(k)) continue;
+  // Break ties between keys that normalize to the same rule in UTF-8 order, as the native hook does.
+  const entries = Object.entries(targets).sort(([a], [b]) => Buffer.compare(Buffer.from(a), Buffer.from(b)));
+  for (const [k, v] of entries) {
+    const rawPattern = k.trim();
+    const pattern = rawPattern.toLowerCase();
+    if (!isSafeKey(pattern)) continue;
     const n = Number(v);
     if (!Number.isFinite(n) || n <= 0) continue;
-    rules.push({ pattern: k.trim().toLowerCase(), rawPattern: k.trim(), tokens: Math.round(n) });
+    rules.push({ pattern, rawPattern, tokens: Math.round(n) });
   }
   if (!rules.length) return null;
 
@@ -177,9 +196,16 @@ function parseTranscriptChunk(text) {
 
 function readTranscriptContextTail(rawTranscriptPath) {
   if (typeof rawTranscriptPath !== 'string' || !rawTranscriptPath.trim()) return null;
+  let transcriptPath = rawTranscriptPath.trim();
+  if (process.platform === 'win32' && transcriptPath.startsWith('\\\\?\\')) {
+    transcriptPath = transcriptPath.slice(4);
+    if (transcriptPath.slice(0, 4).toUpperCase() === 'UNC\\') {
+      transcriptPath = '\\\\' + transcriptPath.slice(4);
+    }
+  }
   let realPath;
   try {
-    realPath = fs.realpathSync(rawTranscriptPath.trim());
+    realPath = fs.realpathSync(transcriptPath);
   } catch (err) {
     debugHook(err);
     return null;
@@ -247,8 +273,8 @@ function membersFileListsSubagent(membersFile, convId) {
 
 function isSubagentConversation(payload, record, realTranscriptPath) {
   if (payload?.isSubagent === true || payload?.is_subagent === true) return true;
-  const parentId = payload?.parentConversationId || payload?.parent_conversation_id || '';
-  if (typeof parentId === 'string' && parentId.trim().length > 0) return true;
+  if ([payload?.parentConversationId, payload?.parent_conversation_id]
+    .some((id) => typeof id === 'string' && id.trim().length > 0)) return true;
   if (!record.conversationId || !realTranscriptPath) return false;
 
   // Transcript lives at <root>/brain/<convId>/.system_generated/logs/transcript.jsonl
@@ -309,26 +335,25 @@ function writeCompactStateAtomic(stateMap) {
     fs.mkdirSync(defaultDataDir, { recursive: true });
     tmpPath = `${compactStatePath}.${process.pid}.${Date.now()}.tmp`;
     fs.writeFileSync(tmpPath, JSON.stringify(Object.fromEntries(stateMap)), 'utf8');
-    let renamed = false;
     for (let attempt = 0; attempt < 3; attempt++) {
       try {
         fs.renameSync(tmpPath, compactStatePath);
-        renamed = true;
         tmpPath = '';
-        break;
+        return true;
       } catch (err) {
         const code = err && typeof err === 'object' ? err.code : '';
         if (attempt < 2 && (code === 'EPERM' || code === 'EBUSY' || code === 'EACCES')) {
           continue;
         }
         debugHook(err);
+        break;
       }
     }
-    if (!renamed && tmpPath) {
-      fs.copyFileSync(tmpPath, compactStatePath);
-    }
+    fs.copyFileSync(tmpPath, compactStatePath);
+    return true;
   } catch (err) {
     debugHook(err);
+    return false;
   } finally {
     if (tmpPath) {
       try {
@@ -343,8 +368,8 @@ function writeCompactStateAtomic(stateMap) {
 function appendCompactAuditLine(record, action, usedTokens, targetTokens, matchedRule) {
   try {
     const entry = {
-      ts: new Date().toISOString(),
-      tsMs: Date.now(),
+      ts: record.ts,
+      tsMs: record.tsMs,
       hookEventName: 'CompactPolicyTrigger',
       conversationId: record.conversationId,
       modelName: record.modelName,
@@ -354,8 +379,10 @@ function appendCompactAuditLine(record, action, usedTokens, targetTokens, matche
       matched_rule: matchedRule,
     };
     fs.appendFileSync(hookEventsLog, `${JSON.stringify(entry)}\n`, 'utf8');
+    return true;
   } catch (err) {
     debugHook(err);
+    return false;
   }
 }
 
@@ -422,8 +449,10 @@ function evaluateCompactPolicy(payload, record) {
     }
 
     stateMap.set(convKey, { lastCheckpointStep: cpMarker, lastFiredMs: now });
-    writeCompactStateAtomic(stateMap);
-    appendCompactAuditLine(record, isPost ? 'notify_post' : mode, tail.latestPlannerContext, resolved.tokens, resolved.rule);
+    if (!writeCompactStateAtomic(stateMap)) return null;
+    if (!appendCompactAuditLine(record, isPost ? 'notify_post' : mode, tail.latestPlannerContext, resolved.tokens, resolved.rule)) {
+      return null;
+    }
 
     const usedStr = formatTokensCompact(tail.latestPlannerContext);
     const targetStr = formatTokensCompact(resolved.tokens);
@@ -466,29 +495,38 @@ function evaluateCompactPolicy(payload, record) {
 let hookEventName = '';
 let hookOutput = null;
 
+function eventNumber(value) {
+  return Number.isFinite(value) ? Math.trunc(Math.max(-(2 ** 63), Math.min(2 ** 63, value))) : null;
+}
+
 try {
   const rawStdin = await readStdin();
-  const payload = rawStdin && rawStdin.trim() ? parseJsonSafe(rawStdin) || {} : {};
+  const payload = parseJsonSafe(rawStdin.trim()) || {};
   hookEventName = typeof payload?.hookEventName === 'string' ? payload.hookEventName : '';
+  const isToolEvent = hookEventName === 'PreToolUse' || hookEventName === 'PostToolUse';
   const activeAccount =
     process.env.WIRETOK_USE_GEMINI_CLI_EMAIL === '1'
       ? readActiveAccountOnly(googleAccountsJson)
       : null;
 
+  const tsMs = Date.now();
   const record = {
-    ts: new Date().toISOString(),
-    tsMs: Date.now(),
+    ts: new Date(tsMs).toISOString(),
+    tsMs,
     hookEventName,
     conversationId: typeof payload?.conversationId === 'string' ? payload.conversationId : '',
     workspacePaths: Array.isArray(payload?.workspacePaths) ? payload.workspacePaths : [],
     cwd: typeof payload?.cwd === 'string' ? payload.cwd : '',
     transcriptPath: typeof payload?.transcriptPath === 'string' ? payload.transcriptPath : '',
     modelName: typeof payload?.modelName === 'string' ? payload.modelName : '',
-    stepIdx: Number.isFinite(payload?.stepIdx) ? payload.stepIdx : null,
-    invocationNum: Number.isFinite(payload?.invocationNum) ? payload.invocationNum : null,
-    initialNumSteps: Number.isFinite(payload?.initialNumSteps) ? payload.initialNumSteps : null,
-    executionNum: Number.isFinite(payload?.executionNum) ? payload.executionNum : null,
+    stepIdx: eventNumber(payload?.stepIdx),
+    invocationNum: eventNumber(payload?.invocationNum),
+    initialNumSteps: eventNumber(payload?.initialNumSteps),
+    executionNum: eventNumber(payload?.executionNum),
     terminationReason: typeof payload?.terminationReason === 'string' ? payload.terminationReason : null,
+    toolName: isToolEvent && typeof payload?.toolCall?.name === 'string' ? payload.toolCall.name : null,
+    toolCallId: isToolEvent && typeof payload?.toolCall?.id === 'string' ? payload.toolCall.id : null,
+    toolError: Boolean(payload?.error),
     activeAccount,
   };
 
@@ -501,12 +539,12 @@ try {
   debugHook(err);
 }
 
-if (hookOutput) {
-  process.stdout.write(`${JSON.stringify(hookOutput)}\n`);
-} else if (hookEventName === 'Stop') {
+if (hookEventName === 'Stop' || hookEventName === 'PreToolUse') {
   process.stdout.write('{"decision":"allow"}\n');
-} else {
+} else if (hookEventName === 'PostToolUse' || !hookOutput) {
   process.stdout.write('{}\n');
+} else {
+  process.stdout.write(`${JSON.stringify(hookOutput)}\n`);
 }
 
 process.exit(0);

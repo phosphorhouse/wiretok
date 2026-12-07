@@ -1,6 +1,6 @@
 {
   "name": "wiretok",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Update-proof, local-first context pressure (512K), token, cache, TTFT/TPOT speed, quota, and multi-protocol SSE model forensics tracker",
   "icon": "./assets/logo.svg"
 }
