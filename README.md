@@ -1,14 +1,14 @@
 <div align="center">
 
-![Wiretok v0.3](./docs/assets/og-banner.webp)
+![Wiretok v0.4](./docs/assets/og-banner.webp)
 
 # Wiretok
 
-**Local token, 512K context window, cache hit, cost, and SSE wire telemetry across your AI coding tools, running on 127.0.0.1 with zero credential reads.**
+**Local token, 512K context window, cache hit, accurate timing, cost, and SSE wire telemetry across your AI coding tools, running on 127.0.0.1 with zero credential reads.**
 
 [![Node.js >= 22](https://img.shields.io/badge/node-%3E%3D22-2ea043?style=flat-square)](https://nodejs.org/)
 [![Zero Dependencies](https://img.shields.io/badge/runtime%20deps-0-1f6feb?style=flat-square)](#why-zero-dependencies)
-[![Desktop Tauri v2](https://img.shields.io/badge/desktop-4.64%20MB-00c896?style=flat-square)](#windows-desktop-app--rust-scanner)
+[![Desktop Tauri v2](https://img.shields.io/badge/desktop-4.22%20MB-00c896?style=flat-square)](#windows-desktop-app--rust-tools)
 [![100% Local](https://img.shields.io/badge/telemetry-100%25%20local-00c896?style=flat-square)](#zero-tos--local-first-security)
 [![License: MIT](https://img.shields.io/badge/license-MIT-8b949e?style=flat-square)](./LICENSE)
 
@@ -48,14 +48,20 @@ No cloud sync. No binary patches. Zero npm runtime packages.
 
 ---
 
-## What Changed in v0.3
+## What Changed in v0.4
+
+- **Accurate Zero-CPU Timing & Outlier Guards:** Tracks Antigravity `GENERIC` tool-return steps plus `PreToolUse`/`PostToolUse` non-overlapping `tool_duration_ms`, separates `queue_wait_ms`, `added_wait_ms`, and `reasoning_duration_ms` across OmniRoute/OpenCode/Cherry Studio, drops sleep/wake `TTFT` outliers above `180s`, deduplicates branched SillyTavern chats, and links exact `response_id` pairs 1:1 while rejecting conflicting IDs.
+- **Event-Driven Watcher (`fs.watch`) & Backfill:** Replaces fixed polling with debounced non-recursive directory watching and adaptive idle backoff (`3s -> 15s -> 60s -> 120s` when no UI clients are attached). Includes idempotent UPDATE-only `backfill-timing` (with automatic SQLite backup) and `doctor [--fix]` for UTF-8 BOM detection/repair.
+- **Native Rust Hook (`wiretok-hook.exe`, `277 KB`):** Optional zero-tokio lifecycle hook covering all 6 Antigravity hook events (`p50` ~`7.9ms` direct) with automatic fallback to `capture.mjs`, zero tool-argument logging, and compact-policy parity (`Off` by default).
+- **SSE Lab v2 (Waterfall, ITL, Model Tests & A/B Duel):** Adds per-frame `timeline` inspection, phase `waterfall` (`connect`/`wait`/`TTFR`/`reasoning`/`TTFA`/`decode`), inter-token latency (`ITL`) jitter charts with `>= 2s` stall markers, buffered fake-stream detection, 7 built-in + custom **Model Tests** (Expected vs. Actual cards), paired **A/B Endpoint Duel** (`1..5` runs), zero-secret saved profiles, redacted JSON/Markdown export, live loopback-only stream preview, and Tee Proxy routing snippets.
+- **Full Localization & Lighter Binaries:** `806` translated keys across `EN | TR | 中文` (automated parity + icon completeness check in `npm test`), symmetric `3x3` Maintenance grid, and fat-LTO Windows binaries (`Wiretok.exe` `4.22 MB`, `wiretok-scan.exe` `290 KB`, `wiretok-hook.exe` `277 KB`).
+
+## Highlights from v0.3
 
 - **512K 3-Segment Context & Compaction ETA:** Breaks context into `Instructions & tools`, `Conversation`, and `Free` headroom, defaults `antigravity*` to `512K` (`524,288` tokens) to match the native UI, parses `CHECKPOINT` compactions, and estimates remaining turns until compaction.
 - **Cross-Harness Auto-Compact Budgets:** Configure token limits per harness or wildcard (`*`, `antigravity:gemini-*`, `codex:*`), test draft rules with a live dry-run tester, apply native config snippets with `.bak-wiretok` backups, or enable the opt-in Antigravity `PreInvocation`/`PostInvocation` plugin hook (`Off` by default).
-- **10+ Passive Harnesses & Zero-OAuth Tier Signals:** Added read-only collectors for Cherry Studio, Cursor, GitHub Copilot CLI, SillyTavern (numeric/model metadata only, zero message prose), and Hermes Agent, plus non-secret local plan and `5h`/`7d` quota extraction.
-- **Exact Deduplication & Speed Guards:** Correlates OmniRoute `call_logs` and `usage_history`, tags `connection-test` probes (`is_probe = 1`), deduplicates forked OpenCode sessions, merges cross-source proxy hops cleanly, and fixes Codex turn-start `tok/s` timing spikes.
-- **Dual Themes, Three Locales & Maintenance:** `Dark`, `Light`, and `System` themes, `EN | TR | 中文` interface (`666` keys), `Ctrl+K` command palette, live `/api/stream` SSE updates, side-by-side account comparison, one-click SSE forensics presets, pause/resume controls, and backup-first database cleanup.
-- **Optional Desktop App & Rust Scanner:** Lightweight Windows Tauri v2 desktop wrapper (`Wiretok.exe`, `4.64 MB`) with system tray and transparent HUD, plus an optional parallel Rust JSONL scanner (`wiretok-scan.exe`, `0.32 MB`).
+- **10+ Passive Harnesses & Zero-OAuth Tier Signals:** Read-only collectors for Cherry Studio, Cursor, GitHub Copilot CLI, SillyTavern (numeric/model metadata only, zero message prose), and Hermes Agent, plus non-secret local plan and `5h`/`7d` quota extraction.
+- **Dual Themes & Maintenance:** `Dark`, `Light`, and `System` themes, `Ctrl+K` command palette, live `/api/stream` SSE updates, side-by-side account comparison, pause/resume controls, and backup-first database cleanup.
 
 ---
 
@@ -116,11 +122,12 @@ node --no-warnings bin/wiretok.mjs web --port 19840
 ### Windows 1-Click Launchers
 Double-click **`Wiretok Baslat.cmd`** to start Wiretok. If `Wiretok.exe` is present in the root folder or `bin/`, it launches the desktop app directly; otherwise it falls back to `bin/launch.mjs` with Node.js 22+ (or Antigravity's bundled `agy-node.cmd`). Stop standalone servers and the desktop wrapper anytime with **`Wiretok Durdur.cmd`**.
 
-### Windows Desktop App & Rust Scanner
+### Windows Desktop App & Rust Tools
 Optional Rust source lives under [`src-rust/`](./src-rust/Cargo.toml) (`build-windows.ps1` compiles release binaries with MSVC x64):
 
-- **`Wiretok.exe` (`4.64 MB`):** Tauri v2 desktop window + system tray (`Open Dashboard`, `Toggle Floating HUD`, `Micro Pill` / `Compact Strip` / `Expanded Card`, `Pause / Resume Sync`, `Sync Now`, `Quit`) with Windows Job Object server cleanup and single-instance focus.
-- **`wiretok-scan.exe` (`0.32 MB`):** Multi-threaded cold JSONL scanner used automatically when present under `bin/`, falling back transparently to pure Node.js otherwise.
+- **`Wiretok.exe` (`4.22 MB`):** Tauri v2 desktop window + system tray (`Open Dashboard`, `Toggle Floating HUD`, `Micro Pill` / `Compact Strip` / `Expanded Card`, `Pause / Resume Sync`, `Sync Now`, `Quit`) with Windows Job Object server cleanup and single-instance focus.
+- **`wiretok-scan.exe` (`290 KB`):** Multi-threaded cold JSONL scanner used automatically when present under `bin/`, falling back transparently to pure Node.js otherwise.
+- **`wiretok-hook.exe` (`277 KB`):** Zero-tokio lifecycle hook binary (`SessionStart`, `PreInvocation`, `PreToolUse`, `PostToolUse`, `PostInvocation`, `Stop`) falling back cleanly to `plugins/wiretok/hooks/capture.mjs` when absent.
 
 ### Antigravity 2.0 Global Plugin (Update-Proof)
 
@@ -176,6 +183,8 @@ node --no-warnings bin/wiretok.mjs accounts --era all    # Per-account usage, qu
 node --no-warnings bin/wiretok.mjs sync --all            # Incremental sync across all local harnesses
 node --no-warnings bin/wiretok.mjs pause                 # Pause background collection (resume with `resume`)
 node --no-warnings bin/wiretok.mjs dedup --dry-run       # Preview duplicate/probe/speed cleanup
+node --no-warnings bin/wiretok.mjs backfill-timing --dry-run # Preview UPDATE-only timing backfill
+node --no-warnings bin/wiretok.mjs doctor --fix          # Check & strip UTF-8 BOMs, verify hooks/binaries
 node --no-warnings bin/wiretok.mjs backup                # Write a consistent SQLite snapshot to ~/.wiretok/backups/
 node --no-warnings bin/wiretok.mjs purge --probes        # Remove connection-test / 0-token probe noise
 node --no-warnings bin/wiretok.mjs web --port 19840      # Launch local dashboard (add --lan for PIN QR)
@@ -188,7 +197,7 @@ node --no-warnings bin/wiretok.mjs web --port 19840      # Launch local dashboar
 
 **Wiretok**, Antigravity 2.0, OpenCode, Claude Code, Codex CLI, OmniRoute, 9Router, Cherry Studio, Cursor, GitHub Copilot CLI, SillyTavern ve Hermes Agent kullanımlarınızı tamamen yerel olarak (`127.0.0.1`) izleyen sıfır bağımlılıklı bağlam penceresi, token, önbellek, hız ve maliyet konsoludur. Hiçbir OAuth/API anahtarını okumaz, uygulama ikililerine dokunmaz ve yasaklanma riski oluşturmaz.
 
-`v0.3` sürümüyle birlikte Antigravity için `512K` varsayılan 3 parçalı bağlam çubuğu (`Talimatlar ve araçlar`, `Konuşma`, `Boş`), `CHECKPOINT` sıkıştırma tespiti ve kalan tur tahmini, isteğe bağlı açılan çapraz araç otomatik sıkıştırma bütçeleri, koyu/açık tema, `EN | TR | 中文` arayüz desteği, yerel yedekli veritabanı bakım araçları ve Windows için isteğe bağlı `4.64 MB` Tauri v2 masaüstü + yüzen HUD uygulaması eklendi.
+`v0.4` sürümüyle birlikte Antigravity `GENERIC` araç dönüşleri ve `PreToolUse`/`PostToolUse` zamanlaması, `180 sn` üstü uyku TTFT uç değer temizliği, `OmniRoute`/`Cherry Studio` bekleme ve akıl yürütme süre ayrımı, `SillyTavern` dal kopyası tekilleştirme, olay tabanlı `fs.watch` izleyici, yedekli `backfill-timing` ve `doctor --fix` (UTF-8 BOM kontrolü), `277 KB` yerel Rust `wiretok-hook.exe` kancası ve gelişmiş SSE Lab v2 (aşama waterfall, ITL gecikme grafiği, sahte akış tespiti, Beklenen/Alınan model testleri, A/B düello, anahtarsız profil kaydı, temizlenmiş JSON/Markdown dışa aktarım) eklendi. `Wiretok.exe` `4.22 MB` ve `EN | TR | 中文` arayüzü `806` çeviri anahtarıyla sunuluyor (`auto-compact` varsayılan olarak kapalıdır).
 
 </details>
 

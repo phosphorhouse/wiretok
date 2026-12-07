@@ -2,6 +2,31 @@
 
 All notable changes to Wiretok are documented in this file.
 
+## [0.4.0] - 2026-12-07
+
+### Added
+- **Native Rust Lifecycle Hook (`src-rust/wiretok-hook`):** Optional zero-tokio Windows binary (`wiretok-hook.exe`, `277 KB`, `p50` ~`7.9ms` direct, ~`2.7x` faster under `cmd /c` than Node startup) handling all 6 official Antigravity hook events (`SessionStart`, `PreInvocation`, `PreToolUse`, `PostToolUse`, `PostInvocation`, `Stop`) with automatic fallback to `plugins/wiretok/hooks/capture.mjs`. Captures `toolName`, `toolCallId`, and `toolError` boolean only (never reads or logs tool arguments) and keeps full `compact-policy.json` parity (`off` by default).
+- **Event-Driven File Watcher (`src/server/watcher.mjs`):** Non-recursive `fs.watch` on deduplicated harness parent directories with basename allowlists, self-DB write exclusion, `500ms` debounce (`2000ms` max wait), adaptive idle backoff (`3s -> 15s -> 60s -> 120s` when no SSE clients are connected), and automatic polling fallback. Configurable under Settings (`watch_mode`: `auto` or `poll`).
+- **In-Place Historical Timing Backfill & BOM Doctor (`bin/wiretok.mjs`):** Added `backfill-timing [--dry-run] [--source <name>]` (idempotent UPDATE-only recomputation with automatic SQLite backup, never inserts or deletes rows) and `doctor [--fix]` to detect and atomically strip UTF-8 BOMs across plugin/config JSON files, verify hook log freshness, and inspect compiled Rust binaries.
+- **Granular Timing Columns & Percentile Overview Metrics:** Added `queue_wait_ms`, `added_wait_ms`, `reasoning_duration_ms`, and `tool_duration_ms` columns in `requests`, constant-memory SQL percentiles (`p50`/`p95` `TTFT`, `tok/s`, latency, `measured_speed_pct`, `avg_queue_wait_ms`, `p50_reasoning_ms`) on `/api/overview`, and a horizontal phase breakdown bar + `speed_confidence` badge (`measured`, `estimated`, `unavailable`) in the Request inspector drawer.
+- **SSE Lab v2 (`src/forensics/*` & `ui/modules/views/forensics*.js`):**
+  - **Phase Waterfall, ITL Jitter & Fake-Stream Detection:** Every capture now records per-frame timing (`timeline`, capped at `400` scrubbed frames), phase `waterfall` (`connect`, `wait`, `TTFR`, `reasoning`, `TTFA`, `decode`, `total`), inter-token latency (`itl` `p50`/`p95`/`max`/`cv` + stalls `>= 2000ms`), and `streaming_integrity` (`REAL_STREAM`, `BURSTY_STREAM`, `BUFFERED_FAKE_STREAM`, `SINGLE_SHOT`, `UNKNOWN`).
+  - **Model Test Suites (Expected vs. Actual):** Added 7 built-in tests (`cutoff_identity`, `reasoning_math`, `strict_json`, `turkish_diacritics`, `tool_schema`, `cache_repeat`, `buffer_stream`) plus custom saved tests (`POST /api/forensics/tests`) supporting `contains`, `exact`, bounded `regex`, `json_keys`, `not_contains`, `cache_repeat`, `stream_integrity`, and `tool_call` evaluators with side-by-side Expected vs. Actual result cards.
+  - **A/B Endpoint Duel (`POST /api/forensics/duel`):** Runs paired `1..5` turn comparisons between two endpoints and highlights per-metric winners (`TTFT`, `TTFA`, `TPOT`, `tok/s`, `ITL p50/p95`, stream integrity, signature, authenticity score, verdict) alongside dual phase waterfalls.
+  - **Zero-Secret Endpoint Profiles & Redacted Export:** Save reusable endpoint profiles (`GET/POST/DELETE /api/forensics/profiles`, strictly stripping API keys/tokens/headers) with automatic local OmniRoute detection, download scrubbed JSON/Markdown forensic report cards (`GET /api/forensics/export/:id?format=json|md`), stream live loopback-only `forensics_chunk` and `tee_capture` SSE events, and copy Tee Proxy routing snippets (`GET /api/tee/snippets`) for Codex, Claude Code, OpenCode, Cherry Studio, and SillyTavern.
+
+### Changed
+- **Smaller Release Binaries (Fat LTO):** Reduced Windows Tauri v2 `Wiretok.exe` from `4.64 MB` to `4.22 MB` and `wiretok-scan.exe` from `320 KB` to `290 KB`.
+- **Expanded Localization & Maintenance Layout:** Added full `en`, `tr`, and `zh-CN` coverage for all timing and SSE Lab features (`806` keys across 3 locales with automated key/placeholder parity and icon verification in `npm test`) and arranged the 9 maintenance actions in a symmetric `3x3` desktop grid.
+
+### Fixed
+- **Antigravity Transcript Timing Coverage:** Recognized Antigravity 2.0 `GENERIC` tool-return steps alongside `TOOL_RESPONSE` and paired `PreToolUse`/`PostToolUse` intervals with merged non-overlapping `tool_duration_ms`, preventing closed invocation timing leaks.
+- **Sleep/Wake TTFT Outliers:** Excluded and sanitized abnormal `TTFT` values above `180,000 ms` (`MAX_SANE_TTFT_MS`) so laptop sleep gaps no longer distort overview averages and speed readings.
+- **OmniRoute, Cherry Studio & Codex Timing Fields:** Subtracted `queue_wait_ms`/`added_wait_ms` from OmniRoute duration/TTFT, extracted `reasoning_duration_ms` and `response_id` across OmniRoute/OpenCode/Codex, and captured Cherry Studio `time_thinking_ms` as measured speed.
+- **SillyTavern Branched Chat Duplicates:** Added deterministic `dedup_sig` across branched/checkpoint `.jsonl` copies without reading message prose (`mes`).
+- **Cross-Source Identity Guard:** Rejected heuristic cross-source merging when both client and proxy rows carry distinct non-empty `response_id` values, and linked exact `response_id` matches 1:1.
+- **UTF-8 BOM Resilience:** Stripped leading UTF-8 BOM bytes safely in JSON/JSONL readers and added a tracked-file NO-BOM regression gate in `npm test`.
+
 ## [0.3.0] - 2026-12-07
 
 ### Added
