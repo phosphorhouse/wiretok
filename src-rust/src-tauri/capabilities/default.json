@@ -1,0 +1,13 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Strict loopback-only capability for Wiretok main dashboard and floating HUD",
+  "windows": ["main", "hud"],
+  "remote": {
+    "urls": ["http://127.0.0.1:19840/*"]
+  },
+  "permissions": [
+    "core:default",
+    "core:window:allow-start-dragging"
+  ]
+}

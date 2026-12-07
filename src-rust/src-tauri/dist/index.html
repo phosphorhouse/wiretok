@@ -1,0 +1,147 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Wiretok</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0c1014;
+      --surface: #131a21;
+      --border: #22303c;
+      --text: #e6eef4;
+      --muted: #8fa1b2;
+      --accent: #10d998;
+      --danger: #f87171;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      min-height: 100vh;
+      display: grid;
+      place-items: center;
+      background: var(--bg);
+      color: var(--text);
+      font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+      padding: 24px;
+    }
+    .card {
+      width: min(520px, 100%);
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 28px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+    .row { display: flex; align-items: center; gap: 12px; }
+    .dot {
+      width: 10px;
+      height: 10px;
+      border-radius: 999px;
+      background: var(--accent);
+      box-shadow: 0 0 0 4px rgba(16, 217, 152, 0.16);
+    }
+    .dot.err {
+      background: var(--danger);
+      box-shadow: 0 0 0 4px rgba(248, 113, 113, 0.16);
+    }
+    h1 { font-size: 18px; font-weight: 600; letter-spacing: -0.01em; }
+    p { font-size: 14px; line-height: 1.5; color: var(--muted); }
+    code {
+      display: block;
+      padding: 12px;
+      border-radius: 8px;
+      background: #0a0e12;
+      border: 1px solid var(--border);
+      color: #c5d4e2;
+      font-family: Consolas, ui-monospace, monospace;
+      font-size: 12px;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .hidden { display: none; }
+    button {
+      align-self: flex-start;
+      background: var(--accent);
+      color: #071410;
+      border: none;
+      border-radius: 8px;
+      padding: 9px 16px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button:hover { filter: brightness(1.06); }
+  </style>
+</head>
+<body>
+  <main class="card">
+    <div class="row">
+      <span id="dot" class="dot" aria-hidden="true"></span>
+      <h1 id="title">Starting Wiretok local service...</h1>
+    </div>
+    <p id="message">Connecting to http://127.0.0.1:19840. This usually takes less than two seconds.</p>
+    <code id="detail" class="hidden"></code>
+    <button id="retry" type="button" class="hidden">Retry Connection</button>
+  </main>
+  <script>
+    (function () {
+      const dot = document.getElementById("dot");
+      const title = document.getElementById("title");
+      const msg = document.getElementById("message");
+      const detail = document.getElementById("detail");
+      const retry = document.getElementById("retry");
+
+      function renderStatus(st) {
+        if (!st) return;
+        if (st.ready && st.url) {
+          window.location.replace(st.url);
+          return;
+        }
+        if (st.error) {
+          dot.classList.add("err");
+          title.textContent = st.title || "Wiretok could not start";
+          msg.textContent = st.hint || "Install Node.js 22+ from https://nodejs.org or ensure Wiretok files are intact, then retry.";
+          detail.textContent = st.error;
+          detail.classList.remove("hidden");
+          retry.classList.remove("hidden");
+        }
+      }
+
+      async function poll() {
+        try {
+          if (window.__TAURI__ && window.__TAURI__.core) {
+            const st = await window.__TAURI__.core.invoke("get_startup_status");
+            renderStatus(st);
+            if (!st.ready && !st.error) {
+              setTimeout(poll, 350);
+            }
+          }
+        } catch (err) {
+          renderStatus({ error: String(err) });
+        }
+      }
+
+      retry.addEventListener("click", async () => {
+        dot.classList.remove("err");
+        title.textContent = "Retrying Wiretok startup...";
+        msg.textContent = "Checking local service health...";
+        detail.classList.add("hidden");
+        retry.classList.add("hidden");
+        try {
+          if (window.__TAURI__ && window.__TAURI__.core) {
+            await window.__TAURI__.core.invoke("retry_sidecar_startup");
+            poll();
+          }
+        } catch (err) {
+          renderStatus({ error: String(err) });
+        }
+      });
+
+      poll();
+    })();
+  </script>
+</body>
+</html>

@@ -1,0 +1,1 @@
+{"default":{"identifier":"default","description":"Strict loopback-only capability for Wiretok main dashboard and floating HUD","remote":{"urls":["http://127.0.0.1:19840/*"]},"local":true,"windows":["main","hud"],"permissions":["core:default","core:window:allow-start-dragging"]}}
