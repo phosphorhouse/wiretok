@@ -8,10 +8,17 @@ import { DatabaseSync } from 'node:sqlite';
 import {
   DB_PATH,
   DEFAULT_FX_USD_TRY,
+  MAX_SANE_TTFT_MS,
   SEED_MODELS,
   VERSION,
 } from '../contracts.mjs';
-import { ensurePreV03Backup, runDedup } from './maintenance.mjs';
+import {
+  ensurePreV03Backup,
+  ensurePreV04Backup,
+  findSillyTavernDupes,
+  recomputeSessionTotals,
+  runDedup,
+} from './maintenance.mjs';
 
 const instances = new Map();
 
@@ -35,7 +42,11 @@ export function openDatabase(dbPath = DB_PATH, opts = {}) {
   }
 
   const db = new DatabaseSync(resolvedPath);
-  initSchema(db, { dbPath: resolvedPath, skipV03AutoDedup: Boolean(opts.skipV03AutoDedup) });
+  initSchema(db, {
+    dbPath: resolvedPath,
+    skipV03AutoDedup: Boolean(opts.skipV03AutoDedup),
+    skipV04AutoCleanup: Boolean(opts.skipV04AutoCleanup),
+  });
 
   if (resolvedPath !== ':memory:' && !opts.freshInstance) {
     instances.set(resolvedPath, db);
@@ -407,6 +418,120 @@ export function runV03Migrations(db, now = new Date().toISOString(), opts = {}) 
 }
 
 /**
+ * Run idempotent v0.4 timing column additions, `watch_mode` default, and
+ * one-time safe TTFT outlier, SillyTavern duplicate, and `speed_confidence` cleanup.
+ * @param {DatabaseSync} db
+ * @param {string} [now]
+ * @param {{ dbPath?: string, skipV04AutoCleanup?: boolean }} [opts]
+ */
+export function runV04Migrations(db, now = new Date().toISOString(), opts = {}) {
+  const reqCols = new Set(db.prepare('PRAGMA table_info(requests)').all().map((c) => c.name));
+  if (!reqCols.has('queue_wait_ms')) {
+    db.exec('ALTER TABLE requests ADD COLUMN queue_wait_ms REAL');
+  }
+  if (!reqCols.has('added_wait_ms')) {
+    db.exec('ALTER TABLE requests ADD COLUMN added_wait_ms REAL');
+  }
+  if (!reqCols.has('reasoning_duration_ms')) {
+    db.exec('ALTER TABLE requests ADD COLUMN reasoning_duration_ms REAL');
+  }
+  if (!reqCols.has('tool_duration_ms')) {
+    db.exec('ALTER TABLE requests ADD COLUMN tool_duration_ms REAL');
+  }
+
+  db.prepare(`
+    INSERT OR IGNORE INTO meta (key, value, updated_at)
+    VALUES ('watch_mode', 'auto', ?)
+  `).run(now);
+
+  const getMetaStmt = db.prepare('SELECT value FROM meta WHERE key = ? LIMIT 1');
+  const upsertMetaStmt = db.prepare(`
+    INSERT INTO meta (key, value, updated_at)
+    VALUES (?, ?, ?)
+    ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+  `);
+  upsertMetaStmt.run('schema_version', VERSION, now);
+
+  const cleanupDone = getMetaStmt.get('v04_timing_cleanup_done');
+  if (!cleanupDone) {
+    const existingRow = db.prepare('SELECT COUNT(*) AS cnt FROM requests').get();
+    const hasRows = Number(existingRow?.cnt || 0) > 0;
+    if (hasRows && !opts.skipV04AutoCleanup) {
+      if (opts.dbPath && opts.dbPath !== ':memory:') {
+        ensurePreV04Backup(db, opts.dbPath);
+      }
+      db.exec('BEGIN');
+      try {
+        // 1. Null sleep/wake TTFT outliers BEFORE speed_confidence backfill so cleaned rows get 'estimated'.
+        const ttftRes = db
+          .prepare(`
+            UPDATE requests
+            SET ttft_ms = NULL
+            WHERE ttft_ms IS NOT NULL
+              AND (
+                ttft_ms < 0
+                OR ttft_ms > ?
+                OR (latency_ms IS NOT NULL AND latency_ms > 0 AND ttft_ms > latency_ms * 1.05)
+              )
+          `)
+          .run(MAX_SANE_TTFT_MS);
+        const ttftOutliersCleaned = Number(ttftRes.changes || 0);
+
+        // 2. Soft-merge exact SillyTavern branched-chat duplicates (keep earliest id).
+        const stDupes = findSillyTavernDupes(db);
+        let stMerged = 0;
+        if (stDupes.length > 0) {
+          const mergeStmt = db.prepare(
+            'UPDATE requests SET merged_into_id = ? WHERE id = ? AND merged_into_id IS NULL'
+          );
+          for (const d of stDupes) {
+            const mr = mergeStmt.run(d.winnerId, d.loserId);
+            if (mr.changes > 0) stMerged += 1;
+          }
+          if (stMerged > 0) {
+            recomputeSessionTotals(db, { inTransaction: true });
+          }
+        }
+
+        // 3. Backfill missing/legacy speed_confidence without overwriting explicit v0.4 values.
+        const confRes = db
+          .prepare(`
+            UPDATE requests
+            SET speed_confidence = CASE
+              WHEN tok_per_sec IS NULL THEN 'unavailable'
+              WHEN source_tool IN ('omniroute', 'cherry-studio', 'tee-proxy', 'claude-code') THEN 'measured'
+              WHEN source_tool = 'opencode' AND ttft_ms IS NOT NULL AND ttft_ms > 0 THEN 'measured'
+              ELSE 'estimated'
+            END
+            WHERE speed_confidence IS NULL
+               OR speed_confidence NOT IN ('measured', 'estimated', 'unavailable')
+          `)
+          .run();
+        const speedConfidenceUpdated = Number(confRes.changes || 0);
+
+        upsertMetaStmt.run(
+          'v04_timing_cleanup_summary',
+          JSON.stringify({
+            at: now,
+            ttft_outliers_cleaned: ttftOutliersCleaned,
+            sillytavern_dupes_merged: stMerged,
+            speed_confidence_updated: speedConfidenceUpdated,
+          }),
+          now
+        );
+        upsertMetaStmt.run('v04_timing_cleanup_done', '1', now);
+        db.exec('COMMIT');
+      } catch (err) {
+        db.exec('ROLLBACK');
+        throw err;
+      }
+    } else {
+      upsertMetaStmt.run('v04_timing_cleanup_done', '1', now);
+    }
+  }
+}
+
+/**
  * Initialize PRAGMAs, tables, indexes, and baseline seed rows.
  * @param {DatabaseSync} db
  * @param {{ dbPath?: string, skipV03AutoDedup?: boolean }} [opts]
@@ -674,9 +799,10 @@ export function initSchema(db, opts = {}) {
   insertMetaStmt.run('fx_usd_try', String(DEFAULT_FX_USD_TRY), now);
   insertMetaStmt.run('privacy_mask', '1', now);
 
-  // Run idempotent v0.2 and v0.3 column & data migrations
+  // Run idempotent v0.2, v0.3, and v0.4 column & data migrations
   runV02Migrations(db, now);
   runV03Migrations(db, now, opts);
+  runV04Migrations(db, now, opts);
 
   // Seed baseline November 2026 models via INSERT OR IGNORE
   const insertModelStmt = db.prepare(`

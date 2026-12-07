@@ -9,6 +9,7 @@ export {
   closeDatabase,
   initSchema,
   runV03Migrations,
+  runV04Migrations,
 } from './schema.mjs';
 
 export {
@@ -50,9 +51,13 @@ export {
   createBackup,
   listBackups,
   ensurePreV03Backup,
+  ensurePreV04Backup,
+  findSillyTavernDupes,
   analyzeDuplicatesAndAnomalies,
   recomputeSessionTotals,
   runDedup,
+  runDeduplication,
+  backfillTiming,
   runPurge,
   runVacuum,
   getMaintenanceStats,

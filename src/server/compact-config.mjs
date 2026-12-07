@@ -14,6 +14,7 @@ import {
   isSafeObjectKey,
   maskWorkspacePath,
   normalizeModelId,
+  stripUtf8Bom,
 } from '../contracts.mjs';
 import { resolveCompactTarget } from '../db/queries.mjs';
 
@@ -343,15 +344,16 @@ export function validateToml(rawText, displayPath = 'config.toml') {
  * @returns {string}
  */
 export function patchCodexToml(rawText, targetTokens, displayPath = '~/.codex/config.toml') {
-  const eol = rawText.includes('\r\n') ? '\r\n' : '\n';
+  const cleanRaw = stripUtf8Bom(rawText);
+  const eol = cleanRaw.includes('\r\n') ? '\r\n' : '\n';
   const assignment = `model_auto_compact_token_limit = ${targetTokens}`;
-  if (!rawText || !rawText.trim()) {
+  if (!cleanRaw || !cleanRaw.trim()) {
     return `${assignment}${eol}`;
   }
 
-  validateToml(rawText, displayPath);
+  validateToml(cleanRaw, displayPath);
 
-  const lines = rawText.split(/\r?\n/);
+  const lines = cleanRaw.split(/\r?\n/);
   let firstTableIdx = -1;
   let existingIdx = -1;
 
@@ -679,7 +681,7 @@ export function applyCompactConfig(opts = {}) {
   const contextWindow = rawWin;
 
   const existed = fs.existsSync(filePath);
-  const prevRaw = existed ? fs.readFileSync(filePath, 'utf8') : '';
+  const prevRaw = existed ? stripUtf8Bom(fs.readFileSync(filePath, 'utf8')) : '';
 
   let nextContent = '';
   let applied = {};

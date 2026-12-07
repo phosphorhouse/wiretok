@@ -7,7 +7,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { INGEST_EVENTS_LOG, isSafeObjectKey, normalizeModelId } from '../contracts.mjs';
+import { INGEST_EVENTS_LOG, isSafeObjectKey, normalizeModelId, stripUtf8Bom } from '../contracts.mjs';
 
 const COOKIE_RESP_KEY = ['set', 'cookie'].join('-');
 const SECRET_KEYS = new Set([
@@ -69,7 +69,7 @@ function sanitizeMetaJson(rawMeta) {
   if (rawMeta === null || rawMeta === undefined || rawMeta === '') return null;
   if (typeof rawMeta === 'string') {
     try {
-      const parsed = JSON.parse(rawMeta);
+      const parsed = JSON.parse(stripUtf8Bom(rawMeta));
       return JSON.stringify(stripSecrets(parsed));
     } catch {
       // Non-JSON string metadata: drop if it matches common secret patterns
@@ -287,6 +287,10 @@ export function normalizeIngestEvent(raw, opts = {}) {
     ttfa_ms: numOrNull(src.ttfa_ms),
     tpot_ms: numOrNull(src.tpot_ms),
     latency_ms: numOrNull(src.latency_ms ?? src.duration_ms ?? src.duration),
+    queue_wait_ms: numOrNull(src.queue_wait_ms),
+    added_wait_ms: numOrNull(src.added_wait_ms),
+    reasoning_duration_ms: numOrNull(src.reasoning_duration_ms),
+    tool_duration_ms: numOrNull(src.tool_duration_ms),
     tok_per_sec:
       src.tok_per_sec === null || src.tokens_per_sec === null
         ? null

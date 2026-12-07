@@ -5,19 +5,26 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { pickStreamTelemetry } from '../forensics/fingerprint-engine.mjs';
+import { deepScrubSecrets } from '../forensics/redaction.mjs';
 import {
   DATA_DIR,
   DB_PATH,
   DEFAULT_FX_USD_TRY,
   HARNESS_DEFAULT_CONTEXT_WINDOWS,
+  MAX_SANE_TOK_PER_SEC,
+  MAX_SANE_TTFT_MS,
   SEED_MODELS,
   SPEED_CONFIDENCES,
+  WATCH_MODES,
   isSafeObjectKey,
   isWildSpeed,
+  isWildTtft,
   maskEmail,
   maskIdentifier,
   maskWorkspacePath,
   normalizeModelId,
+  stripUtf8Bom,
 } from '../contracts.mjs';
 import {
   computeAccountValueStats,
@@ -68,7 +75,8 @@ const REQUEST_COLS = `
   cache_write_1h_tokens, cache_ttl_30m_tokens, cache_ttl_12h_tokens,
   reasoning_tokens, compressed_tokens, instructions_tokens, context_tokens,
   context_window, context_utilization, ttft_ms, ttfr_ms, ttfa_ms, tpot_ms,
-  latency_ms, tok_per_sec, token_cost_usd, request_fee_usd, tool_surcharge_usd,
+  latency_ms, tok_per_sec, queue_wait_ms, added_wait_ms, reasoning_duration_ms,
+  tool_duration_ms, token_cost_usd, request_fee_usd, tool_surcharge_usd,
   api_list_cost_usd, billed_cost_usd, provider_cost_usd, reported_cost_usd,
   cache_savings_usd, compression_savings_usd, credit_multiplier, service_tier,
   prompt_cache_retention, safety_identifier, response_id, system_fingerprint,
@@ -76,6 +84,7 @@ const REQUEST_COLS = `
 `;
 
 const SPEED_CONFIDENCE_SET = new Set(SPEED_CONFIDENCES);
+const WATCH_MODE_SET = new Set(WATCH_MODES);
 const PROBE_MODELS_SET = new Set(['connection-test', 'model-sync', 'health-check', 'healthcheck']);
 const DEFAULT_ALERTS = Object.freeze({
   enabled: true,
@@ -198,14 +207,76 @@ export function setMeta(db, key, value) {
 
 export const setSetting = setMeta;
 
+const FORENSICS_META_FIELDS = {
+  forensics_profiles: ['id', 'name', 'baseUrl', 'protocol', 'model'],
+  forensics_custom_tests: ['id', 'name', 'category', 'model_pattern', 'prompt', 'expected', 'match_mode', 'max_tokens'],
+};
+
+function cleanForensicsMetaItem(key, item) {
+  if (!item || typeof item.id !== 'string' || !/^[\w-]{1,80}$/.test(item.id)) return null;
+  const fields = FORENSICS_META_FIELDS[key];
+  const extras = key === 'forensics_custom_tests' ? ['description'] : [];
+  const forbidden = /^(apikey|token|secret|authorization|headers|password)$/i;
+  const knownSecrets = Object.entries(item).filter(([name]) => forbidden.test(name.replace(/[-_]/g, '')))
+    .map(([, value]) => value).filter((value) => typeof value === 'string');
+  const allowed = {};
+  for (const field of [...fields, ...extras]) {
+    if (typeof item[field] === 'string' || (field === 'max_tokens' && Number.isInteger(item[field]))) {
+      allowed[field] = item[field];
+    }
+  }
+  const clean = deepScrubSecrets(allowed, knownSecrets);
+  if (key === 'forensics_profiles') {
+    try {
+      const url = new URL(allowed.baseUrl);
+      if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash
+        || clean.baseUrl !== allowed.baseUrl) return null;
+      clean.baseUrl = url.toString().replace(/\/$/, '');
+    } catch {
+      return null;
+    }
+  } else clean.builtin = false;
+  return clean;
+}
+
+export function listForensicsMeta(db, key) {
+  if (!Object.hasOwn(FORENSICS_META_FIELDS, key)) throw new TypeError('Unknown forensics collection');
+  const items = safeJsonParse(getMeta(db, key), []);
+  if (!Array.isArray(items)) return [];
+  return items.slice(0, 100).map((item) => cleanForensicsMetaItem(key, item)).filter(Boolean);
+}
+
+export function upsertForensicsMeta(db, key, item) {
+  const items = listForensicsMeta(db, key);
+  const safe = cleanForensicsMetaItem(key, item);
+  if (!safe) return null;
+  const index = items.findIndex(({ id }) => safe.id === id);
+  if (index < 0 && items.length >= 100) return null;
+  if (index >= 0) items[index] = safe;
+  else items.push(safe);
+  setMeta(db, key, JSON.stringify(items));
+  return { item: safe, items };
+}
+
+export function deleteForensicsMeta(db, key, id) {
+  const items = listForensicsMeta(db, key).filter((item) => item.id !== id);
+  setMeta(db, key, JSON.stringify(items));
+  return items;
+}
+
 function safeJsonParse(raw, fallback) {
   if (!raw || typeof raw !== 'string') return fallback;
   try {
-    return JSON.parse(raw);
+    return JSON.parse(stripUtf8Bom(raw));
   } catch (err) {
     debugLog('safeJsonParse', err);
     return fallback;
   }
+}
+
+function toNullableNonNeg(val) {
+  const n = toNullableNum(val);
+  return n !== null && n >= 0 ? n : null;
 }
 
 function sanitizePlainObject(obj) {
@@ -520,6 +591,8 @@ export function getSettings(db) {
   const recentRaw = Math.round(Number(getMeta(db, 'recent_limit', '6')) || 6);
   const recentLimit = Math.min(50, Math.max(1, recentRaw));
   const useRustScanner = parseBoolFlag(getMeta(db, 'use_rust_scanner', '0'), false);
+  const rawWatchMode = String(getMeta(db, 'watch_mode', 'auto') || 'auto').trim().toLowerCase();
+  const watchMode = WATCH_MODE_SET.has(rawWatchMode) ? rawWatchMode : 'auto';
   const modelsSyncedAt = getMeta(db, 'models_synced_at', null);
   const fxUpdatedAt = getMeta(db, 'fx_updated_at', null);
 
@@ -529,6 +602,7 @@ export function getSettings(db) {
     collection_paused: collectionPaused,
     disabled_sources: disabledSources,
     poll_interval_ms: pollIntervalMs,
+    watch_mode: watchMode,
     context_window_overrides: contextWindowOverrides,
     compact_targets: compactTargets,
     agy_compact_hook: agyCompactHook,
@@ -700,6 +774,13 @@ export function updateSettings(db, patch = {}) {
   if (patch.use_rust_scanner !== undefined || patch.useRustScanner !== undefined) {
     const ur = parseBoolFlag(patch.use_rust_scanner ?? patch.useRustScanner, false);
     setMeta(db, 'use_rust_scanner', ur ? '1' : '0');
+  }
+
+  if (patch.watch_mode !== undefined || patch.watchMode !== undefined) {
+    const wm = String(patch.watch_mode ?? patch.watchMode ?? '').trim().toLowerCase();
+    if (WATCH_MODE_SET.has(wm)) {
+      setMeta(db, 'watch_mode', wm);
+    }
   }
 
   if (patch.milestone_at !== undefined || patch.milestoneAt !== undefined) {
@@ -1300,6 +1381,10 @@ export function insertRequestBatch(db, events = []) {
       tpot_ms,
       latency_ms,
       tok_per_sec,
+      queue_wait_ms,
+      added_wait_ms,
+      reasoning_duration_ms,
+      tool_duration_ms,
       token_cost_usd,
       request_fee_usd,
       tool_surcharge_usd,
@@ -1328,7 +1413,8 @@ export function insertRequestBatch(db, events = []) {
       ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
       ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
       ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-      ?, ?, ?, ?, ?, ?, ?, ?, ?
+      ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+      ?, ?, ?
     )
   `);
 
@@ -1357,11 +1443,22 @@ export function insertRequestBatch(db, events = []) {
         billed_cost_usd = ?,
         cache_savings_usd = ?,
         ttft_ms = COALESCE(?, ttft_ms),
+        ttfr_ms = COALESCE(?, ttfr_ms),
+        ttfa_ms = COALESCE(?, ttfa_ms),
         tpot_ms = COALESCE(?, tpot_ms),
         latency_ms = COALESCE(?, latency_ms),
         tok_per_sec = COALESCE(?, tok_per_sec),
-        speed_confidence = CASE WHEN ? != 'unknown' THEN ? ELSE speed_confidence END,
+        queue_wait_ms = COALESCE(?, queue_wait_ms),
+        added_wait_ms = COALESCE(?, added_wait_ms),
+        reasoning_duration_ms = COALESCE(?, reasoning_duration_ms),
+        tool_duration_ms = COALESCE(?, tool_duration_ms),
+        speed_confidence = CASE
+          WHEN speed_confidence = 'measured' THEN 'measured'
+          WHEN ? != 'unknown' THEN ?
+          ELSE speed_confidence
+        END,
         completed_at = COALESCE(?, completed_at),
+        response_id = COALESCE(response_id, ?),
         dedup_sig = COALESCE(dedup_sig, ?)
     WHERE dedup_key = ?
   `);
@@ -1391,6 +1488,7 @@ export function insertRequestBatch(db, events = []) {
         parent_session_id = COALESCE(requests.parent_session_id, ?),
         agent_name = COALESCE(requests.agent_name, ?),
         group_id = COALESCE(requests.group_id, ?),
+        response_id = COALESCE(requests.response_id, ?),
         dedup_sig = COALESCE(requests.dedup_sig, ?)
     WHERE dedup_key = ?
   `);
@@ -1558,15 +1656,20 @@ export function insertRequestBatch(db, events = []) {
         accountRow
       );
 
-      const ttftMs = toNullableNum(ev.ttft_ms);
-      const ttfrMs = toNullableNum(ev.ttfr_ms);
-      const ttfaMs = toNullableNum(ev.ttfa_ms);
       const latencyMs =
         ev.latency_ms != null
           ? toNullableNum(ev.latency_ms)
           : ev.duration_ms != null
           ? toNullableNum(ev.duration_ms)
           : null;
+      const rawTtftMs = toNullableNum(ev.ttft_ms);
+      const ttftMs = rawTtftMs !== null && !isWildTtft(rawTtftMs, latencyMs) ? rawTtftMs : null;
+      const ttfrMs = toNullableNonNeg(ev.ttfr_ms);
+      const ttfaMs = toNullableNonNeg(ev.ttfa_ms);
+      const queueWaitMs = toNullableNonNeg(ev.queue_wait_ms);
+      const addedWaitMs = toNullableNonNeg(ev.added_wait_ms);
+      const reasoningDurationMs = toNullableNonNeg(ev.reasoning_duration_ms);
+      const toolDurationMs = toNullableNonNeg(ev.tool_duration_ms);
 
       // Respect explicit null from collector (intentional speed rejection); never recompute sub-50ms spikes.
       const callerRejectedSpeed = Object.prototype.hasOwnProperty.call(ev, 'tok_per_sec') && ev.tok_per_sec === null;
@@ -1687,6 +1790,10 @@ export function insertRequestBatch(db, events = []) {
         tpotMs,
         latencyMs,
         tokPerSec,
+        queueWaitMs,
+        addedWaitMs,
+        reasoningDurationMs,
+        toolDurationMs,
         cost.token_cost_usd,
         cost.request_fee_usd,
         cost.tool_surcharge_usd,
@@ -1782,12 +1889,19 @@ export function insertRequestBatch(db, events = []) {
             cost.billed_cost_usd,
             cost.cache_savings_usd,
             ttftMs,
+            ttfrMs,
+            ttfaMs,
             tpotMs,
             latencyMs,
             tokPerSec,
+            queueWaitMs,
+            addedWaitMs,
+            reasoningDurationMs,
+            toolDurationMs,
             speedConfidence,
             speedConfidence,
             completedAt,
+            ev.response_id || null,
             dedupSig,
             dedupKey
           );
@@ -1813,7 +1927,7 @@ export function insertRequestBatch(db, events = []) {
               );
             }
           }
-        } else if (title || workspace || parentSessionId || agentName || accountEmail || dedupSig) {
+        } else if (title || workspace || parentSessionId || agentName || accountEmail || dedupSig || ev.response_id) {
           const enrichRes = enrichReqStmt.run(
             accountId,
             accountId,
@@ -1826,6 +1940,7 @@ export function insertRequestBatch(db, events = []) {
             parentSessionId,
             agentName,
             groupId,
+            ev.response_id || null,
             dedupSig,
             dedupKey
           );
@@ -2012,7 +2127,15 @@ export function backfillRequestTimings(db, updates = []) {
         tpot_ms = COALESCE(?, tpot_ms),
         tok_per_sec = COALESCE(?, tok_per_sec),
         latency_ms = COALESCE(?, latency_ms),
-        speed_confidence = CASE WHEN ? != 'unknown' THEN ? ELSE speed_confidence END
+        queue_wait_ms = COALESCE(?, queue_wait_ms),
+        added_wait_ms = COALESCE(?, added_wait_ms),
+        reasoning_duration_ms = COALESCE(?, reasoning_duration_ms),
+        tool_duration_ms = COALESCE(?, tool_duration_ms),
+        speed_confidence = CASE
+          WHEN speed_confidence = 'measured' THEN 'measured'
+          WHEN ? != 'unknown' THEN ?
+          ELSE speed_confidence
+        END
     WHERE dedup_key = ?
   `);
 
@@ -2027,10 +2150,15 @@ export function backfillRequestTimings(db, updates = []) {
         if (!u || typeof u !== 'object') continue;
         const dedupKey = String(u.dedup_key || u.dedupKey || '').trim();
         if (!dedupKey) continue;
-        const ttftMs = toNullableNum(u.ttft_ms);
-        const ttfrMs = toNullableNum(u.ttfr_ms);
-        const ttfaMs = toNullableNum(u.ttfa_ms);
         const latencyMs = toNullableNum(u.latency_ms);
+        const rawTtftMs = toNullableNum(u.ttft_ms);
+        const ttftMs = rawTtftMs !== null && !isWildTtft(rawTtftMs, latencyMs) ? rawTtftMs : null;
+        const ttfrMs = toNullableNonNeg(u.ttfr_ms);
+        const ttfaMs = toNullableNonNeg(u.ttfa_ms);
+        const queueWaitMs = toNullableNonNeg(u.queue_wait_ms);
+        const addedWaitMs = toNullableNonNeg(u.added_wait_ms);
+        const reasoningDurationMs = toNullableNonNeg(u.reasoning_duration_ms);
+        const toolDurationMs = toNullableNonNeg(u.tool_duration_ms);
         let tpotMs = toNullableNum(u.tpot_ms);
         let tokPerSec = toNullableNum(u.tok_per_sec);
         let speedConfidence = normalizeSpeedConfidence(u.speed_confidence, 'unknown');
@@ -2046,6 +2174,10 @@ export function backfillRequestTimings(db, updates = []) {
           tpotMs === null &&
           tokPerSec === null &&
           latencyMs === null &&
+          queueWaitMs === null &&
+          addedWaitMs === null &&
+          reasoningDurationMs === null &&
+          toolDurationMs === null &&
           speedConfidence === 'unknown'
         ) {
           continue;
@@ -2057,6 +2189,10 @@ export function backfillRequestTimings(db, updates = []) {
           tpotMs,
           tokPerSec,
           latencyMs,
+          queueWaitMs,
+          addedWaitMs,
+          reasoningDurationMs,
+          toolDurationMs,
           speedConfidence,
           speedConfidence,
           dedupKey
@@ -3746,13 +3882,26 @@ export function getOverview(db, filters = {}) {
            COALESCE(SUM(compression_savings_usd), 0) AS compression_savings_usd,
            MIN(api_list_cost_usd) AS min_cost_usd,
            MAX(api_list_cost_usd) AS max_cost_usd,
-           AVG(ttft_ms) AS avg_ttft_ms,
+           AVG(CASE WHEN ttft_ms >= 0 AND ttft_ms <= ? AND (latency_ms IS NULL OR latency_ms <= 0 OR ttft_ms <= latency_ms * 1.05) THEN ttft_ms END) AS avg_ttft_ms,
+           SUM(CASE WHEN ttft_ms IS NOT NULL AND ttft_ms >= 0 AND ttft_ms <= ? AND (latency_ms IS NULL OR latency_ms <= 0 OR ttft_ms <= latency_ms * 1.05) THEN 1 ELSE 0 END) AS sane_ttft_count,
            AVG(latency_ms) AS avg_latency_ms,
-           AVG(tok_per_sec) AS avg_tok_per_sec
+           SUM(CASE WHEN latency_ms IS NOT NULL AND latency_ms > 0 THEN 1 ELSE 0 END) AS sane_latency_count,
+           AVG(CASE WHEN tok_per_sec > 0 AND tok_per_sec <= ? THEN tok_per_sec END) AS avg_tok_per_sec,
+           SUM(CASE WHEN tok_per_sec IS NOT NULL AND tok_per_sec > 0 AND tok_per_sec <= ? THEN 1 ELSE 0 END) AS sane_tps_count,
+           SUM(CASE WHEN tok_per_sec IS NOT NULL AND tok_per_sec > 0 AND tok_per_sec <= ? AND speed_confidence = 'measured' THEN 1 ELSE 0 END) AS measured_speed_count,
+           AVG(CASE WHEN queue_wait_ms IS NOT NULL AND queue_wait_ms >= 0 THEN queue_wait_ms END) AS avg_queue_wait_ms,
+           SUM(CASE WHEN reasoning_duration_ms IS NOT NULL AND reasoning_duration_ms > 0 THEN 1 ELSE 0 END) AS sane_reasoning_count
          FROM requests
          ${whereSql}`
       )
-      .get(...params) || {};
+      .get(
+        MAX_SANE_TTFT_MS,
+        MAX_SANE_TTFT_MS,
+        MAX_SANE_TOK_PER_SEC,
+        MAX_SANE_TOK_PER_SEC,
+        MAX_SANE_TOK_PER_SEC,
+        ...params
+      ) || {};
 
   const totalRequests = Number(kpiRow.total_requests || 0);
   const apiListCostUsd = roundNum(kpiRow.api_list_cost_usd || 0, 6);
@@ -3762,6 +3911,7 @@ export function getOverview(db, filters = {}) {
   const totalSavingsUsd = roundNum(cacheSavingsUsd + compressionSavingsUsd, 6);
 
   // Constant-memory SQL quantile lookups (avoids copying 500k rows into V8 heap)
+  const andWhere = (extra) => (whereSql ? `${whereSql} AND (${extra})` : `WHERE ${extra}`);
   let p50CostUsd = 0;
   let p95CostUsd = 0;
   if (totalRequests > 0) {
@@ -3773,6 +3923,64 @@ export function getOverview(db, filters = {}) {
     p50CostUsd = roundNum(qStmt.get(...params, p50Off)?.api_list_cost_usd || 0, 6);
     p95CostUsd = roundNum(qStmt.get(...params, p95Off)?.api_list_cost_usd || 0, 6);
   }
+
+  let p50TtftMs = null;
+  let p95TtftMs = null;
+  const saneTtftCount = Number(kpiRow.sane_ttft_count || 0);
+  if (saneTtftCount > 0) {
+    const ttftWhere = andWhere(
+      'ttft_ms IS NOT NULL AND ttft_ms >= 0 AND ttft_ms <= ? AND (latency_ms IS NULL OR latency_ms <= 0 OR ttft_ms <= latency_ms * 1.05)'
+    );
+    const ttftQStmt = db.prepare(
+      `SELECT ttft_ms FROM requests ${ttftWhere} ORDER BY ttft_ms ASC LIMIT 1 OFFSET ?`
+    );
+    const r50 = ttftQStmt.get(...params, MAX_SANE_TTFT_MS, Math.floor((saneTtftCount - 1) * 0.5));
+    const r95 = ttftQStmt.get(...params, MAX_SANE_TTFT_MS, Math.floor((saneTtftCount - 1) * 0.95));
+    if (r50?.ttft_ms != null) p50TtftMs = roundNum(r50.ttft_ms, 1);
+    if (r95?.ttft_ms != null) p95TtftMs = roundNum(r95.ttft_ms, 1);
+  }
+
+  let p50Tps = null;
+  let p95Tps = null;
+  const saneTpsCount = Number(kpiRow.sane_tps_count || 0);
+  if (saneTpsCount > 0) {
+    const tpsWhere = andWhere('tok_per_sec IS NOT NULL AND tok_per_sec > 0 AND tok_per_sec <= ?');
+    const tpsQStmt = db.prepare(
+      `SELECT tok_per_sec FROM requests ${tpsWhere} ORDER BY tok_per_sec ASC LIMIT 1 OFFSET ?`
+    );
+    const r50 = tpsQStmt.get(...params, MAX_SANE_TOK_PER_SEC, Math.floor((saneTpsCount - 1) * 0.5));
+    const r95 = tpsQStmt.get(...params, MAX_SANE_TOK_PER_SEC, Math.floor((saneTpsCount - 1) * 0.95));
+    if (r50?.tok_per_sec != null) p50Tps = roundNum(r50.tok_per_sec, 1);
+    if (r95?.tok_per_sec != null) p95Tps = roundNum(r95.tok_per_sec, 1);
+  }
+
+  let p50LatencyMs = null;
+  const saneLatencyCount = Number(kpiRow.sane_latency_count || 0);
+  if (saneLatencyCount > 0) {
+    const latWhere = andWhere('latency_ms IS NOT NULL AND latency_ms > 0');
+    const r50 = db
+      .prepare(`SELECT latency_ms FROM requests ${latWhere} ORDER BY latency_ms ASC LIMIT 1 OFFSET ?`)
+      .get(...params, Math.floor((saneLatencyCount - 1) * 0.5));
+    if (r50?.latency_ms != null) p50LatencyMs = roundNum(r50.latency_ms, 1);
+  }
+
+  let p50ReasoningMs = null;
+  const saneReasoningCount = Number(kpiRow.sane_reasoning_count || 0);
+  if (saneReasoningCount > 0) {
+    const reasonWhere = andWhere('reasoning_duration_ms IS NOT NULL AND reasoning_duration_ms > 0');
+    const r50 = db
+      .prepare(
+        `SELECT reasoning_duration_ms FROM requests ${reasonWhere} ORDER BY reasoning_duration_ms ASC LIMIT 1 OFFSET ?`
+      )
+      .get(...params, Math.floor((saneReasoningCount - 1) * 0.5));
+    if (r50?.reasoning_duration_ms != null) p50ReasoningMs = roundNum(r50.reasoning_duration_ms, 1);
+  }
+
+  const measuredSpeedCount = Number(kpiRow.measured_speed_count || 0);
+  const measuredSpeedPct =
+    saneTpsCount > 0 ? roundNum((measuredSpeedCount / saneTpsCount) * 100, 1) : 0;
+  const avgQueueWaitMs =
+    kpiRow.avg_queue_wait_ms != null ? roundNum(kpiRow.avg_queue_wait_ms, 1) : null;
   const avgCostUsd = totalRequests > 0 ? roundNum(apiListCostUsd / totalRequests, 6) : 0;
   const maxCostUsd = totalRequests > 0 ? roundNum(kpiRow.max_cost_usd || 0, 6) : 0;
   const minCostUsd = totalRequests > 0 ? roundNum(kpiRow.min_cost_usd || 0, 6) : 0;
@@ -3888,10 +4096,26 @@ export function getOverview(db, filters = {}) {
     maxCostPerReq: maxCostUsd,
     avgTtftMs: kpiRow.avg_ttft_ms != null ? roundNum(kpiRow.avg_ttft_ms, 1) : null,
     avg_ttft_ms: kpiRow.avg_ttft_ms != null ? roundNum(kpiRow.avg_ttft_ms, 1) : null,
+    p50TtftMs,
+    p50_ttft_ms: p50TtftMs,
+    p95TtftMs,
+    p95_ttft_ms: p95TtftMs,
     avgLatencyMs: kpiRow.avg_latency_ms != null ? roundNum(kpiRow.avg_latency_ms, 1) : null,
     avg_latency_ms: kpiRow.avg_latency_ms != null ? roundNum(kpiRow.avg_latency_ms, 1) : null,
+    p50LatencyMs,
+    p50_latency_ms: p50LatencyMs,
     avgTokPerSec: kpiRow.avg_tok_per_sec != null ? roundNum(kpiRow.avg_tok_per_sec, 1) : null,
     avg_tok_per_sec: kpiRow.avg_tok_per_sec != null ? roundNum(kpiRow.avg_tok_per_sec, 1) : null,
+    p50Tps,
+    p50_tps: p50Tps,
+    p95Tps,
+    p95_tps: p95Tps,
+    measuredSpeedPct,
+    measured_speed_pct: measuredSpeedPct,
+    avgQueueWaitMs,
+    avg_queue_wait_ms: avgQueueWaitMs,
+    p50ReasoningMs,
+    p50_reasoning_ms: p50ReasoningMs,
   };
 
   // By Model breakdown
@@ -3915,14 +4139,14 @@ export function getOverview(db, filters = {}) {
          COALESCE(SUM(api_list_cost_usd), 0) AS api_list_cost_usd,
          COALESCE(SUM(billed_cost_usd), 0) AS billed_cost_usd,
          COALESCE(SUM(cache_savings_usd), 0) AS cache_savings_usd,
-         AVG(ttft_ms) AS avg_ttft_ms,
-         AVG(tok_per_sec) AS avg_tok_per_sec
+         AVG(CASE WHEN ttft_ms >= 0 AND ttft_ms <= ? AND (latency_ms IS NULL OR latency_ms <= 0 OR ttft_ms <= latency_ms * 1.05) THEN ttft_ms END) AS avg_ttft_ms,
+         AVG(CASE WHEN tok_per_sec > 0 AND tok_per_sec <= ? THEN tok_per_sec END) AS avg_tok_per_sec
        FROM requests
        ${whereSql}
        GROUP BY model_id
        ORDER BY api_list_cost_usd DESC, requests DESC`
     )
-    .all(...params);
+    .all(MAX_SANE_TTFT_MS, MAX_SANE_TOK_PER_SEC, ...params);
 
   const byModel = byModelRows.map((m) => {
     const cat = modelCatalog.get(m.model_id);
@@ -4361,55 +4585,41 @@ export function listForensicCaptures(db, filters = {}) {
     )
     .all(...params, limit, offset);
 
-  const items = rows.map((r) => {
-    let attribution = null;
-    let headers = null;
-    let analysis = null;
-    try {
-      if (r.attribution_json) attribution = JSON.parse(r.attribution_json);
-    } catch (err) {
-      debugLog('listForensicCaptures.attribution_json', err);
-    }
-    try {
-      if (r.headers_json) headers = JSON.parse(r.headers_json);
-    } catch (err) {
-      debugLog('listForensicCaptures.headers_json', err);
-    }
-    try {
-      if (r.analysis_json) analysis = JSON.parse(r.analysis_json);
-    } catch (err) {
-      debugLog('listForensicCaptures.analysis_json', err);
-    }
-
-    if (privacyMask && analysis && typeof analysis === 'object') {
-      if (analysis.parsed && typeof analysis.parsed === 'object' && analysis.parsed.output_text) {
-        analysis = {
-          ...analysis,
-          parsed: { ...analysis.parsed, output_text: '[redacted]' },
-        };
-      }
-      if (analysis.output_text) {
-        analysis = { ...analysis, output_text: '[redacted]' };
-      }
-    }
-
-    const item = {
-      ...r,
-      raw_excerpt: privacyMask ? null : r.raw_excerpt,
-      analysis_json: privacyMask && analysis ? JSON.stringify(analysis) : r.analysis_json,
-      has_signature: Boolean(r.has_signature),
-      attribution,
-      headers,
-      analysis,
-    };
-    return maybeMaskAccountFields(item, privacyMask, Boolean(filters.maskAccountIdDirectly));
-  });
+  const items = rows.map((row) => formatForensicCapture(row, privacyMask, filters.maskAccountIdDirectly));
 
   return {
     items,
     captures: items,
     total: items.length,
   };
+}
+
+function formatForensicCapture(row, privacyMask, maskAccountIdDirectly) {
+  const attribution = safeJsonParse(row.attribution_json, null);
+  const headers = safeJsonParse(row.headers_json, null);
+  let analysis = safeJsonParse(row.analysis_json, null);
+  const telemetry = pickStreamTelemetry(analysis);
+  if (privacyMask) {
+    telemetry.timeline = Array.isArray(telemetry.timeline)
+      ? telemetry.timeline.filter(Boolean).map((frame) => ({ ...frame, preview: '' })) : [];
+    if (analysis && typeof analysis === 'object') {
+      analysis = { ...analysis, ...telemetry };
+      if (analysis.parsed?.output_text) analysis.parsed = { ...analysis.parsed, output_text: '[redacted]' };
+      if (analysis.output_text) analysis.output_text = '[redacted]';
+    }
+  }
+  return maybeMaskAccountFields({
+    ...row, ...telemetry,
+    raw_excerpt: privacyMask ? null : row.raw_excerpt,
+    analysis_json: analysis ? JSON.stringify(analysis) : null,
+    has_signature: Boolean(row.has_signature), attribution, headers, analysis,
+  }, privacyMask, Boolean(maskAccountIdDirectly));
+}
+
+export function getForensicCaptureById(db, id, filters = {}) {
+  const row = db.prepare(`SELECT ${FORENSIC_COLS} FROM sse_forensics WHERE capture_id = ? LIMIT 1`).get(id);
+  if (!row) return null;
+  return formatForensicCapture(row, filters.privacyMask ?? getSettings(db).privacyMask, filters.maskAccountIdDirectly);
 }
 
 function escapeCsvCell(val) {
@@ -4473,9 +4683,15 @@ export function exportData(db, filters = {}, format = 'json') {
       'context_window',
       'context_pct',
       'ttft_ms',
+      'ttfr_ms',
+      'ttfa_ms',
       'tpot_ms',
       'latency_ms',
       'tok_per_sec',
+      'queue_wait_ms',
+      'added_wait_ms',
+      'reasoning_duration_ms',
+      'tool_duration_ms',
       'speed_confidence',
       'api_list_cost_usd',
       'billed_cost_usd',

@@ -4,12 +4,19 @@
  * Full terminal interface + JSON mode (`--json`) for AI agents, skills, and developers.
  */
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import {
+  DATA_DIR,
   DEFAULT_FX_USD_TRY,
   DEFAULT_TEE_PORT,
   DEFAULT_WEB_PORT,
+  HOOK_EVENTS_LOG,
+  PLUGIN_DIR,
+  ROOT_DIR,
   VERSION,
+  maskWorkspacePath,
+  stripUtf8Bom,
 } from '../src/contracts.mjs';
 import * as dbApi from '../src/db/index.mjs';
 import { runSyncAll } from '../src/collectors/index.mjs';
@@ -31,6 +38,7 @@ const BOOLEAN_FLAGS = new Set([
   'json',
   'all',
   'apply',
+  'fix',
   'force',
   'full',
   'save',
@@ -184,7 +192,9 @@ Commands:
   sync           Incremental read-only sync across all supported local harnesses (--full to reset cursors)
   pause          Pause automatic telemetry collection (persisted in SQLite meta)
   resume         Resume automatic telemetry collection
-  dedup          Soft-merge duplicate/proxy-hop rows & clean wild speed spikes (--dry-run supported)
+  dedup          Soft-merge duplicate/proxy-hop rows & clean wild speed/TTFT spikes (--dry-run)
+  backfill-timing  Safe UPDATE-only timing, breakdown & response_id backfill (--dry-run, --source)
+  doctor         Inspect plugins/config JSON for UTF-8 BOM, hook freshness & native binaries (--fix)
   backup         Create a safe timestamped snapshot under ~/.wiretok/backups/
   purge          Delete rows or truncate logs (--probes | --scope <name> --confirm)
   sync-models    Fetch live model prices (OpenRouter, LMSpeed, TokenPricing) & USD/TRY FX
@@ -280,6 +290,323 @@ function queryQuotaSnapshots(db, flags) {
     .all(...params);
 }
 
+function hasUtf8Bom(buf) {
+  return Buffer.isBuffer(buf) && buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf;
+}
+
+let atomicWriteSeq = 0;
+
+function atomicWriteBufferNoBom(filePath, contentBuf, allowedRootDir) {
+  const realRoot = fs.realpathSync(allowedRootDir);
+  const realTarget = fs.realpathSync(filePath);
+  if (realTarget !== realRoot && !realTarget.startsWith(realRoot + path.sep)) {
+    throw new Error('Refused to modify file outside allowed directory');
+  }
+  atomicWriteSeq += 1;
+  const tmpPath = `${realTarget}.tmp-${process.pid}-${Date.now()}-${atomicWriteSeq}`;
+  const retryWait = new Int32Array(new SharedArrayBuffer(4));
+  let renamed = false;
+  try {
+    fs.writeFileSync(tmpPath, contentBuf, { flag: 'wx' });
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      try {
+        fs.renameSync(tmpPath, realTarget);
+        renamed = true;
+        break;
+      } catch (err) {
+        const code = err?.code;
+        const isWinLock = code === 'EPERM' || code === 'EBUSY' || code === 'EACCES';
+        if (isWinLock && attempt < 2) {
+          Atomics.wait(retryWait, 0, 0, 15 * (attempt + 1));
+          continue;
+        }
+        if (isWinLock) {
+          fs.copyFileSync(tmpPath, realTarget);
+          break;
+        }
+        throw err;
+      }
+    }
+  } finally {
+    if (!renamed) {
+      try {
+        if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+      } catch (unlinkErr) {
+        debugLog('doctor.tmpCleanup', unlinkErr);
+      }
+    }
+  }
+}
+
+function collectPluginJsonFiles(baseDir, maxDepth = 4) {
+  const out = [];
+  if (!fs.existsSync(baseDir)) return out;
+  let realBase;
+  try {
+    realBase = fs.realpathSync(baseDir);
+  } catch (err) {
+    debugLog('doctor.pluginRealpath', err);
+    return out;
+  }
+  const walk = (dir, depth) => {
+    if (depth < 0) return;
+    let entries = [];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch (err) {
+      debugLog('doctor.readdir', err);
+      return;
+    }
+    for (const entry of entries) {
+      const candidate = path.resolve(dir, entry.name);
+      if (!candidate.startsWith(realBase + path.sep)) continue;
+      if (entry.isDirectory()) {
+        if (entry.name === 'node_modules' || entry.name === '.git') continue;
+        walk(candidate, depth - 1);
+      } else if (entry.isFile() && entry.name.toLowerCase().endsWith('.json')) {
+        const rel = path.relative(ROOT_DIR, candidate).replace(/\\/g, '/');
+        out.push({ label: rel, filePath: candidate, allowedRoot: realBase });
+      }
+    }
+  };
+  walk(realBase, maxDepth);
+  out.sort((a, b) => a.label.localeCompare(b.label));
+  return out;
+}
+
+function runDoctor({ fix = false } = {}) {
+  const homeDir = os.homedir();
+  const dataDir = process.env.WIRETOK_DATA_DIR
+    ? path.resolve(process.env.WIRETOK_DATA_DIR)
+    : DATA_DIR;
+  const hookLogPath = process.env.WIRETOK_DATA_DIR
+    ? path.join(dataDir, 'hook_events.jsonl')
+    : HOOK_EVENTS_LOG;
+  const pluginsJsonPath = path.join(homeDir, '.gemini', 'config', 'plugins.json');
+  const compactPolicyPath = path.join(dataDir, 'compact-policy.json');
+
+  const jsonTargets = [
+    {
+      label: '~/.gemini/config/plugins.json',
+      filePath: pluginsJsonPath,
+      allowedRoot: path.join(homeDir, '.gemini', 'config'),
+      optional: true,
+    },
+    ...collectPluginJsonFiles(PLUGIN_DIR).map((f) => ({ ...f, optional: false })),
+    {
+      label: 'package.json',
+      filePath: path.join(ROOT_DIR, 'package.json'),
+      allowedRoot: ROOT_DIR,
+      optional: false,
+    },
+    {
+      label: '~/.wiretok/compact-policy.json',
+      filePath: compactPolicyPath,
+      allowedRoot: dataDir,
+      optional: true,
+    },
+  ];
+
+  const jsonChecks = [];
+  const bomFiles = [];
+  const fixedFiles = [];
+  const invalidJsonFiles = [];
+
+  for (const t of jsonTargets) {
+    if (!fs.existsSync(t.filePath)) {
+      jsonChecks.push({
+        file: t.label,
+        exists: false,
+        optional: t.optional,
+        hasBom: false,
+        validJson: null,
+        fixed: false,
+        status: t.optional ? 'missing_optional' : 'missing',
+      });
+      continue;
+    }
+    let buf;
+    try {
+      buf = fs.readFileSync(t.filePath);
+    } catch (err) {
+      jsonChecks.push({
+        file: t.label,
+        exists: true,
+        hasBom: false,
+        validJson: false,
+        fixed: false,
+        status: 'error',
+        error: err?.message || 'Read failed',
+      });
+      invalidJsonFiles.push(t.label);
+      continue;
+    }
+    const bom = hasUtf8Bom(buf);
+    const bodyBuf = bom ? buf.subarray(3) : buf;
+    let validJson = true;
+    let parseError = null;
+    try {
+      JSON.parse(bodyBuf.toString('utf8'));
+    } catch (err) {
+      validJson = false;
+      parseError = err?.message || 'Invalid JSON';
+    }
+    let fixed = false;
+    let fixError = null;
+    if (bom && fix && validJson) {
+      try {
+        atomicWriteBufferNoBom(t.filePath, bodyBuf, t.allowedRoot);
+        fixed = true;
+        fixedFiles.push(t.label);
+      } catch (err) {
+        fixError = err?.message || 'Failed to rewrite without BOM';
+      }
+    }
+    const stillHasBom = bom && !fixed;
+    if (stillHasBom) bomFiles.push(t.label);
+    if (!validJson) invalidJsonFiles.push(t.label);
+    jsonChecks.push({
+      file: t.label,
+      exists: true,
+      bytes: fixed ? bodyBuf.length : buf.length,
+      hasBom: stillHasBom,
+      hadBom: bom,
+      validJson,
+      fixed,
+      status: !validJson ? 'invalid_json' : stillHasBom ? 'bom_detected' : fixed ? 'fixed' : 'ok',
+      ...(parseError ? { error: parseError } : {}),
+      ...(fixError ? { fixError } : {}),
+    });
+  }
+
+  let hookLog = {
+    file: '~/.wiretok/hook_events.jsonl',
+    exists: false,
+    bytes: 0,
+    mtime: null,
+    ageSec: null,
+    fresh: false,
+    hasBom: false,
+    fixed: false,
+    status: 'missing',
+  };
+  if (fs.existsSync(hookLogPath)) {
+    let sawHookBom = false;
+    try {
+      const st = fs.statSync(hookLogPath);
+      if (!st.isFile()) {
+        throw new Error('hook_events.jsonl is not a regular file');
+      }
+      const fd = fs.openSync(hookLogPath, 'r');
+      const head = Buffer.alloc(3);
+      let bytesRead = 0;
+      try {
+        bytesRead = fs.readSync(fd, head, 0, 3, 0);
+      } finally {
+        fs.closeSync(fd);
+      }
+      const bom = bytesRead === 3 && hasUtf8Bom(head);
+      sawHookBom = bom;
+      let fixed = false;
+      let finalSize = st.size;
+      if (bom && fix) {
+        const full = fs.readFileSync(hookLogPath);
+        if (hasUtf8Bom(full)) {
+          const stripped = full.subarray(3);
+          atomicWriteBufferNoBom(hookLogPath, stripped, dataDir);
+          fixed = true;
+          finalSize = stripped.length;
+          fixedFiles.push('~/.wiretok/hook_events.jsonl');
+        } else {
+          // Concurrent rotation/cleanup removed the BOM between head peek and full read.
+          sawHookBom = false;
+          finalSize = full.length;
+        }
+      }
+      const stillBom = sawHookBom && !fixed;
+      if (stillBom) bomFiles.push('~/.wiretok/hook_events.jsonl');
+      const ageSec = Math.max(0, Math.round((Date.now() - st.mtimeMs) / 1000));
+      const fresh = finalSize > 0 && ageSec <= 86400;
+      hookLog = {
+        file: '~/.wiretok/hook_events.jsonl',
+        exists: true,
+        bytes: finalSize,
+        mtime: st.mtime.toISOString(),
+        ageSec,
+        fresh,
+        hasBom: stillBom,
+        hadBom: bom,
+        fixed,
+        status: stillBom ? 'bom_detected' : finalSize === 0 ? 'empty' : fresh ? 'fresh' : 'stale',
+      };
+    } catch (err) {
+      if (sawHookBom && !bomFiles.includes('~/.wiretok/hook_events.jsonl')) {
+        bomFiles.push('~/.wiretok/hook_events.jsonl');
+      }
+      hookLog = { ...hookLog, exists: true, hadBom: sawHookBom, hasBom: sawHookBom, status: 'error', error: err?.message || 'Stat failed' };
+    }
+  }
+
+  const ext = process.platform === 'win32' ? '.exe' : '';
+  const binaryChecks = [`wiretok-hook${ext}`, `wiretok-scan${ext}`].map((name) => {
+    const p = path.join(ROOT_DIR, 'bin', name);
+    try {
+      const st = fs.statSync(p);
+      return {
+        name,
+        file: `bin/${name}`,
+        present: st.isFile(),
+        bytes: st.isFile() ? st.size : 0,
+        status: st.isFile() ? 'ok' : 'missing',
+      };
+    } catch {
+      return { name, file: `bin/${name}`, present: false, bytes: 0, status: 'missing' };
+    }
+  });
+
+  const missingRequiredJson = jsonChecks.filter((c) => !c.exists && !c.optional).map((c) => c.file);
+  const warnings = [];
+  if (bomFiles.length > 0) {
+    warnings.push(`UTF-8 BOM detected in ${bomFiles.length} file(s): ${bomFiles.join(', ')} (run "wiretok doctor --fix")`);
+  }
+  if (invalidJsonFiles.length > 0) {
+    warnings.push(`Invalid JSON in ${invalidJsonFiles.length} file(s): ${invalidJsonFiles.join(', ')}`);
+  }
+  if (missingRequiredJson.length > 0) {
+    warnings.push(`Missing required JSON file(s): ${missingRequiredJson.join(', ')}`);
+  }
+  for (const b of binaryChecks) {
+    if (!b.present) warnings.push(`Optional native binary missing: ${b.file}`);
+  }
+  if (!hookLog.exists) {
+    warnings.push('Hook log ~/.wiretok/hook_events.jsonl not created yet');
+  } else if (hookLog.status === 'stale') {
+    warnings.push(`Hook log ~/.wiretok/hook_events.jsonl last updated ${Math.round((hookLog.ageSec || 0) / 3600)}h ago`);
+  }
+
+  if (hookLog.status === 'error') {
+    warnings.push(`Hook log error: ${hookLog.error || 'unreadable'}`);
+  }
+
+  const ok = bomFiles.length === 0
+    && invalidJsonFiles.length === 0
+    && missingRequiredJson.length === 0
+    && hookLog.status !== 'error';
+  return {
+    ok,
+    version: VERSION,
+    fixApplied: Boolean(fix),
+    bomFiles,
+    fixedFiles,
+    invalidJsonFiles,
+    missingRequiredJson,
+    jsonChecks,
+    hookLog,
+    binaries: binaryChecks,
+    warnings,
+  };
+}
+
 async function main() {
   const { command, args, flags } = parseArgs(process.argv.slice(2));
   if (flags.version) {
@@ -292,6 +619,37 @@ async function main() {
   }
 
   const jsonMode = Boolean(flags.json);
+  if (command === 'doctor') {
+    const report = runDoctor({ fix: Boolean(flags.fix) });
+    if (jsonMode) {
+      console.log(JSON.stringify(report, null, 2));
+    } else {
+      console.log(`=== Wiretok v${VERSION} Doctor ${flags.fix ? '[FIX]' : '[CHECK]'} ===`);
+      for (const c of report.jsonChecks) {
+        const tag = c.status.toUpperCase();
+        console.log(`  [${pad(tag, 16)}] ${c.file}${c.error ? ` (${c.error})` : ''}`);
+      }
+      const h = report.hookLog;
+      const ageTxt = h.ageSec !== null ? `age=${h.ageSec}s bytes=${fmtNum(h.bytes)}` : 'not found';
+      console.log(`  [${pad(h.status.toUpperCase(), 16)}] ${h.file} (${ageTxt})`);
+      for (const b of report.binaries) {
+        const sz = b.present ? `${fmtNum(b.bytes)} bytes` : 'missing (Node fallback)';
+        console.log(`  [${pad(b.status.toUpperCase(), 16)}] ${b.file} (${sz})`);
+      }
+      if (report.fixedFiles.length > 0) {
+        console.log(`Stripped UTF-8 BOM from ${report.fixedFiles.length} file(s): ${report.fixedFiles.join(', ')}`);
+      }
+      if (report.warnings.length > 0) {
+        console.log('Warnings:');
+        for (const w of report.warnings) console.log(`  - ${w}`);
+      } else {
+        console.log('All checks clean (UTF-8 NO-BOM verified).');
+      }
+    }
+    if (!report.ok) process.exitCode = 1;
+    return;
+  }
+
   const db = dbApi.openDatabase(flags.db);
 
   try {
@@ -316,6 +674,10 @@ async function main() {
           }
         }
         const ov = dbApi.getOverview(db, { era: flags.era || 'all' });
+        const docCheck = runDoctor({ fix: false });
+        const doctorWarnings = docCheck.bomFiles.length > 0 || docCheck.invalidJsonFiles.length > 0
+          ? docCheck.warnings.filter((w) => w.includes('BOM') || w.includes('Invalid JSON'))
+          : [];
         const summary = {
           ok: true,
           version: VERSION,
@@ -335,6 +697,7 @@ async function main() {
             status: i.status,
           })),
           appliedIntegrations,
+          ...(doctorWarnings.length ? { doctorWarnings } : {}),
           kpis: ov.kpis,
         };
         if (jsonMode) {
@@ -354,6 +717,9 @@ async function main() {
         }
         if (appliedIntegrations.length) {
           console.log(`Applied ${appliedIntegrations.length} integration(s).`);
+        }
+        for (const w of doctorWarnings) {
+          console.error(`[warn] ${w}`);
         }
         console.log(`Next: run "wiretok web" (http://127.0.0.1:${DEFAULT_WEB_PORT}) or "wiretok web --lan" for mobile QR.`);
         break;
@@ -396,9 +762,9 @@ async function main() {
         console.log(
           `Per-Request Cost:      avg ${fmtUsd(pr.avg)} | p50 ${fmtUsd(pr.p50)} | p95 ${fmtUsd(pr.p95)} | max ${fmtUsd(pr.max)}`
         );
-        if (k.avgTtftMs !== null || k.avgTokPerSec !== null) {
+        if (k.avgTtftMs !== null || k.avgTokPerSec !== null || k.p50TtftMs !== null || k.p50Tps !== null) {
           console.log(
-            `Speed:                 avg TTFT ${k.avgTtftMs ?? '-'} ms | avg ${k.avgTokPerSec ?? '-'} tok/s`
+            `Speed:                 p50 TTFT ${k.p50TtftMs ?? '-'} ms (p95 ${k.p95TtftMs ?? '-'} | avg ${k.avgTtftMs ?? '-'}) | p50 ${k.p50Tps ?? '-'} tok/s (p95 ${k.p95Tps ?? '-'} | measured ${k.measuredSpeedPct ?? 0}%)`
           );
         }
         if (ov.rolling5h) {
@@ -610,7 +976,7 @@ async function main() {
             const rawJson = flags['json-input'] || (await readStdinSyncSafe());
             let parsed;
             try {
-              parsed = JSON.parse(rawJson);
+              parsed = JSON.parse(stripUtf8Bom(rawJson));
             } catch (err) {
               throw new Error(`Invalid quota JSON: ${err?.message || err}`);
             }
@@ -721,12 +1087,56 @@ async function main() {
         console.log(`=== Wiretok Dedup ${tag} ===`);
         console.log(`OmniRoute dupes:    ${fmtNum(result.omniroute_dupes)}`);
         console.log(`OpenCode dupes:     ${fmtNum(result.opencode_dupes)}`);
+        console.log(`SillyTavern dupes:  ${fmtNum(result.sillytavern_dupes)}`);
         console.log(`Cross-source hops:  ${fmtNum(result.cross_source_dupes)}`);
         console.log(`Probe rows found:   ${fmtNum(result.probe_rows)}${dryRun ? '' : ` (${fmtNum(result.probes_marked)} newly marked)`}`);
         console.log(`Wild speed rows:    ${fmtNum(result.wild_speed_rows)}`);
+        console.log(`Wild TTFT rows:     ${fmtNum(result.wild_ttft_rows)}`);
         console.log(`Total merged:       ${fmtNum(result.total_merged)}`);
         if (!dryRun && result.backup?.name) {
           console.log(`Auto-backup:        ${result.backup.name} (${fmtNum(result.backup.bytes)} bytes)`);
+        }
+        break;
+      }
+
+      case 'backfill-timing': {
+        const dryRun = Boolean(flags['dry-run']);
+        const rawSrc = flags.source || flags.sources || flags.sourceTool;
+        const sources =
+          typeof rawSrc === 'string' && rawSrc.trim()
+            ? rawSrc
+                .split(',')
+                .map((s) => s.trim().toLowerCase())
+                .filter(Boolean)
+            : undefined;
+        const settings = dbApi.getSettings(db);
+        const result = await dbApi.backfillTiming(db, {
+          dryRun,
+          sources,
+          customPaths: settings.custom_paths,
+          dbPath: flags.db,
+          privacyMask: settings.privacyMask,
+        });
+        if (jsonMode) {
+          console.log(JSON.stringify(result, null, 2));
+          break;
+        }
+        const tag = dryRun ? '[DRY-RUN]' : '[APPLIED]';
+        console.log(`=== Wiretok Timing Backfill ${tag} (${result.durationMs}ms) ===`);
+        console.log(`Scanned records:    ${fmtNum(result.scanned)}`);
+        console.log(`Rows updated:       ${fmtNum(result.updated)}`);
+        for (const [src, cnt] of Object.entries(result.bySource || {})) {
+          console.log(`  ${pad(src, 16)} ${fmtNum(cnt)} updated`);
+        }
+        console.log(`TTFT outliers null: ${fmtNum(result.ttftOutliersCleaned)}`);
+        console.log(`ST dupes merged:    ${fmtNum(result.sillytavernDupesMerged)}`);
+        console.log(`Cross-src linked:   ${fmtNum(result.crossSourceLinked)}`);
+        if (result.backupPath) {
+          console.log(`Auto-backup:        ${maskWorkspacePath(result.backupPath)}`);
+        }
+        if (result.errors?.length) {
+          console.error(`Warnings/Errors (${result.errors.length}):`);
+          for (const e of result.errors) console.error(`  - ${e}`);
         }
         break;
       }
@@ -855,7 +1265,7 @@ async function main() {
         if (!fileTarget || fileTarget === '-') {
           raw = await readStdinSyncSafe();
         } else {
-          raw = fs.readFileSync(path.resolve(fileTarget), 'utf8');
+          raw = stripUtf8Bom(fs.readFileSync(path.resolve(fileTarget), 'utf8'));
         }
         if (!raw.trim()) {
           throw new Error('Empty SSE input');

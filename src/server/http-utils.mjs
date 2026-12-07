@@ -4,7 +4,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { UI_DIR } from '../contracts.mjs';
+import { UI_DIR, stripUtf8Bom } from '../contracts.mjs';
 
 export const SECURITY_HEADERS = Object.freeze({
   'Content-Security-Policy':
@@ -52,7 +52,7 @@ function getPreloadJs() {
     'preload.js'
   );
   try {
-    cachedPreloadJs = fs.readFileSync(candidate, 'utf8');
+    cachedPreloadJs = stripUtf8Bom(fs.readFileSync(candidate, 'utf8'));
   } catch (err) {
     debugLog('preload', err);
     cachedPreloadJs = 'window.sidecar = window.sidecar || {};\n';
@@ -136,7 +136,7 @@ export function readJsonBody(req, maxBytes = 10 * 1024 * 1024) {
     req.on('end', () => {
       if (settled) return;
       settled = true;
-      const raw = Buffer.concat(chunks).toString('utf8').trim();
+      const raw = stripUtf8Bom(Buffer.concat(chunks).toString('utf8')).trim();
       if (!raw) {
         resolve({});
         return;
@@ -262,20 +262,33 @@ export function createSseHub(heartbeatMs = 15000, maxClients = 16, hubOpts = {})
   const clients = new Map(); // res -> { isLan: boolean }
   const transformForLan =
     typeof hubOpts?.transformForLan === 'function' ? hubOpts.transformForLan : null;
+  const onClientChange =
+    typeof hubOpts?.onClientChange === 'function' ? hubOpts.onClientChange : null;
+
+  const notifyChange = () => {
+    if (!onClientChange) return;
+    try {
+      onClientChange(clients.size);
+    } catch (err) {
+      debugLog('sseOnClientChange', err);
+    }
+  };
 
   const heartbeat = setInterval(() => {
+    let removed = false;
     for (const res of clients.keys()) {
       if (res.writableEnded || res.destroyed) {
-        clients.delete(res);
+        if (clients.delete(res)) removed = true;
         continue;
       }
       try {
         res.write(':ping\n\n');
       } catch (err) {
         debugLog('sseHeartbeat', err);
-        clients.delete(res);
+        if (clients.delete(res)) removed = true;
       }
     }
+    if (removed) notifyChange();
   }, heartbeatMs);
   if (typeof heartbeat.unref === 'function') heartbeat.unref();
 
@@ -307,9 +320,12 @@ export function createSseHub(heartbeatMs = 15000, maxClients = 16, hubOpts = {})
       `event: connected\ndata: ${JSON.stringify({ ts: new Date().toISOString(), ...safeInitial })}\n\n`
     );
     clients.set(res, { isLan });
+    notifyChange();
 
     const cleanup = () => {
-      clients.delete(res);
+      if (clients.delete(res)) {
+        notifyChange();
+      }
     };
     req.on('close', cleanup);
     req.on('aborted', cleanup);
@@ -325,9 +341,10 @@ export function createSseHub(heartbeatMs = 15000, maxClients = 16, hubOpts = {})
     let lanFrameResolved = false;
     let lanFrame = null;
     let sent = 0;
+    let removed = false;
     for (const [res, meta] of clients.entries()) {
       if (res.writableEnded || res.destroyed) {
-        clients.delete(res);
+        if (clients.delete(res)) removed = true;
         continue;
       }
       let frame;
@@ -352,9 +369,10 @@ export function createSseHub(heartbeatMs = 15000, maxClients = 16, hubOpts = {})
         sent += 1;
       } catch (err) {
         debugLog('sseBroadcast', err);
-        clients.delete(res);
+        if (clients.delete(res)) removed = true;
       }
     }
+    if (removed) notifyChange();
     return sent;
   }
 
@@ -370,6 +388,7 @@ export function createSseHub(heartbeatMs = 15000, maxClients = 16, hubOpts = {})
         debugLog('sseCloseLan', err);
       }
     }
+    if (closedCount > 0) notifyChange();
     return closedCount;
   }
 

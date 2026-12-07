@@ -8,12 +8,22 @@ import path from 'node:path';
 import {
   BACKUPS_DIR,
   DATA_DIR,
+  MAX_SANE_TTFT_MS,
   PROXY_SOURCE_TOOLS,
+  SPEED_CONFIDENCES,
   isWildSpeed,
+  isWildTtft,
   maskWorkspacePath,
 } from '../contracts.mjs';
 
 const PROXY_SET = new Set(PROXY_SOURCE_TOOLS);
+const SPEED_CONFIDENCE_SET = new Set(SPEED_CONFIDENCES);
+const LEGACY_BAK_SUFFIXES = Object.freeze(['.bak-v0.2', '.bak-v0.3']);
+
+function isLegacyProtectedBackup(nameOrPath) {
+  const s = String(nameOrPath || '');
+  return LEGACY_BAK_SUFFIXES.some((sfx) => s.endsWith(sfx));
+}
 const GENERIC_OMR_ACCOUNTS = new Set(['', 'unknown', 'omniroute', 'omniroute-default']);
 const ALLOWED_LOG_FILES = Object.freeze([
   'hook_events.jsonl',
@@ -63,6 +73,10 @@ function isPassthroughOrDefaultAccount(row) {
 }
 
 function hasCompatibleCrossSourceIdentity(clientRow, proxyRow) {
+  const cResp = String(clientRow.response_id || '').trim();
+  const pResp = String(proxyRow.response_id || '').trim();
+  if (cResp && pResp && cResp !== pResp) return false;
+
   const cEmail = extractNormalizedEmail(clientRow);
   const pEmail = extractNormalizedEmail(proxyRow);
   if (cEmail && pEmail && cEmail !== pEmail) return false;
@@ -214,8 +228,8 @@ export function createBackup(db, opts = {}) {
     : `wiretok-${formatBackupStamp()}.sqlite`;
   const { realBase, candidate } = resolveSafeChild(backupsDir, baseName);
 
-  // Guard against overwriting an existing snapshot or legacy .bak-v0.2
-  if (candidate.endsWith('.bak-v0.2') || fs.existsSync(candidate)) {
+  // Guard against overwriting an existing snapshot or legacy .bak-v0.2 / .bak-v0.3
+  if (isLegacyProtectedBackup(candidate) || fs.existsSync(candidate)) {
     throw makeHttpError(409, 'Backup filename already exists; retry shortly');
   }
 
@@ -278,7 +292,7 @@ export function listBackups(dbPath) {
 
   const out = [];
   for (const entry of entries) {
-    if (!entry.name.endsWith('.sqlite') || entry.name.endsWith('.bak-v0.2')) continue;
+    if (!entry.name.endsWith('.sqlite') || isLegacyProtectedBackup(entry.name)) continue;
     try {
       const target = path.resolve(realBase, entry.name);
       const realTarget = fs.realpathSync(target);
@@ -314,6 +328,66 @@ export function ensurePreV03Backup(db, dbPath) {
   return createBackup(db, { dbPath: resolved, label: 'pre-v0.3' });
 }
 
+/**
+ * Create a single automatic pre-v0.4 backup if none exists yet in `backups/`.
+ * Never touches `wiretok.sqlite.bak-v0.2` or `wiretok.sqlite.bak-v0.3`.
+ * @param {import('node:sqlite').DatabaseSync} db
+ * @param {string} [dbPath]
+ */
+export function ensurePreV04Backup(db, dbPath) {
+  const resolved = resolveDbFilePath(db, dbPath);
+  if (resolved === ':memory:') return null;
+  const existing = listBackups(resolved);
+  const found = existing.find((b) => b.name.startsWith('wiretok-pre-v0.4'));
+  if (found) return { skipped: true, reason: 'already exists', ...found };
+  return createBackup(db, { dbPath: resolved, label: 'pre-v0.4' });
+}
+
+function makeSillyTavernDupeKey(row) {
+  if (!row || row.source_tool !== 'sillytavern') return null;
+  const outTok = Number(row.output_tokens || 0);
+  const latMs = Number(row.latency_ms || 0);
+  if (!(outTok > 0) || !(latMs > 0)) return null;
+  const sec = String(row.created_at || '').slice(0, 19);
+  if (!sec) return null;
+  return `${sec}|${row.model_id || 'unknown'}|${outTok}|${latMs}`;
+}
+
+/**
+ * Find exact unmerged SillyTavern branched-chat duplicates (keeps earliest `id`).
+ * @param {import('node:sqlite').DatabaseSync} db
+ * @returns {Array<{ loserId: number, winnerId: number, loser: object, winner: object, kind: 'sillytavern' }>}
+ */
+export function findSillyTavernDupes(db) {
+  const rows = db
+    .prepare(
+      `SELECT id, created_at, source_tool, model_id, output_tokens, latency_ms,
+              ttft_ms, billed_cost_usd, provider_cost_usd, reported_cost_usd, combo_name
+       FROM requests
+       WHERE source_tool = 'sillytavern'
+         AND merged_into_id IS NULL
+         AND output_tokens > 0
+         AND latency_ms > 0
+       ORDER BY id ASC
+       LIMIT 500000`
+    )
+    .all();
+
+  const seen = new Map();
+  const dupes = [];
+  for (const r of rows) {
+    const key = makeSillyTavernDupeKey(r);
+    if (!key) continue;
+    const winner = seen.get(key);
+    if (!winner) {
+      seen.set(key, r);
+    } else {
+      dupes.push({ loserId: r.id, winnerId: winner.id, loser: r, winner, kind: 'sillytavern' });
+    }
+  }
+  return dupes;
+}
+
 function toEpochMs(iso) {
   if (!iso) return 0;
   const ms = Date.parse(String(iso));
@@ -342,6 +416,7 @@ function rowRichness(r) {
 export function analyzeDuplicatesAndAnomalies(db, opts = {}) {
   const includeCrossSource = opts.includeCrossSource !== false;
   const cleanWildSpeed = opts.cleanWildSpeed !== false;
+  const cleanWildTtft = opts.cleanWildTtft !== false;
 
   const rows = db
     .prepare(
@@ -361,14 +436,17 @@ export function analyzeDuplicatesAndAnomalies(db, opts = {}) {
   const merges = [];
   let omnirouteDupes = 0;
   let opencodeDupes = 0;
+  let sillytavernDupes = 0;
   let sameSourceSigDupes = 0;
   let crossSourceDupes = 0;
   let probeRows = 0;
   const markProbeIds = [];
   const wildSpeedIds = [];
+  const wildTtftIds = [];
 
   const omrRows = [];
   const ocGroups = new Map();
+  const stGroups = new Map();
   const sigGroups = new Map();
 
   for (const r of rows) {
@@ -384,14 +462,27 @@ export function analyzeDuplicatesAndAnomalies(db, opts = {}) {
         wildSpeedIds.push(r.id);
       }
     }
+    if (cleanWildTtft && r.ttft_ms !== null && r.ttft_ms !== undefined) {
+      if (isWildTtft(r.ttft_ms, r.latency_ms)) {
+        wildTtftIds.push(r.id);
+      }
+    }
 
     if (r.dedup_sig) {
       const sk = `${r.source_tool}|${r.dedup_sig}`;
       const existingWinner = sigGroups.get(sk);
       if (existingWinner) {
         mergedIds.add(r.id);
-        merges.push({ loserId: r.id, winnerId: existingWinner.id, loser: r, winner: existingWinner, kind: 'sig' });
-        sameSourceSigDupes += 1;
+        const isSt = r.source_tool === 'sillytavern';
+        merges.push({
+          loserId: r.id,
+          winnerId: existingWinner.id,
+          loser: r,
+          winner: existingWinner,
+          kind: isSt ? 'sillytavern' : 'sig',
+        });
+        if (isSt) sillytavernDupes += 1;
+        else sameSourceSigDupes += 1;
         continue;
       }
       sigGroups.set(sk, r);
@@ -399,6 +490,18 @@ export function analyzeDuplicatesAndAnomalies(db, opts = {}) {
 
     if (r.source_tool === 'omniroute') {
       omrRows.push(r);
+    } else if (r.source_tool === 'sillytavern') {
+      const stKey = makeSillyTavernDupeKey(r);
+      if (stKey) {
+        const existing = stGroups.get(stKey);
+        if (!existing) {
+          stGroups.set(stKey, r);
+        } else {
+          mergedIds.add(r.id);
+          merges.push({ loserId: r.id, winnerId: existing.id, loser: r, winner: existing, kind: 'sillytavern' });
+          sillytavernDupes += 1;
+        }
+      }
     } else if (r.source_tool === 'opencode') {
       const key = `${r.created_at}|${r.model_id}|${r.input_tokens}|${r.output_tokens}|${r.cache_read_tokens}|${r.cache_write_tokens}|${r.reasoning_tokens}`;
       const existing = ocGroups.get(key);
@@ -651,15 +754,18 @@ export function analyzeDuplicatesAndAnomalies(db, opts = {}) {
     counts: {
       omniroute_dupes: omnirouteDupes,
       opencode_dupes: opencodeDupes,
+      sillytavern_dupes: sillytavernDupes,
       same_source_sig_dupes: sameSourceSigDupes,
       cross_source_dupes: crossSourceDupes,
       probe_rows: probeRows,
       unmarked_probe_rows: markProbeIds.length,
       wild_speed_rows: wildSpeedIds.length,
+      wild_ttft_rows: wildTtftIds.length,
     },
     merges,
     markProbeIds,
     wildSpeedIds,
+    wildTtftIds,
   };
 }
 
@@ -768,10 +874,12 @@ export function runDedup(db, opts = {}) {
   const dryRun = opts.dryRun !== false;
   const includeCrossSource = opts.includeCrossSource !== false;
   const cleanWildSpeed = opts.cleanWildSpeed !== false;
+  const cleanWildTtft = opts.cleanWildTtft !== false;
 
-  const { counts, merges, markProbeIds, wildSpeedIds } = analyzeDuplicatesAndAnomalies(db, {
+  const { counts, merges, markProbeIds, wildSpeedIds, wildTtftIds } = analyzeDuplicatesAndAnomalies(db, {
     includeCrossSource,
     cleanWildSpeed,
+    cleanWildTtft,
   });
 
   if (dryRun) {
@@ -787,7 +895,10 @@ export function runDedup(db, opts = {}) {
   }
 
   let backup = null;
-  if (!opts.skipBackup && (merges.length > 0 || markProbeIds.length > 0 || wildSpeedIds.length > 0)) {
+  if (
+    !opts.skipBackup &&
+    (merges.length > 0 || markProbeIds.length > 0 || wildSpeedIds.length > 0 || wildTtftIds.length > 0)
+  ) {
     backup = createBackup(db, {
       dbPath: opts.dbPath,
       label: opts.backupLabel || 'pre-dedup',
@@ -798,9 +909,10 @@ export function runDedup(db, opts = {}) {
   let totalMerged = 0;
   let probesMarked = 0;
   let wildCleaned = 0;
+  let wildTtftCleaned = 0;
   let sessionsRecomputed = 0;
 
-  if (merges.length > 0 || markProbeIds.length > 0 || wildSpeedIds.length > 0) {
+  if (merges.length > 0 || markProbeIds.length > 0 || wildSpeedIds.length > 0 || wildTtftIds.length > 0) {
     const mergeStmt = db.prepare(
       `UPDATE requests SET merged_into_id = ? WHERE id = ? AND merged_into_id IS NULL`
     );
@@ -832,8 +944,11 @@ export function runDedup(db, opts = {}) {
       `UPDATE requests
        SET tok_per_sec = NULL,
            tpot_ms = NULL,
-           speed_confidence = 'unknown'
+           speed_confidence = 'unavailable'
        WHERE id = ?`
+    );
+    const clearTtftStmt = db.prepare(
+      `UPDATE requests SET ttft_ms = NULL WHERE id = ? AND ttft_ms IS NOT NULL`
     );
 
     db.exec('BEGIN');
@@ -843,19 +958,23 @@ export function runDedup(db, opts = {}) {
         if (res.changes > 0) {
           totalMerged += 1;
           const l = m.loser;
+          const safeHopTtft =
+            l?.ttft_ms != null && !isWildTtft(l.ttft_ms, m.winner?.latency_ms)
+              ? Number(l.ttft_ms)
+              : null;
           const hopBilled = Number(l?.billed_cost_usd || 0);
           const hopProvider = l?.provider_cost_usd != null ? Number(l.provider_cost_usd) : null;
           const hopReported = l?.reported_cost_usd != null ? Number(l.reported_cost_usd) : null;
           if (
             l &&
-            (l.ttft_ms != null ||
+            (safeHopTtft !== null ||
               hopBilled > 0 ||
               hopProvider !== null ||
               hopReported !== null ||
               l.combo_name)
           ) {
             enrichWinnerStmt.run(
-              l.ttft_ms ?? null,
+              safeHopTtft,
               hopBilled,
               hopBilled,
               hopProvider,
@@ -881,6 +1000,10 @@ export function runDedup(db, opts = {}) {
         const res = clearSpeedStmt.run(id);
         if (res.changes > 0) wildCleaned += 1;
       }
+      for (const id of wildTtftIds) {
+        const res = clearTtftStmt.run(id);
+        if (res.changes > 0) wildTtftCleaned += 1;
+      }
       if (totalMerged > 0 || probesMarked > 0) {
         sessionsRecomputed = recomputeSessionTotals(db, { inTransaction: true });
       }
@@ -897,9 +1020,643 @@ export function runDedup(db, opts = {}) {
     backup,
     ...counts,
     wild_speed_rows: wildCleaned,
+    wild_ttft_rows: wildTtftCleaned,
     probes_marked: probesMarked,
     total_merged: totalMerged,
     sessions_recomputed: sessionsRecomputed,
+  };
+}
+
+export const runDeduplication = runDedup;
+
+function toNullableNonNeg(val) {
+  if (val === null || val === undefined || val === '') return null;
+  const n = Number(val);
+  return Number.isFinite(n) && n >= 0 ? n : null;
+}
+
+function toNullablePos(val) {
+  if (val === null || val === undefined || val === '') return null;
+  const n = Number(val);
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+function normalizeConfidenceValue(raw) {
+  if (typeof raw !== 'string') return null;
+  const s = raw.trim().toLowerCase();
+  return SPEED_CONFIDENCE_SET.has(s) ? s : null;
+}
+
+function inferCanonicalConfidence(sourceTool, ttftMs, tokPerSec, rawConf) {
+  if (tokPerSec === null || tokPerSec === undefined) return 'unavailable';
+  const norm = normalizeConfidenceValue(rawConf);
+  if (norm === 'measured' || norm === 'estimated') return norm;
+  const src = String(sourceTool || '').toLowerCase();
+  if (
+    src === 'omniroute' ||
+    src === 'cherry-studio' ||
+    src === 'tee-proxy' ||
+    src === 'claude-code'
+  ) {
+    return 'measured';
+  }
+  if (src === 'opencode' && ttftMs !== null && ttftMs > 0) {
+    return 'measured';
+  }
+  return 'estimated';
+}
+
+function numsEqual(a, b) {
+  if (a === null || a === undefined) return b === null || b === undefined;
+  if (b === null || b === undefined) return false;
+  return Math.abs(Number(a) - Number(b)) < 1e-6;
+}
+
+function mergeCandidateRecord(prev, next) {
+  if (!prev) return { ...next };
+  const prevMeasured = prev.speed_confidence === 'measured';
+  const nextMeasured = next.speed_confidence === 'measured';
+  const out = { ...prev };
+  const preferNext = nextMeasured && !prevMeasured;
+  const timingKeys = [
+    'latency_ms',
+    'tok_per_sec',
+    'tpot_ms',
+    'ttft_ms',
+    'ttfr_ms',
+    'ttfa_ms',
+    'queue_wait_ms',
+    'added_wait_ms',
+    'reasoning_duration_ms',
+    'tool_duration_ms',
+  ];
+  for (const k of timingKeys) {
+    const nv = next[k];
+    if (nv === null || nv === undefined) continue;
+    if (out[k] === null || out[k] === undefined || preferNext) {
+      out[k] = nv;
+    }
+  }
+  if (!out.response_id && next.response_id) out.response_id = next.response_id;
+  if (!out.dedup_sig && next.dedup_sig) out.dedup_sig = next.dedup_sig;
+  if (Number(next.instructions_tokens || 0) > Number(out.instructions_tokens || 0)) {
+    out.instructions_tokens = next.instructions_tokens;
+  }
+  if (preferNext || (!prevMeasured && next.speed_confidence === 'estimated')) {
+    out.speed_confidence = next.speed_confidence;
+  }
+  return out;
+}
+
+function computeRowBackfillPatch(existing, cand) {
+  const genTokens = Number(existing.output_tokens || 0) + Number(existing.reasoning_tokens || 0);
+  const rawCandLat = toNullablePos(cand.latency_ms ?? cand.duration_ms);
+  const rawCandTtft = toNullableNonNeg(cand.ttft_ms);
+  const candTtft =
+    rawCandTtft !== null && !isWildTtft(rawCandTtft, rawCandLat ?? existing.latency_ms)
+      ? rawCandTtft
+      : null;
+  let candTps = toNullablePos(cand.tok_per_sec);
+  let candTpot = toNullablePos(cand.tpot_ms);
+  const effectiveCandLat = rawCandLat ?? toNullablePos(existing.latency_ms);
+  if (candTps !== null && isWildSpeed(candTps, effectiveCandLat, genTokens)) {
+    candTps = null;
+    candTpot = null;
+  }
+  const candTtfr = toNullableNonNeg(cand.ttfr_ms);
+  const candTtfa = toNullableNonNeg(cand.ttfa_ms);
+  const candQueueWait = toNullableNonNeg(cand.queue_wait_ms);
+  const candAddedWait = toNullableNonNeg(cand.added_wait_ms);
+  const candReasoningMs = toNullableNonNeg(cand.reasoning_duration_ms);
+  const candToolMs = toNullableNonNeg(cand.tool_duration_ms);
+  const candResponseId = typeof cand.response_id === 'string' && cand.response_id.trim()
+    ? cand.response_id.trim()
+    : null;
+  const candDedupSig = typeof cand.dedup_sig === 'string' && cand.dedup_sig.trim()
+    ? cand.dedup_sig.trim()
+    : null;
+  const candInstr = Math.max(0, Math.round(Number(cand.instructions_tokens || 0) || 0));
+
+  const candConf = normalizeConfidenceValue(cand.speed_confidence);
+  const existingConf = String(existing.speed_confidence || 'unknown').toLowerCase();
+  const existingMeasured = existingConf === 'measured';
+  const candMeasured = candConf === 'measured';
+  const hasNewWaitAdjust =
+    candMeasured &&
+    existingMeasured &&
+    existing.queue_wait_ms == null &&
+    existing.added_wait_ms == null &&
+    ((candQueueWait !== null && candQueueWait > 0) || (candAddedWait !== null && candAddedWait > 0));
+  const upgradePrecision = (candMeasured && !existingMeasured) || hasNewWaitAdjust;
+  const repairShortArtifact =
+    !existingMeasured &&
+    existing.latency_ms != null &&
+    Number(existing.latency_ms) < 50 &&
+    existing.tok_per_sec == null &&
+    rawCandLat !== null &&
+    rawCandLat >= 50;
+
+  let nextLat = existing.latency_ms != null ? Number(existing.latency_ms) : null;
+  if (rawCandLat !== null && (nextLat === null || upgradePrecision || repairShortArtifact)) {
+    nextLat = rawCandLat;
+  }
+
+  let nextTtft = existing.ttft_ms != null ? Number(existing.ttft_ms) : null;
+  if (nextTtft !== null && isWildTtft(nextTtft, nextLat)) {
+    nextTtft = null;
+  }
+  if (
+    candTtft !== null &&
+    !isWildTtft(candTtft, nextLat) &&
+    (nextTtft === null || upgradePrecision)
+  ) {
+    nextTtft = candTtft;
+  }
+
+  let nextTps = existing.tok_per_sec != null ? Number(existing.tok_per_sec) : null;
+  let nextTpot = existing.tpot_ms != null ? Number(existing.tpot_ms) : null;
+  if (nextTps !== null && isWildSpeed(nextTps, nextLat, genTokens)) {
+    nextTps = null;
+    nextTpot = null;
+  }
+  if (candTps !== null && (nextTps === null || upgradePrecision || repairShortArtifact)) {
+    nextTps = candTps;
+    if (candTpot !== null) nextTpot = candTpot;
+  } else if (candTpot !== null && (nextTpot === null || upgradePrecision)) {
+    nextTpot = candTpot;
+  }
+
+  const pickAdditive = (cur, incoming) => {
+    const c = cur != null ? Number(cur) : null;
+    if (incoming === null) return c;
+    if (c === null || upgradePrecision) return incoming;
+    return c;
+  };
+  const nextTtfr = pickAdditive(existing.ttfr_ms, candTtfr);
+  const nextTtfa = pickAdditive(existing.ttfa_ms, candTtfa);
+  const nextQueueWait = pickAdditive(existing.queue_wait_ms, candQueueWait);
+  const nextAddedWait = pickAdditive(existing.added_wait_ms, candAddedWait);
+  const nextReasoningMs = pickAdditive(existing.reasoning_duration_ms, candReasoningMs);
+  const nextToolMs = pickAdditive(existing.tool_duration_ms, candToolMs);
+
+  const curRespId = typeof existing.response_id === 'string' && existing.response_id.trim()
+    ? existing.response_id.trim()
+    : null;
+  const nextRespId = curRespId || candResponseId;
+
+  const curDedupSig = typeof existing.dedup_sig === 'string' && existing.dedup_sig.trim()
+    ? existing.dedup_sig.trim()
+    : null;
+  const nextDedupSig = curDedupSig || candDedupSig;
+
+  const curInstr = Math.max(0, Math.round(Number(existing.instructions_tokens || 0) || 0));
+  const nextInstr = Math.max(curInstr, candInstr);
+
+  let nextConf = existingConf;
+  if (nextTps === null) {
+    if (existingConf !== 'unavailable') nextConf = 'unavailable';
+  } else if (existingMeasured) {
+    nextConf = 'measured';
+  } else if (candMeasured) {
+    nextConf = 'measured';
+  } else if (existingConf !== 'estimated') {
+    nextConf = inferCanonicalConfidence(existing.source_tool, nextTtft, nextTps, candConf);
+  }
+
+  const changed =
+    !numsEqual(existing.latency_ms, nextLat) ||
+    !numsEqual(existing.tok_per_sec, nextTps) ||
+    !numsEqual(existing.tpot_ms, nextTpot) ||
+    !numsEqual(existing.ttft_ms, nextTtft) ||
+    !numsEqual(existing.ttfr_ms, nextTtfr) ||
+    !numsEqual(existing.ttfa_ms, nextTtfa) ||
+    !numsEqual(existing.queue_wait_ms, nextQueueWait) ||
+    !numsEqual(existing.added_wait_ms, nextAddedWait) ||
+    !numsEqual(existing.reasoning_duration_ms, nextReasoningMs) ||
+    !numsEqual(existing.tool_duration_ms, nextToolMs) ||
+    (!curRespId && Boolean(nextRespId)) ||
+    (!curDedupSig && Boolean(nextDedupSig)) ||
+    curInstr !== nextInstr ||
+    existingConf !== nextConf;
+
+  if (!changed) return null;
+  return {
+    id: existing.id,
+    dedup_key: existing.dedup_key,
+    source_tool: existing.source_tool,
+    latency_ms: nextLat,
+    tok_per_sec: nextTps,
+    tpot_ms: nextTpot,
+    ttft_ms: nextTtft,
+    ttfr_ms: nextTtfr,
+    ttfa_ms: nextTtfa,
+    queue_wait_ms: nextQueueWait,
+    added_wait_ms: nextAddedWait,
+    reasoning_duration_ms: nextReasoningMs,
+    tool_duration_ms: nextToolMs,
+    response_id: nextRespId,
+    dedup_sig: nextDedupSig,
+    instructions_tokens: nextInstr,
+    speed_confidence: nextConf,
+    addedResponseId: !curRespId && Boolean(nextRespId),
+  };
+}
+
+function findResponseIdCrossLinks(db, extraResponseIdById = null) {
+  const hasExtra = Boolean(extraResponseIdById && extraResponseIdById.size > 0);
+  const rows = hasExtra
+    ? db
+        .prepare(
+          `SELECT id, source_tool, response_id, created_at, ttft_ms, latency_ms,
+                  billed_cost_usd, provider_cost_usd, reported_cost_usd, combo_name
+           FROM requests
+           WHERE merged_into_id IS NULL
+           ORDER BY id ASC
+           LIMIT 500000`
+        )
+        .all()
+    : db
+        .prepare(
+          `SELECT id, source_tool, response_id, created_at, ttft_ms, latency_ms,
+                  billed_cost_usd, provider_cost_usd, reported_cost_usd, combo_name
+           FROM requests
+           WHERE merged_into_id IS NULL
+             AND response_id IS NOT NULL
+             AND response_id != ''
+           ORDER BY id ASC
+           LIMIT 500000`
+        )
+        .all();
+
+  if (rows.length === 0) return [];
+
+  const existingProxyParents = new Set(
+    db
+      .prepare(
+        `SELECT DISTINCT merged_into_id
+         FROM requests
+         WHERE merged_into_id IS NOT NULL
+           AND source_tool IN ('omniroute', '9router', 'tee-proxy')`
+      )
+      .all()
+      .map((r) => r.merged_into_id)
+  );
+
+  const proxyByResp = new Map();
+  const clients = [];
+  for (const r of rows) {
+    const override = extraResponseIdById ? extraResponseIdById.get(r.id) : null;
+    const rid = String(override || r.response_id || '').trim();
+    if (!rid) continue;
+    const entry = { row: r, rid, ms: toEpochMs(r.created_at) };
+    if (PROXY_SET.has(r.source_tool)) {
+      let list = proxyByResp.get(rid);
+      if (!list) {
+        list = [];
+        proxyByResp.set(rid, list);
+      }
+      list.push(entry);
+    } else {
+      clients.push(entry);
+    }
+  }
+
+  const edges = [];
+  for (const c of clients) {
+    const proxies = proxyByResp.get(c.rid);
+    if (!proxies) continue;
+    for (const p of proxies) {
+      edges.push({ client: c.row, proxy: p.row, dt: Math.abs(p.ms - c.ms) });
+    }
+  }
+  edges.sort((a, b) => a.dt - b.dt || a.client.id - b.client.id || a.proxy.id - b.proxy.id);
+
+  const matchedClients = new Set(existingProxyParents);
+  const matchedProxies = new Set();
+  const links = [];
+  for (const e of edges) {
+    if (matchedClients.has(e.client.id) || matchedProxies.has(e.proxy.id)) continue;
+    matchedClients.add(e.client.id);
+    matchedProxies.add(e.proxy.id);
+    links.push(e);
+  }
+  return links;
+}
+
+/**
+ * Safe UPDATE-only timing, breakdown, `response_id`, and `speed_confidence` backfill.
+ * Runs read-only collector scans and NEVER inserts or deletes rows in `requests`.
+ * Automatically creates a `VACUUM INTO` backup before mutating file-backed databases.
+ * @param {import('node:sqlite').DatabaseSync} db
+ * @param {{
+ *   dryRun?: boolean,
+ *   sources?: string[],
+ *   customPaths?: object,
+ *   dbPath?: string,
+ *   privacyMask?: boolean,
+ *   skipBackup?: boolean,
+ * }} [opts]
+ */
+export async function backfillTiming(db, opts = {}) {
+  const t0 = Date.now();
+  const dryRun = Boolean(opts.dryRun);
+  const resolvedDbPath = resolveDbFilePath(db, opts.dbPath);
+
+  const collectorsMod = await import('../collectors/index.mjs');
+  const allCollectorIds = collectorsMod.COLLECTORS
+    .map((c) => c.id)
+    .filter((id) => id !== 'passive-intel');
+
+  let collectorIds = allCollectorIds;
+  let agRoots = null;
+  if (Array.isArray(opts.sources) && opts.sources.length > 0) {
+    const requested = opts.sources.map((s) => String(s || '').trim().toLowerCase()).filter(Boolean);
+    const agRequested = requested.filter(
+      (s) => s === 'antigravity' || s === 'antigravity-ide' || s === 'antigravity-cli'
+    );
+    const idSet = new Set();
+    for (const s of requested) {
+      if (s === 'antigravity-ide' || s === 'antigravity-cli') idSet.add('antigravity');
+      else if (allCollectorIds.includes(s)) idSet.add(s);
+    }
+    collectorIds = [...idSet];
+    if (agRequested.length > 0 && !agRequested.includes('antigravity')) {
+      agRoots = agRequested;
+    }
+  }
+
+  const candidateMap = new Map();
+  const errors = [];
+  let scanned = 0;
+
+  const ingestCandidate = (item) => {
+    if (!item || typeof item !== 'object') return;
+    const dk = String(item.dedup_key || item.dedupKey || '').trim();
+    if (!dk) return;
+    scanned += 1;
+    candidateMap.set(dk, mergeCandidateRecord(candidateMap.get(dk), item));
+  };
+
+  if (collectorIds.length > 0) {
+    const scanOpts = {
+      dryRun: true,
+      fetchLiveUsage: false,
+      returnEvents: true,
+      sources: collectorIds,
+      customPaths: opts.customPaths,
+      ...(agRoots ? { roots: agRoots } : {}),
+    };
+    const scanRes = await collectorsMod.collectAll(null, scanOpts);
+    for (const e of scanRes?.errors || []) errors.push(String(e));
+
+    if (Array.isArray(scanRes?.events)) {
+      for (const ev of scanRes.events) ingestCandidate(ev);
+      if (Array.isArray(scanRes.timingBackfills)) {
+        for (const tb of scanRes.timingBackfills) ingestCandidate(tb);
+      }
+    } else {
+      // Compatibility fallback if collector orchestrator does not attach `events` on dry-run.
+      const idSet = new Set(collectorIds);
+      for (const c of collectorsMod.COLLECTORS) {
+        if (!idSet.has(c.id)) continue;
+        try {
+          const cOpts = {
+            dryRun: true,
+            fetchLiveUsage: false,
+            customPaths: opts.customPaths,
+            ...(c.id === 'antigravity' && agRoots ? { roots: agRoots } : {}),
+          };
+          const r = c.run(null, cOpts);
+          for (const e of r?.errors || []) errors.push(String(e));
+          for (const ev of r?.events || []) ingestCandidate(ev);
+          for (const tb of r?.timingBackfills || []) ingestCandidate(tb);
+        } catch (err) {
+          errors.push(`${c.id}: ${err?.message || err}`);
+        }
+      }
+    }
+  }
+
+  const selectStmt = db.prepare(`
+    SELECT id, dedup_key, source_tool, output_tokens, reasoning_tokens,
+           latency_ms, tok_per_sec, tpot_ms, ttft_ms, ttfr_ms, ttfa_ms,
+           queue_wait_ms, added_wait_ms, reasoning_duration_ms, tool_duration_ms,
+           response_id, dedup_sig, speed_confidence, instructions_tokens
+    FROM requests
+    WHERE dedup_key = ?
+    LIMIT 1
+  `);
+
+  const patches = [];
+  const bySource = Object.create(null);
+  const newRespIdMap = new Map();
+  let newResponseIds = 0;
+
+  for (const [dk, cand] of candidateMap.entries()) {
+    const existing = selectStmt.get(dk);
+    if (!existing) continue;
+    const patch = computeRowBackfillPatch(existing, cand);
+    if (!patch) continue;
+    patches.push(patch);
+    const src = String(existing.source_tool || 'unknown');
+    if (src !== '__proto__' && src !== 'constructor' && src !== 'prototype') {
+      bySource[src] = (bySource[src] || 0) + 1;
+    }
+    if (patch.addedResponseId && patch.response_id) {
+      newResponseIds += 1;
+      newRespIdMap.set(existing.id, patch.response_id);
+    }
+  }
+
+  const wildTtftRow = db
+    .prepare(
+      `SELECT COUNT(*) AS cnt FROM requests
+       WHERE ttft_ms IS NOT NULL
+         AND (
+           ttft_ms < 0
+           OR ttft_ms > ?
+           OR (latency_ms IS NOT NULL AND latency_ms > 0 AND ttft_ms > latency_ms * 1.05)
+         )`
+    )
+    .get(MAX_SANE_TTFT_MS);
+  const stDupes = findSillyTavernDupes(db);
+
+  if (dryRun) {
+    const simulatedLinks = findResponseIdCrossLinks(db, newRespIdMap);
+    return {
+      ok: true,
+      dryRun: true,
+      backupPath: null,
+      scanned,
+      updated: patches.length,
+      bySource: Object.assign({}, bySource),
+      ttftOutliersCleaned: Number(wildTtftRow?.cnt || 0),
+      sillytavernDupesMerged: stDupes.length,
+      crossSourceLinked: simulatedLinks.length,
+      newResponseIds,
+      errors,
+      durationMs: Date.now() - t0,
+    };
+  }
+
+  let backup = null;
+  if (!opts.skipBackup && resolvedDbPath !== ':memory:') {
+    backup = createBackup(db, {
+      dbPath: resolvedDbPath,
+      label: 'pre-backfill-timing',
+      privacyMask: Boolean(opts.privacyMask),
+    });
+  }
+
+  let updated = 0;
+  let ttftOutliersCleaned = 0;
+  let sillytavernDupesMerged = 0;
+  let crossSourceLinked = 0;
+
+  const updateStmt = db.prepare(`
+    UPDATE requests
+    SET latency_ms = ?,
+        tok_per_sec = ?,
+        tpot_ms = ?,
+        ttft_ms = ?,
+        ttfr_ms = ?,
+        ttfa_ms = ?,
+        queue_wait_ms = ?,
+        added_wait_ms = ?,
+        reasoning_duration_ms = ?,
+        tool_duration_ms = ?,
+        response_id = ?,
+        dedup_sig = ?,
+        instructions_tokens = ?,
+        speed_confidence = ?
+    WHERE dedup_key = ?
+  `);
+
+  db.exec('BEGIN');
+  try {
+    for (const p of patches) {
+      const res = updateStmt.run(
+        p.latency_ms,
+        p.tok_per_sec,
+        p.tpot_ms,
+        p.ttft_ms,
+        p.ttfr_ms,
+        p.ttfa_ms,
+        p.queue_wait_ms,
+        p.added_wait_ms,
+        p.reasoning_duration_ms,
+        p.tool_duration_ms,
+        p.response_id,
+        p.dedup_sig,
+        p.instructions_tokens,
+        p.speed_confidence,
+        p.dedup_key
+      );
+      if (res.changes > 0) updated += 1;
+    }
+
+    const ttftRes = db
+      .prepare(
+        `UPDATE requests
+         SET ttft_ms = NULL
+         WHERE ttft_ms IS NOT NULL
+           AND (
+             ttft_ms < 0
+             OR ttft_ms > ?
+             OR (latency_ms IS NOT NULL AND latency_ms > 0 AND ttft_ms > latency_ms * 1.05)
+           )`
+      )
+      .run(MAX_SANE_TTFT_MS);
+    ttftOutliersCleaned = Number(ttftRes.changes || 0);
+
+    const mergeStmt = db.prepare(
+      'UPDATE requests SET merged_into_id = ? WHERE id = ? AND merged_into_id IS NULL'
+    );
+    for (const d of stDupes) {
+      const mr = mergeStmt.run(d.winnerId, d.loserId);
+      if (mr.changes > 0) sillytavernDupesMerged += 1;
+    }
+
+    const links = findResponseIdCrossLinks(db);
+    if (links.length > 0) {
+      const enrichWinnerStmt = db.prepare(
+        `UPDATE requests
+         SET ttft_ms = COALESCE(ttft_ms, ?),
+             billed_cost_usd = CASE
+               WHEN COALESCE(billed_cost_usd, 0) > 0 THEN billed_cost_usd
+               WHEN ? > 0 THEN ?
+               ELSE billed_cost_usd
+             END,
+             provider_cost_usd = CASE
+               WHEN provider_cost_usd IS NOT NULL AND provider_cost_usd > 0 THEN provider_cost_usd
+               WHEN ? IS NOT NULL AND ? > 0 THEN ?
+               ELSE COALESCE(provider_cost_usd, ?)
+             END,
+             reported_cost_usd = CASE
+               WHEN reported_cost_usd IS NOT NULL AND reported_cost_usd > 0 THEN reported_cost_usd
+               WHEN ? IS NOT NULL AND ? > 0 THEN ?
+               ELSE COALESCE(reported_cost_usd, ?)
+             END,
+             combo_name = CASE WHEN combo_name = '' AND ? != '' THEN ? ELSE combo_name END
+         WHERE id = ?`
+      );
+      for (const link of links) {
+        const mr = mergeStmt.run(link.client.id, link.proxy.id);
+        if (mr.changes > 0) {
+          crossSourceLinked += 1;
+          const p = link.proxy;
+          const safeTtft =
+            p.ttft_ms != null && !isWildTtft(p.ttft_ms, link.client.latency_ms)
+              ? Number(p.ttft_ms)
+              : null;
+          const billed = Number(p.billed_cost_usd || 0);
+          const prov = p.provider_cost_usd != null ? Number(p.provider_cost_usd) : null;
+          const rep = p.reported_cost_usd != null ? Number(p.reported_cost_usd) : null;
+          if (safeTtft !== null || billed > 0 || prov !== null || rep !== null || p.combo_name) {
+            enrichWinnerStmt.run(
+              safeTtft,
+              billed,
+              billed,
+              prov,
+              prov,
+              prov,
+              prov,
+              rep,
+              rep,
+              rep,
+              rep,
+              String(p.combo_name || ''),
+              String(p.combo_name || ''),
+              link.client.id
+            );
+          }
+        }
+      }
+    }
+
+    if (sillytavernDupesMerged > 0 || crossSourceLinked > 0) {
+      recomputeSessionTotals(db, { inTransaction: true });
+    }
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+
+  return {
+    ok: true,
+    dryRun: false,
+    backupPath: backup?.path ?? null,
+    backup,
+    scanned,
+    updated,
+    bySource: Object.assign({}, bySource),
+    ttftOutliersCleaned,
+    sillytavernDupesMerged,
+    crossSourceLinked,
+    newResponseIds,
+    errors,
+    durationMs: Date.now() - t0,
   };
 }
 
@@ -1134,9 +1891,11 @@ export function getMaintenanceStats(db, opts = {}) {
       .get() || {};
 
   const dedupMeta = db.prepare(`SELECT value FROM meta WHERE key = 'v03_dedup_done' LIMIT 1`).get();
+  const v04Meta = db.prepare(`SELECT value FROM meta WHERE key = 'v04_timing_cleanup_done' LIMIT 1`).get();
   const { counts } = analyzeDuplicatesAndAnomalies(db, {
     includeCrossSource: true,
     cleanWildSpeed: true,
+    cleanWildTtft: true,
   });
 
   return {
@@ -1153,5 +1912,6 @@ export function getMaintenanceStats(db, opts = {}) {
     logs: inspectLogFiles(getLogsDir(dbPath)),
     dry_run_counts: counts,
     v03_dedup_done: dedupMeta?.value === '1',
+    v04_timing_cleanup_done: v04Meta?.value === '1',
   };
 }
