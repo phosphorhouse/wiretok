@@ -22,6 +22,7 @@ import {
   resolveLocalPaths,
   safeReadText,
   statSafe,
+  stripBom,
   toIso,
   walkFiles,
 } from './util.mjs';
@@ -53,6 +54,8 @@ function readLastLines(filePath, maxBytes = 65536) {
     if (st.size > len) {
       const firstNl = text.indexOf('\n');
       if (firstNl >= 0) text = text.slice(firstNl + 1);
+    } else {
+      text = stripBom(text);
     }
     return text.split(/\r?\n/).filter((l) => l.trim().length > 0);
   } catch (err) {

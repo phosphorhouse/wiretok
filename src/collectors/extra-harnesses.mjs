@@ -32,7 +32,9 @@ import {
   resolveLocalPaths,
   resolveModel,
   safeReadText,
+  sanitizeTtftMs,
   sha1,
+  statSafe,
   tableColumns,
   toIso,
   walkFiles,
@@ -179,19 +181,37 @@ export function collectCherryStudio(db, opts = {}) {
       const rawModel = r.model_id || r.model_name || 'unknown';
       const { model_id, effort } = resolveModel(rawModel, known);
       const created = toIso(r.created_at);
-      const ttft_ms = numOrNull(r.time_first_token_ms);
       const latency_ms = numOrNull(r.time_completion_ms);
-      const genMs =
+      const ttft_ms = sanitizeTtftMs(r.time_first_token_ms, latency_ms);
+      const thinkingRaw = numOrNull(r.time_thinking_ms);
+      const reasoning_duration_ms = thinkingRaw !== null && thinkingRaw > 0 ? Math.round(thinkingRaw) : null;
+
+      let ttfr_ms = null;
+      let ttfa_ms = null;
+      if (reasoning_duration_ms !== null && reasoning_duration_ms > 0 && ttft_ms !== null && ttft_ms > 0) {
+        if (ttft_ms >= reasoning_duration_ms) {
+          ttfr_ms = Math.max(10, Math.round(ttft_ms - reasoning_duration_ms));
+          ttfa_ms = ttft_ms;
+        } else {
+          ttfr_ms = ttft_ms;
+          const rawTtfa = ttft_ms + reasoning_duration_ms;
+          ttfa_ms = latency_ms !== null && latency_ms > 0 ? Math.min(Math.round(latency_ms), rawTtfa) : rawTtfa;
+        }
+      }
+
+      const decodeStart = ttfr_ms !== null ? ttfr_ms : ttft_ms;
+      const decodeMs =
         latency_ms !== null && latency_ms >= 250
-          ? ttft_ms !== null && latency_ms > ttft_ms
-            ? latency_ms - ttft_ms
+          ? decodeStart !== null && latency_ms > decodeStart
+            ? latency_ms - decodeStart
             : latency_ms
           : 0;
-      const speed = computeSpeedMetrics(outTok + reasoning, genMs, {
+      const speed = computeSpeedMetrics(outTok + reasoning, latency_ms ?? 0, {
+        decodeMs,
         minMs: 250,
         minTokens: 8,
         maxTps: 800,
-        confidence: ttft_ms !== null ? 'high' : 'medium',
+        measured: true,
       });
       const providerLabel = r.provider_name || r.provider_id || 'cherry-studio';
       const sessionId = r.source_id ? `cherry:${r.source_id}` : null;
@@ -220,6 +240,9 @@ export function collectCherryStudio(db, opts = {}) {
         context_tokens: inTok + cacheRead,
         context_window: ctx.get(model_id) ?? null,
         ttft_ms,
+        ttfr_ms,
+        ttfa_ms,
+        reasoning_duration_ms,
         tpot_ms: speed.tpot_ms,
         tok_per_sec: speed.tok_per_sec,
         speed_confidence: speed.speed_confidence,
@@ -235,7 +258,7 @@ export function collectCherryStudio(db, opts = {}) {
           record_kind: r.record_kind || undefined,
           modality: r.modality || undefined,
           source_type: r.source_type || undefined,
-          time_thinking_ms: numOrNull(r.time_thinking_ms) ?? undefined,
+          time_thinking_ms: reasoning_duration_ms ?? undefined,
           speed_confidence: speed.speed_confidence,
         }),
       });
@@ -367,7 +390,7 @@ export function collectCursor(db, opts = {}) {
             ttft_ms: null,
             tpot_ms: null,
             tok_per_sec: null,
-            speed_confidence: 'unknown',
+            speed_confidence: 'unavailable',
             latency_ms: null,
             is_probe: 0,
             reported_cost_usd: numOrNull(uVal.costInCents) !== null ? num(uVal.costInCents) / 100 : null,
@@ -414,7 +437,7 @@ export function collectCursor(db, opts = {}) {
         minMs: 250,
         minTokens: 8,
         maxTps: 800,
-        confidence: 'medium',
+        measured: false,
       });
 
       res.events.push({
@@ -577,7 +600,7 @@ export function collectCopilotCli(db, opts = {}) {
               minMs: 250,
               minTokens: 8,
               maxTps: 800,
-              confidence: 'medium',
+              measured: false,
             });
             res.events.push({
               dedup_key: `copilot:${st.session_id}:${o.id || ln.lineNo}`,
@@ -649,7 +672,7 @@ export function collectCopilotCli(db, opts = {}) {
               ttft_ms: null,
               tpot_ms: null,
               tok_per_sec: null,
-              speed_confidence: 'unknown',
+              speed_confidence: 'unavailable',
               latency_ms: numOrNull(mObj?.requests?.durationMs ?? d.totalApiDurationMs),
               is_probe: 0,
               reported_cost_usd: numOrNull(mObj?.requests?.cost),
@@ -710,14 +733,50 @@ export function collectSillyTavern(db, opts = {}) {
   const milestoneMs = milestoneOf(db, opts);
   let files = 0;
   let changed = 0;
+  let dupesSkipped = 0;
+  const seenSigs = new Set();
+
+  // Seed cross-run branch/checkpoint dedup signatures from DB when available
+  if (db) {
+    try {
+      const reqCols = tableColumns(db, 'requests');
+      if (reqCols.includes('dedup_sig')) {
+        const existing = db
+          .prepare(
+            "SELECT dedup_sig, created_at, model_id, input_tokens, output_tokens, cache_read_tokens, latency_ms FROM requests WHERE source_tool = 'sillytavern' AND merged_into_id IS NULL LIMIT 250000",
+          )
+          .all();
+        for (const er of existing) {
+          if (er.dedup_sig) seenSigs.add(er.dedup_sig);
+          const normSig = makeDedupSig(
+            'sillytavern',
+            er.created_at,
+            er.model_id,
+            num(er.input_tokens),
+            num(er.output_tokens),
+            num(er.cache_read_tokens),
+            er.latency_ms !== null && er.latency_ms !== undefined ? Math.round(num(er.latency_ms)) : 0,
+          );
+          seenSigs.add(normSig);
+        }
+      }
+    } catch (err) {
+      debugLog(err, 'collectSillyTavern:seedDedupSig');
+    }
+  }
 
   for (const root of roots) {
     // Only walk chats/**/*.jsonl; never touch secrets.json or settings
+    // Sort earliest mtime first so original chat branches take precedence over later checkpoints
     const jsonlFiles = walkFiles(
       root,
       (fullPath, name) => name.endsWith('.jsonl') && /[\\/]chats[\\/]/i.test(fullPath),
       5,
-    );
+    )
+      .map((file) => ({ file, mtimeMs: statSafe(file)?.mtimeMs || 0 }))
+      .sort((a, b) => a.mtimeMs - b.mtimeMs || a.file.localeCompare(b.file))
+      .map((x) => x.file);
+
     for (const file of jsonlFiles) {
       if (isBlockedPath(file)) continue;
       try {
@@ -760,17 +819,25 @@ export function collectSillyTavern(db, opts = {}) {
             startMs !== null && endMs !== null && endMs > startMs && endMs - startMs <= 600000
               ? Math.round(endMs - startMs)
               : null;
+
+          const dedup_sig = makeDedupSig('sillytavern', created, model_id, inTok, outTok, cr, latency_ms ?? 0);
+          if (seenSigs.has(dedup_sig)) {
+            dupesSkipped++;
+            continue;
+          }
+          seenSigs.add(dedup_sig);
+
           const speed = computeSpeedMetrics(outTok, latency_ms ?? 0, {
             minMs: 250,
             minTokens: 8,
             maxTps: 800,
-            confidence: 'medium',
+            measured: false,
           });
           const charLabel = typeof o.name === 'string' && o.name.trim() ? o.name.trim() : st.character_name || null;
 
           res.events.push({
             dedup_key: `st:${fileHash}:${ln.lineNo}`,
-            dedup_sig: makeDedupSig('sillytavern', created, model_id, inTok, outTok, cr),
+            dedup_sig,
             source_tool: 'sillytavern',
             created_at: created,
             completed_at: genEnd,
@@ -819,7 +886,10 @@ export function collectSillyTavern(db, opts = {}) {
     }
   }
   res.counts.sillytavern = res.events.length;
-  res.notes.push(`sillytavern: ${files} chat files, ${changed} changed, +${res.events.length} telemetry events`);
+  res.counts.sillytavern_dupes_skipped = dupesSkipped;
+  res.notes.push(
+    `sillytavern: ${files} chat files, ${changed} changed, +${res.events.length} telemetry events, ${dupesSkipped} branch/checkpoint dupes skipped`,
+  );
   return res;
 }
 
@@ -937,7 +1007,7 @@ export function collectHermes(db, opts = {}) {
                 ttft_ms: null,
                 tpot_ms: null,
                 tok_per_sec: null,
-                speed_confidence: 'unknown',
+                speed_confidence: 'unavailable',
                 latency_ms: null,
                 is_probe: 0,
                 reported_cost_usd: dCost,
@@ -1022,7 +1092,7 @@ export function collectHermes(db, opts = {}) {
               ttft_ms: null,
               tpot_ms: null,
               tok_per_sec: null,
-              speed_confidence: 'unknown',
+              speed_confidence: 'unavailable',
               latency_ms: numOrNull(o.latency_ms ?? o.duration_ms),
               is_probe: 0,
               status: 'ok',

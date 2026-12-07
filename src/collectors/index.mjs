@@ -10,7 +10,7 @@
 import { execFileSync } from 'node:child_process';
 import path from 'node:path';
 import { ROOT_DIR } from '../contracts.mjs';
-import { collectAntigravity } from './antigravity.mjs';
+import { collectAntigravity, scanAntigravityTimingBackfill } from './antigravity.mjs';
 import { collectOmniroute, fetchOmnirouteLiveUsage } from './omniroute.mjs';
 import { collectClaudeCode, collectCodex, collectOpencode, collect9Router, collectIngest, findOpencodeDb } from './external.mjs';
 import {
@@ -31,8 +31,10 @@ import {
   exists,
   insertAdaptive,
   num,
+  numOrNull,
   parseJsonSafe,
   resolveLocalPaths,
+  sanitizeTtftMs,
   setCursor,
   sha1,
   tableColumns,
@@ -40,6 +42,7 @@ import {
 
 export {
   collectAntigravity,
+  scanAntigravityTimingBackfill,
   collectOmniroute,
   fetchOmnirouteLiveUsage,
   collectClaudeCode,
@@ -165,8 +168,30 @@ export function sanitizeEvent(e) {
   out.status = out.status || 'ok';
   out.created_at = out.created_at || new Date().toISOString();
   out.is_probe = out.is_probe ? 1 : 0;
+  if (out.latency_ms !== undefined && out.latency_ms !== null) {
+    const lat = numOrNull(out.latency_ms);
+    out.latency_ms = lat !== null && lat >= 0 ? Math.round(lat) : null;
+  }
+  if (out.ttft_ms !== undefined && out.ttft_ms !== null) {
+    out.ttft_ms = sanitizeTtftMs(out.ttft_ms, out.latency_ms);
+  }
+  if (out.ttfr_ms !== undefined && out.ttfr_ms !== null) {
+    out.ttfr_ms = sanitizeTtftMs(out.ttfr_ms, out.latency_ms);
+  }
+  if (out.ttfa_ms !== undefined && out.ttfa_ms !== null) {
+    out.ttfa_ms = sanitizeTtftMs(out.ttfa_ms, out.latency_ms);
+  }
+  for (const tk of ['queue_wait_ms', 'added_wait_ms', 'reasoning_duration_ms', 'tool_duration_ms']) {
+    if (out[tk] !== undefined) {
+      const v = numOrNull(out[tk]);
+      out[tk] = v !== null && v >= 0 ? Math.round(v) : null;
+    }
+  }
+  if (out.response_id !== undefined) {
+    out.response_id = typeof out.response_id === 'string' && out.response_id.trim() ? out.response_id.trim() : null;
+  }
   if (!out.speed_confidence) {
-    out.speed_confidence = out.tok_per_sec !== null && out.tok_per_sec !== undefined ? 'medium' : 'unknown';
+    out.speed_confidence = out.tok_per_sec !== null && out.tok_per_sec !== undefined ? 'estimated' : 'unavailable';
   }
   for (const k of ['input_tokens', 'output_tokens', 'cache_read_tokens', 'cache_write_tokens', 'reasoning_tokens']) {
     out[k] = Number(out[k]) || 0;
@@ -415,30 +440,45 @@ function applyTimingBackfills(db, updates, dbHelper) {
       debugLog(err, 'applyTimingBackfills:helper');
     }
   }
-  const stmt = db.prepare(
-    `UPDATE requests
-        SET ttft_ms = COALESCE(ttft_ms, ?),
-            ttfr_ms = COALESCE(ttfr_ms, ?),
-            ttfa_ms = COALESCE(ttfa_ms, ?),
-            tpot_ms = COALESCE(tpot_ms, ?),
-            tok_per_sec = COALESCE(tok_per_sec, ?),
-            latency_ms = COALESCE(latency_ms, ?)
-      WHERE dedup_key = ?`,
-  );
+  const cols = new Set(tableColumns(db, 'requests'));
+  const sets = [
+    'ttft_ms = COALESCE(ttft_ms, ?)',
+    'ttfr_ms = COALESCE(ttfr_ms, ?)',
+    'ttfa_ms = COALESCE(ttfa_ms, ?)',
+    'tpot_ms = COALESCE(tpot_ms, ?)',
+    'tok_per_sec = COALESCE(tok_per_sec, ?)',
+    'latency_ms = COALESCE(latency_ms, ?)',
+  ];
+  const extras = ['queue_wait_ms', 'added_wait_ms', 'reasoning_duration_ms', 'tool_duration_ms'].filter((c) => cols.has(c));
+  for (const c of extras) sets.push(`${c} = COALESCE(${c}, ?)`);
+  const hasConf = cols.has('speed_confidence');
+  if (hasConf) {
+    sets.push(
+      "speed_confidence = CASE WHEN ? IN ('measured','estimated') AND speed_confidence IN ('unknown','unavailable') THEN ? ELSE speed_confidence END",
+    );
+  }
+  const stmt = db.prepare(`UPDATE requests SET ${sets.join(', ')} WHERE dedup_key = ?`);
   let updated = 0;
   db.exec('BEGIN');
   try {
     for (const u of updates) {
       if (!u?.dedup_key) continue;
-      const r = stmt.run(
-        u.ttft_ms ?? null,
-        u.ttfr_ms ?? null,
-        u.ttfa_ms ?? null,
+      const lat = numOrNull(u.latency_ms);
+      const args = [
+        sanitizeTtftMs(u.ttft_ms, lat),
+        sanitizeTtftMs(u.ttfr_ms, lat),
+        sanitizeTtftMs(u.ttfa_ms, lat),
         u.tpot_ms ?? null,
         u.tok_per_sec ?? null,
-        u.latency_ms ?? null,
-        String(u.dedup_key),
-      );
+        lat,
+      ];
+      for (const c of extras) args.push(numOrNull(u[c]));
+      if (hasConf) {
+        const sc = typeof u.speed_confidence === 'string' ? u.speed_confidence : 'unavailable';
+        args.push(sc, sc);
+      }
+      args.push(String(u.dedup_key));
+      const r = stmt.run(...args);
       updated += Number(r?.changes) || 0;
     }
     db.exec('COMMIT');
@@ -496,6 +536,9 @@ export async function runSyncAll(db, opts = {}) {
   const chunkSize = opts.chunkSize || 2000;
   const disabled = toDisabledSet(opts.disabledSources);
   const rustScannerUsed = opts.useRustScanner !== false && !!resolveRustScannerBin();
+  const collectReturnedEvents = opts.dryRun === true || opts.returnEvents === true;
+  const returnedEvents = collectReturnedEvents ? [] : null;
+  const returnedTimingBackfills = collectReturnedEvents ? [] : null;
 
   let insertRequestBatch = opts.insertRequestBatch;
   let upsertQuota = opts.upsertQuotaSnapshot;
@@ -542,7 +585,19 @@ export async function runSyncAll(db, opts = {}) {
       const before = countRequests(db);
       if (opts.dryRun) {
         syncedCounts[c.id] = c.id === 'passive-intel' ? (r.accountIntel?.length || 0) : events.length;
+        if (returnedEvents && events.length) {
+          for (const ev of events) returnedEvents.push(ev);
+        }
+        if (returnedTimingBackfills && r.timingBackfills?.length) {
+          for (const tb of r.timingBackfills) returnedTimingBackfills.push(tb);
+        }
         continue;
+      }
+      if (returnedEvents && events.length) {
+        for (const ev of events) returnedEvents.push(ev);
+      }
+      if (returnedTimingBackfills && r.timingBackfills?.length) {
+        for (const tb of r.timingBackfills) returnedTimingBackfills.push(tb);
       }
 
       let auxOk = true;
@@ -599,7 +654,7 @@ export async function runSyncAll(db, opts = {}) {
       errors.push(`${c.id}: ${e.message}`);
     }
   }
-  return {
+  const out = {
     paused: false,
     syncedCounts,
     errors,
@@ -613,6 +668,11 @@ export async function runSyncAll(db, opts = {}) {
     accountIntelUpdated,
     rustScannerUsed,
   };
+  if (collectReturnedEvents) {
+    out.events = returnedEvents;
+    out.timingBackfills = returnedTimingBackfills;
+  }
+  return out;
 }
 
 export const collectAll = runSyncAll;

@@ -33,6 +33,7 @@ import {
   readJsonlIncremental,
   resolveLocalPaths,
   resolveModel,
+  sanitizeTtftMs,
   sha1,
   tableColumns,
   toIso,
@@ -125,16 +126,18 @@ export function collectClaudeCode(db, opts = {}) {
           if (durMs && durMs > 0 && durMs <= 3600000 && lastMsgKey && byMsg.has(lastMsgKey)) {
             const ev = byMsg.get(lastMsgKey);
             ev.latency_ms = Math.round(durMs);
-            const genTokens = ev.output_tokens + ev.reasoning_tokens;
-            const speed = computeSpeedMetrics(genTokens, ev.latency_ms, {
-              minMs: 250,
-              minTokens: 8,
-              maxTps: 800,
-              confidence: 'medium',
-            });
-            ev.tpot_ms = speed.tpot_ms;
-            ev.tok_per_sec = speed.tok_per_sec;
-            ev.speed_confidence = speed.speed_confidence;
+            if (ev.speed_confidence !== 'measured') {
+              const genTokens = ev.output_tokens + ev.reasoning_tokens;
+              const speed = computeSpeedMetrics(genTokens, ev.latency_ms, {
+                minMs: 250,
+                minTokens: 8,
+                maxTps: 800,
+                measured: false,
+              });
+              ev.tpot_ms = speed.tpot_ms;
+              ev.tok_per_sec = speed.tok_per_sec;
+              ev.speed_confidence = speed.speed_confidence;
+            }
           }
           continue;
         }
@@ -182,21 +185,42 @@ export function collectClaudeCode(db, opts = {}) {
             ? tInfo.reqStart
             : null;
         const latency_ms = reqStart && tsMs ? Math.round(tsMs - reqStart) : null;
-        const ttfr_ms =
+        const rawTtfr =
           reqStart && tInfo.firstReasonMs && tInfo.firstReasonMs >= reqStart
             ? Math.max(1, Math.round(tInfo.firstReasonMs - reqStart))
             : null;
-        const ttfa_ms =
+        const rawTtfa =
           reqStart && tInfo.firstTextMs && tInfo.firstTextMs >= reqStart
             ? Math.max(1, Math.round(tInfo.firstTextMs - reqStart))
             : null;
-        const ttft_ms = null;
-        const speed = computeSpeedMetrics(outTok, latency_ms ?? 0, {
-          minMs: 250,
-          minTokens: 8,
-          maxTps: 800,
-          confidence: 'medium',
-        });
+        const ttfr_ms = sanitizeTtftMs(rawTtfr, latency_ms);
+        const ttfa_ms = sanitizeTtftMs(rawTtfa, latency_ms);
+        const firstStreamMs =
+          tInfo.firstReasonMs && tInfo.firstTextMs
+            ? Math.min(tInfo.firstReasonMs, tInfo.firstTextMs)
+            : tInfo.firstReasonMs || tInfo.firstTextMs;
+        const ttft_ms =
+          reqStart && firstStreamMs && firstStreamMs >= reqStart
+            ? sanitizeTtftMs(firstStreamMs - reqStart, latency_ms)
+            : null;
+        const streamDecodeMs =
+          firstStreamMs && tsMs && tsMs > firstStreamMs && tsMs - firstStreamMs >= 250
+            ? Math.round(tsMs - firstStreamMs)
+            : null;
+        const speed = streamDecodeMs
+          ? computeSpeedMetrics(outTok, latency_ms ?? streamDecodeMs, {
+              decodeMs: streamDecodeMs,
+              minMs: 250,
+              minTokens: 8,
+              maxTps: 800,
+              measured: true,
+            })
+          : computeSpeedMetrics(outTok, latency_ms ?? 0, {
+              minMs: 250,
+              minTokens: 8,
+              maxTps: 800,
+              measured: false,
+            });
 
         byMsg.set(msgKey, {
           dedup_key: `cc:${sessionId}:${mid}`,
@@ -302,6 +326,7 @@ export function collectCodex(db, opts = {}) {
           t.includes('"session_meta"') ||
           t.includes('"turn_context"') ||
           t.includes('"token_count"') ||
+          t.includes('"token_usage_record"') ||
           t.includes('"user_message"') ||
           t.includes('"task_started"') ||
           t.includes('"task_complete"') ||
@@ -333,6 +358,15 @@ export function collectCodex(db, opts = {}) {
           }
           continue;
         }
+        if (o.type === 'token_usage_record') {
+          if (typeof p.response_id === 'string' && p.response_id.trim()) {
+            st.pendingResponseId = p.response_id.trim();
+          }
+          if (tsMs && st.currentTurnStartMs && tsMs >= st.currentTurnStartMs && !st.lastGenEndMs) {
+            st.lastGenEndMs = tsMs;
+          }
+          continue;
+        }
         if (o.type === 'event_msg' && (p.type === 'user_message' || p.type === 'task_started')) {
           if (tsMs) {
             st.currentTurnStartMs = tsMs;
@@ -340,10 +374,14 @@ export function collectCodex(db, opts = {}) {
             st.lastGenEndMs = null;
             st.firstReasonMs = null;
             st.firstMsgMs = null;
+            st.pendingResponseId = null;
           }
           continue;
         }
         if (o.type === 'response_item') {
+          if (typeof p.response_id === 'string' && p.response_id.trim()) {
+            st.pendingResponseId = p.response_id.trim();
+          }
           if (p.type === 'message' && p.role === 'user') {
             if (tsMs) {
               st.currentTurnStartMs = tsMs;
@@ -351,6 +389,7 @@ export function collectCodex(db, opts = {}) {
               st.lastGenEndMs = null;
               st.firstReasonMs = null;
               st.firstMsgMs = null;
+              st.pendingResponseId = null;
             }
           } else if (p.type === 'function_call' || p.type === 'custom_tool_call' || (p.type === 'message' && p.role === 'assistant')) {
             // LLM generation finished here (before tool execution and before token_count flush)
@@ -414,25 +453,33 @@ export function collectCodex(db, opts = {}) {
               ? st.lastGenEndMs
               : tsMs;
           const latency_ms = reqStart && genEnd && genEnd > reqStart ? Math.round(genEnd - reqStart) : null;
-          const ttfr_ms =
+          const rawTtfr =
             reqStart && st.firstReasonMs && st.firstReasonMs >= reqStart
               ? Math.max(1, Math.round(st.firstReasonMs - reqStart))
               : null;
-          const ttfa_ms =
+          const rawTtfa =
             reqStart && st.firstMsgMs && st.firstMsgMs >= reqStart
               ? Math.max(1, Math.round(st.firstMsgMs - reqStart))
               : null;
-          const ttft_ms = null;
+          const ttfr_ms = sanitizeTtftMs(rawTtfr, latency_ms);
+          const ttfa_ms = sanitizeTtftMs(rawTtfa, latency_ms);
+          const ttft_ms = sanitizeTtftMs(p.ttft_ms ?? p.info?.ttft_ms, latency_ms);
+          const response_id =
+            (typeof p.response_id === 'string' && p.response_id.trim()) ||
+            (typeof p.info?.response_id === 'string' && p.info.response_id.trim()) ||
+            st.pendingResponseId ||
+            null;
           const speed = computeSpeedMetrics(outTok + reasoning, latency_ms ?? 0, {
             minMs: 250,
             minTokens: 8,
             maxTps: 800,
-            confidence: st.lastGenEndMs ? 'medium' : 'estimated',
+            measured: false,
           });
 
           res.events.push({
             dedup_key: `codex:${sid}:${ln.lineNo}`,
             dedup_sig: makeDedupSig('codex', created, model_id, inTok, outTok, cached),
+            response_id,
             source_tool: 'codex',
             created_at: created,
             completed_at: latency_ms && genEnd ? new Date(genEnd).toISOString() : null,
@@ -475,6 +522,7 @@ export function collectCodex(db, opts = {}) {
           st.lastGenEndMs = null;
           st.firstReasonMs = null;
           st.firstMsgMs = null;
+          st.pendingResponseId = null;
         }
       }
       res.cursorUpdates.push({ key, byte_offset: r.newOffset, line_no: r.newLineNo, mtime_ms: Math.round(r.mtimeMs), size: r.size, extra: st });
@@ -550,6 +598,7 @@ function computeOpencodeLegacyTiming(reqStart, completedMs, outTok, reasoning, p
   let firstReason = null;
   let firstText = null;
   const intervals = [];
+  const reasoningIntervals = [];
 
   if (parts) {
     for (const p of parts.reasoning) {
@@ -558,6 +607,7 @@ function computeOpencodeLegacyTiming(reqStart, completedMs, outTok, reasoning, p
       }
       if (p.start !== null && p.end !== null && p.end > p.start) {
         intervals.push([p.start, p.end]);
+        reasoningIntervals.push([p.start, p.end]);
       }
     }
     for (const p of parts.text) {
@@ -574,28 +624,48 @@ function computeOpencodeLegacyTiming(reqStart, completedMs, outTok, reasoning, p
   if (firstReason !== null && firstText !== null) firstTok = Math.min(firstReason, firstText);
   else firstTok = firstReason ?? firstText;
 
-  const ttfr_ms = firstReason !== null && reqStart > 0 ? Math.max(1, Math.round(firstReason - reqStart)) : null;
-  const ttfa_ms = firstText !== null && reqStart > 0 ? Math.max(1, Math.round(firstText - reqStart)) : null;
-  const ttft_ms = firstTok !== null && reqStart > 0 ? Math.max(1, Math.round(firstTok - reqStart)) : null;
-
   const latency_ms =
     completedMs !== null && reqStart > 0 && completedMs >= reqStart
       ? Math.max(0, Math.round(completedMs - reqStart))
       : null;
 
+  const rawTtfr = firstReason !== null && reqStart > 0 ? Math.max(1, Math.round(firstReason - reqStart)) : null;
+  const rawTtfa = firstText !== null && reqStart > 0 ? Math.max(1, Math.round(firstText - reqStart)) : null;
+  const rawTtft = firstTok !== null && reqStart > 0 ? Math.max(1, Math.round(firstTok - reqStart)) : null;
+
+  const ttfr_ms = sanitizeTtftMs(rawTtfr, latency_ms);
+  const ttfa_ms = sanitizeTtftMs(rawTtfa, latency_ms);
+  const ttft_ms = sanitizeTtftMs(rawTtft, latency_ms);
+
   const genTokens = outTok + reasoning;
   const partMs = mergeIntervalsMs(intervals);
-  let speed = { tpot_ms: null, tok_per_sec: null, speed_confidence: 'unknown' };
+  const reasoningPartMs = mergeIntervalsMs(reasoningIntervals);
+  const reasoning_duration_ms = reasoningPartMs > 0 ? Math.round(reasoningPartMs) : null;
+
+  let speed = { tpot_ms: null, tok_per_sec: null, speed_confidence: 'unavailable' };
   // For tool-calls turns, reasoning+text parts exclude tool argument streaming tokens; prefer completed-firstTok span
   if (finish !== 'tool-calls' && partMs >= 250) {
-    speed = computeSpeedMetrics(genTokens, partMs, { minMs: 250, minTokens: 8, maxTps: 800, confidence: 'high' });
-  }
-  if (speed.tok_per_sec === null && completedMs !== null && firstTok !== null && completedMs - firstTok >= 250) {
-    speed = computeSpeedMetrics(genTokens, completedMs - firstTok, {
+    speed = computeSpeedMetrics(genTokens, partMs, {
+      decodeMs: partMs,
       minMs: 250,
       minTokens: 8,
       maxTps: 800,
-      confidence: finish === 'tool-calls' ? 'estimated' : 'medium',
+      measured: true,
+    });
+  }
+  if (
+    speed.tok_per_sec === null &&
+    completedMs !== null &&
+    firstTok !== null &&
+    ttft_ms !== null &&
+    completedMs - firstTok >= 250
+  ) {
+    speed = computeSpeedMetrics(genTokens, completedMs - firstTok, {
+      decodeMs: completedMs - firstTok,
+      minMs: 250,
+      minTokens: 8,
+      maxTps: 800,
+      measured: finish !== 'tool-calls',
     });
   }
 
@@ -603,6 +673,7 @@ function computeOpencodeLegacyTiming(reqStart, completedMs, outTok, reasoning, p
     ttft_ms,
     ttfr_ms,
     ttfa_ms,
+    reasoning_duration_ms,
     tpot_ms: speed.tpot_ms,
     tok_per_sec: speed.tok_per_sec,
     speed_confidence: speed.speed_confidence,
@@ -633,36 +704,43 @@ function computeOpencodeV2Timing(d, rowTimeCreated, outTok, reasoning) {
   if (firstReason !== null && firstText !== null) firstTok = Math.min(firstReason, firstText);
   else firstTok = firstReason ?? firstText;
 
-  const ttfr_ms = firstReason !== null && reqStart > 0 ? Math.max(1, Math.round(firstReason - reqStart)) : null;
-  const ttfa_ms = firstText !== null && reqStart > 0 ? Math.max(1, Math.round(firstText - reqStart)) : null;
-  const ttft_ms = firstTok !== null && reqStart > 0 ? Math.max(1, Math.round(firstTok - reqStart)) : null;
-
-  let genMs = 0;
-  let confidence = 'medium';
-  if (streamEnd !== null) {
-    if (firstTok !== null && streamEnd > firstTok) {
-      genMs = streamEnd - firstTok;
-      confidence = 'high';
-    } else if (reqStart > 0 && streamEnd > reqStart) {
-      genMs = streamEnd - reqStart;
-      confidence = 'medium';
-    }
-  }
-  const speed = computeSpeedMetrics(outTok + reasoning, genMs, {
-    minMs: 250,
-    minTokens: 8,
-    maxTps: 800,
-    confidence,
-  });
   const latency_ms =
     streamEnd !== null && reqStart > 0 && streamEnd >= reqStart
       ? Math.max(0, Math.round(streamEnd - reqStart))
       : null;
 
+  const rawTtfr = firstReason !== null && reqStart > 0 ? Math.max(1, Math.round(firstReason - reqStart)) : null;
+  const rawTtfa = firstText !== null && reqStart > 0 ? Math.max(1, Math.round(firstText - reqStart)) : null;
+  const rawTtft = firstTok !== null && reqStart > 0 ? Math.max(1, Math.round(firstTok - reqStart)) : null;
+
+  const ttfr_ms = sanitizeTtftMs(rawTtfr, latency_ms);
+  const ttfa_ms = sanitizeTtftMs(rawTtfa, latency_ms);
+  const ttft_ms = sanitizeTtftMs(rawTtft, latency_ms);
+
+  let decodeMs = 0;
+  let measured = false;
+  if (streamEnd !== null) {
+    if (firstTok !== null && ttft_ms !== null && streamEnd > firstTok) {
+      decodeMs = streamEnd - firstTok;
+      measured = true;
+    } else if (reqStart > 0 && streamEnd > reqStart) {
+      decodeMs = streamEnd - reqStart;
+      measured = false;
+    }
+  }
+  const speed = computeSpeedMetrics(outTok + reasoning, latency_ms ?? 0, {
+    decodeMs,
+    minMs: 250,
+    minTokens: 8,
+    maxTps: 800,
+    measured,
+  });
+
   return {
     ttft_ms,
     ttfr_ms,
     ttfa_ms,
+    reasoning_duration_ms: null,
     tpot_ms: speed.tpot_ms,
     tok_per_sec: speed.tok_per_sec,
     speed_confidence: speed.speed_confidence,
@@ -825,6 +903,7 @@ export function collectOpencode(db, opts = {}) {
           ttft_ms: timing.ttft_ms,
           ttfr_ms: timing.ttfr_ms,
           ttfa_ms: timing.ttfa_ms,
+          reasoning_duration_ms: timing.reasoning_duration_ms,
           tpot_ms: timing.tpot_ms,
           tok_per_sec: timing.tok_per_sec,
           speed_confidence: timing.speed_confidence,
@@ -957,6 +1036,7 @@ export function collectOpencode(db, opts = {}) {
           ttft_ms: timing.ttft_ms,
           ttfr_ms: timing.ttfr_ms,
           ttfa_ms: timing.ttfa_ms,
+          reasoning_duration_ms: timing.reasoning_duration_ms,
           tpot_ms: timing.tpot_ms,
           tok_per_sec: timing.tok_per_sec,
           speed_confidence: timing.speed_confidence,
@@ -1145,13 +1225,46 @@ export function normalizeGenericRecord(o, { defaultTool, known, ctx, milestoneMs
   const mode = ENDPOINT_MODES.includes(o.endpoint_mode) ? o.endpoint_mode : endpointModeFromId(o.id || o.response_id || o.request_id) || 'unknown';
   const rawTps = numOrNull(o.tok_per_sec ?? o.tokPerSec);
   const latMs = numOrNull(o.latency_ms ?? o.duration_ms ?? o.duration ?? o.latencyMs);
+  const ttftMs = sanitizeTtftMs(o.ttft_ms ?? o.ttftMs, latMs);
+  const ttfrMs = sanitizeTtftMs(o.ttfr_ms ?? o.ttfrMs, latMs);
+  const ttfaMs = sanitizeTtftMs(o.ttfa_ms ?? o.ttfaMs, latMs);
+  const queueWaitMs = numOrNull(o.queue_wait_ms ?? o.queueWaitMs);
+  const addedWaitMs = numOrNull(o.added_wait_ms ?? o.addedWaitMs);
+  const reasoningDurMs = numOrNull(o.reasoning_duration_ms ?? o.reasoningDurationMs);
+  const toolDurMs = numOrNull(o.tool_duration_ms ?? o.toolDurationMs);
+  const explicitConf =
+    typeof o.speed_confidence === 'string' && ['measured', 'estimated', 'unavailable'].includes(o.speed_confidence.trim().toLowerCase())
+      ? o.speed_confidence.trim().toLowerCase()
+      : null;
+  const isMeasured = explicitConf ? explicitConf === 'measured' : ttftMs !== null || tool === 'tee-proxy';
   const guardedSpeed =
     rawTps !== null && rawTps > 0 && rawTps <= 800
-      ? { tpot_ms: numOrNull(o.tpot_ms ?? o.tpotMs), tok_per_sec: rawTps, speed_confidence: 'medium' }
-      : computeSpeedMetrics(outTok + reas, latMs ?? 0, { minMs: 250, minTokens: 8, maxTps: 800, confidence: 'medium' });
+      ? {
+          tpot_ms: numOrNull(o.tpot_ms ?? o.tpotMs),
+          tok_per_sec: rawTps,
+          speed_confidence: explicitConf || (isMeasured ? 'measured' : 'estimated'),
+        }
+      : computeSpeedMetrics(outTok + reas, latMs ?? 0, {
+          ttftMs,
+          queueWaitMs,
+          addedWaitMs,
+          toolDurationMs: toolDurMs,
+          reasoningDurationMs: reasoningDurMs,
+          minMs: 250,
+          minTokens: 8,
+          maxTps: 800,
+          measured: isMeasured,
+        });
+  const response_id =
+    typeof o.response_id === 'string' && o.response_id.trim()
+      ? o.response_id.trim()
+      : typeof o.responseId === 'string' && o.responseId.trim()
+        ? o.responseId.trim()
+        : null;
   return {
     dedup_key: o.dedup_key || `${tool}:${o.id || o.request_id || o.response_id || sha1(seed)}`,
     dedup_sig: o.dedup_sig || makeDedupSig(tool, created, model_id, inTok, outTok, cr),
+    response_id,
     source_tool: tool,
     created_at: created,
     completed_at: toIso(o.completed_at),
@@ -1173,9 +1286,13 @@ export function normalizeGenericRecord(o, { defaultTool, known, ctx, milestoneMs
     compressed_tokens: numOrNull(o.compressed_tokens ?? o.tokens_compressed),
     context_tokens: o.context_tokens !== undefined ? num(o.context_tokens) : inTok + cr,
     context_window: numOrNull(o.context_window) ?? ctx.get(model_id) ?? null,
-    ttft_ms: numOrNull(o.ttft_ms ?? o.ttftMs),
-    ttfr_ms: numOrNull(o.ttfr_ms ?? o.ttfrMs),
-    ttfa_ms: numOrNull(o.ttfa_ms ?? o.ttfaMs),
+    ttft_ms: ttftMs,
+    ttfr_ms: ttfrMs,
+    ttfa_ms: ttfaMs,
+    queue_wait_ms: queueWaitMs,
+    added_wait_ms: addedWaitMs,
+    reasoning_duration_ms: reasoningDurMs,
+    tool_duration_ms: toolDurMs,
     tpot_ms: guardedSpeed.tpot_ms,
     tok_per_sec: guardedSpeed.tok_per_sec,
     speed_confidence: guardedSpeed.speed_confidence,

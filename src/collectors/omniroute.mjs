@@ -26,6 +26,7 @@ import {
   parseJsonSafe,
   resolveLocalPaths,
   resolveModel,
+  sanitizeTtftMs,
   sha1,
   tableColumns,
   toIso,
@@ -215,7 +216,8 @@ export function collectOmniroute(db, opts = {}) {
       'connection_id', 'duration', 'tokens_in', 'tokens_out', 'tokens_cache_read', 'tokens_cache_creation',
       'tokens_reasoning', 'tokens_compressed', 'cache_source', 'request_type', 'source_format', 'target_format',
       'api_key_name', 'combo_name', 'correlation_id', 'ttft_ms', 'session_tag', 'client_session_id',
-      'reasoning_effort_requested', 'reasoning_effort_upstream', 'usage_provenance',
+      'queue_wait_ms', 'added_wait_ms', 'added_wait_cause', 'reasoning_duration_ms', 'response_id',
+      'reasoning_effort_requested', 'reasoning_effort_upstream', 'usage_provenance', 'cache_creation_tier_status',
     ];
     if (ccols.length) {
       const sel = callWant.filter((c) => ccols.includes(c)).join(', ');
@@ -371,35 +373,70 @@ export function collectOmniroute(db, opts = {}) {
       const status = base.status ?? (cl.status !== undefined ? String(cl.status) : null);
       const ok = base.success !== undefined ? !!base.success : cl.status === undefined || (cl.status >= 200 && cl.status < 400);
       const sessionId = cl.client_session_id || cl.session_tag || cl.correlation_id || null;
-      const ttft_ms = numOrNull(base.ttft_ms) ?? numOrNull(cl.ttft_ms);
-      const latency_ms = numOrNull(base.latency_ms) ?? numOrNull(cl.duration);
+      const rawTtftMs = numOrNull(base.ttft_ms) ?? numOrNull(cl.ttft_ms);
+      const rawLatencyMs = numOrNull(base.latency_ms) ?? numOrNull(cl.duration);
+      const queueWaitRaw = numOrNull(cl.queue_wait_ms);
+      const queue_wait_ms = queueWaitRaw !== null && queueWaitRaw >= 0 ? Math.round(queueWaitRaw) : null;
+      const addedWaitRaw = numOrNull(cl.added_wait_ms);
+      const added_wait_ms = addedWaitRaw !== null && addedWaitRaw >= 0 ? Math.round(addedWaitRaw) : null;
+      const totalWaitMs = (queue_wait_ms || 0) + (added_wait_ms || 0);
+      const reasoningDurRaw = numOrNull(cl.reasoning_duration_ms);
+      const reasoning_duration_ms = reasoningDurRaw !== null && reasoningDurRaw > 0 ? Math.round(reasoningDurRaw) : null;
+      const response_id = typeof cl.response_id === 'string' && cl.response_id.trim() ? cl.response_id.trim() : null;
+
+      let latency_ms = rawLatencyMs !== null && rawLatencyMs >= 0 ? Math.round(rawLatencyMs) : null;
+      if (latency_ms !== null && totalWaitMs > 0 && latency_ms - totalWaitMs >= 10) {
+        latency_ms = Math.round(latency_ms - totalWaitMs);
+      }
+      let ttft_ms = rawTtftMs !== null && rawTtftMs > 0 ? Math.round(rawTtftMs) : null;
+      if (ttft_ms !== null && totalWaitMs > 0 && ttft_ms - totalWaitMs >= 10) {
+        ttft_ms = Math.round(ttft_ms - totalWaitMs);
+      }
+      ttft_ms = sanitizeTtftMs(ttft_ms, latency_ms);
+
+      let ttfr_ms = null;
+      let ttfa_ms = null;
+      if (reasoning_duration_ms !== null && reasoning_duration_ms > 0 && ttft_ms !== null && ttft_ms > 0) {
+        ttfr_ms = ttft_ms;
+        const rawTtfa = ttft_ms + reasoning_duration_ms;
+        ttfa_ms = latency_ms !== null && latency_ms > 0 ? Math.min(latency_ms, rawTtfa) : rawTtfa;
+      }
+
       const is_probe = isOmnirouteProbe(rawModel, model_id, inTok, outTok, cacheRead, cacheWrite, reasoning, cl, endpoint);
 
-      // Guard speed metrics strictly: reject <150ms latency/gen or >800 tok/s spikes
-      let genMs = 0;
-      let speedConf = 'medium';
+      // Guard speed metrics strictly: reject <150ms latency/decode or >800 tok/s spikes
+      let speed = { tpot_ms: null, tok_per_sec: null, speed_confidence: 'unavailable' };
       if (latency_ms !== null && latency_ms >= 150) {
-        if (ttft_ms !== null && latency_ms > ttft_ms) {
-          genMs = latency_ms - ttft_ms;
-          speedConf = 'high';
-        } else {
-          genMs = latency_ms;
-          speedConf = 'medium';
+        const primaryDecode = ttft_ms !== null && latency_ms > ttft_ms ? latency_ms - ttft_ms : latency_ms;
+        speed = computeSpeedMetrics(outTok + reasoning, latency_ms, {
+          decodeMs: primaryDecode,
+          minMs: 150,
+          minTokens: 8,
+          maxTps: 800,
+          measured: true,
+        });
+        if (
+          speed.tok_per_sec === null &&
+          reasoning_duration_ms !== null &&
+          reasoning_duration_ms > 0 &&
+          ttft_ms !== null &&
+          ttft_ms > reasoning_duration_ms
+        ) {
+          const altDecode = latency_ms - (ttft_ms - reasoning_duration_ms);
+          speed = computeSpeedMetrics(outTok + reasoning, latency_ms, {
+            decodeMs: altDecode,
+            minMs: 150,
+            minTokens: 8,
+            maxTps: 800,
+            measured: true,
+          });
         }
       }
-      const speed =
-        latency_ms !== null && latency_ms >= 150
-          ? computeSpeedMetrics(outTok + reasoning, genMs, {
-              minMs: 150,
-              minTokens: 8,
-              maxTps: 800,
-              confidence: speedConf,
-            })
-          : { tpot_ms: null, tok_per_sec: null, speed_confidence: 'unknown' };
 
       return {
         dedup_key,
         dedup_sig: makeDedupSig('omniroute', created, model_id, inTok, outTok, cacheRead),
+        response_id,
         source_tool: 'omniroute',
         created_at: created,
         completed_at: created_ms && latency_ms ? new Date(created_ms + latency_ms).toISOString() : null,
@@ -420,6 +457,11 @@ export function collectOmniroute(db, opts = {}) {
         context_tokens: inTok + cacheRead,
         context_window: ctxWindow.get(model_id) ?? null,
         ttft_ms,
+        ttfr_ms,
+        ttfa_ms,
+        queue_wait_ms,
+        added_wait_ms,
+        reasoning_duration_ms,
         tpot_ms: speed.tpot_ms,
         tok_per_sec: speed.tok_per_sec,
         speed_confidence: speed.speed_confidence,
@@ -442,9 +484,16 @@ export function collectOmniroute(db, opts = {}) {
           source_format: cl.source_format || undefined,
           target_format: cl.target_format || undefined,
           cache_source: cl.cache_source || undefined,
+          cache_creation_tier_status: cl.cache_creation_tier_status || undefined,
           usage_provenance: cl.usage_provenance || undefined,
+          raw_latency_ms: rawLatencyMs !== null && rawLatencyMs !== latency_ms ? rawLatencyMs : undefined,
+          raw_ttft_ms: rawTtftMs !== null && rawTtftMs !== ttft_ms ? rawTtftMs : undefined,
+          queue_wait_ms: queue_wait_ms !== null && queue_wait_ms > 0 ? queue_wait_ms : undefined,
+          added_wait_ms: added_wait_ms !== null && added_wait_ms > 0 ? added_wait_ms : undefined,
+          added_wait_cause: cl.added_wait_cause || undefined,
+          reasoning_duration_ms: reasoning_duration_ms ?? undefined,
           requested_model: cl.requested_model && cl.requested_model !== rawModel ? cl.requested_model : undefined,
-          id_hint: endpointModeFromId(cl.id) || undefined,
+          id_hint: endpointModeFromId(response_id || cl.id) || undefined,
           provider_credits: numOrNull(base.provider_credits) ?? undefined,
           joined: !!(u && c),
           is_probe: is_probe ? 1 : undefined,

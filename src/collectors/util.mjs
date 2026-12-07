@@ -45,17 +45,40 @@ export function isBlockedPath(p) {
   return false;
 }
 
+export const MAX_SANE_TTFT_MS = 180000;
+
+export function stripBom(text) {
+  return typeof text === 'string' && text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+}
+
+export function isWildTtft(ttftMs, latencyMs = null) {
+  if (ttftMs === null || ttftMs === undefined) return false;
+  const t = Number(ttftMs);
+  if (!Number.isFinite(t) || t < 0 || t > MAX_SANE_TTFT_MS) return true;
+  if (latencyMs !== null && latencyMs !== undefined) {
+    const lat = Number(latencyMs);
+    if (Number.isFinite(lat) && lat > 0 && t > lat * 1.05) return true;
+  }
+  return false;
+}
+
+export function sanitizeTtftMs(ttftMs, latencyMs = null) {
+  const t = numOrNull(ttftMs);
+  if (t === null || t <= 0 || isWildTtft(t, latencyMs)) return null;
+  return Math.round(t);
+}
+
 export function safeReadText(filePath, maxBytes = 2 * 1024 * 1024) {
   if (!filePath || isBlockedPath(filePath)) return '';
   try {
     const st = fs.statSync(filePath);
     if (!st.isFile() || st.size === 0) return '';
-    if (st.size <= maxBytes) return fs.readFileSync(filePath, 'utf8');
+    if (st.size <= maxBytes) return stripBom(fs.readFileSync(filePath, 'utf8'));
     const fd = fs.openSync(filePath, 'r');
     try {
       const buf = Buffer.allocUnsafe(maxBytes);
       fs.readSync(fd, buf, 0, maxBytes, 0);
-      return buf.toString('utf8');
+      return stripBom(buf.toString('utf8'));
     } finally {
       fs.closeSync(fd);
     }
@@ -167,36 +190,73 @@ export function mergeIntervalsMs(intervals) {
   return total;
 }
 
+function resolveSpeedConfidence(opts) {
+  if (typeof opts.measured === 'boolean') {
+    return opts.measured ? 'measured' : 'estimated';
+  }
+  const raw = typeof opts.confidence === 'string' ? opts.confidence.trim().toLowerCase() : '';
+  if (raw === 'measured' || raw === 'high') return 'measured';
+  if (raw === 'unavailable' || raw === 'unknown') return 'unavailable';
+  return 'estimated';
+}
+
 /**
- * Compute bounded TPOT (ms/tok) and generation throughput (tok/s) with confidence.
+ * Compute bounded TPOT (ms/tok) and generation throughput (tok/s) with explicit confidence.
+ * Prefers pure decodeMs (latency - ttft - queue/added/tool wait) when available.
  * Guards against noisy sub-threshold clocks, tiny output bursts, and impossible >800 tok/s spikes.
  */
 export function computeSpeedMetrics(genTokens, genMs, opts = {}) {
   const minMs = Number.isFinite(opts.minMs) ? opts.minMs : 250;
   const minTokens = Number.isFinite(opts.minTokens) ? opts.minTokens : 8;
   const maxTps = Number.isFinite(opts.maxTps) ? opts.maxTps : 800;
-  const confidence = typeof opts.confidence === 'string' && opts.confidence ? opts.confidence : 'medium';
+  const confidence = resolveSpeedConfidence(opts);
 
-  if (!Number.isFinite(genMs) || genMs < minMs || !Number.isFinite(genTokens) || genTokens < minTokens) {
-    return { tpot_ms: null, tok_per_sec: null, speed_confidence: 'unknown' };
+  let effectiveMs = Number.isFinite(opts.decodeMs) && opts.decodeMs > 0 ? Number(opts.decodeMs) : Number(genMs);
+  if (!(Number.isFinite(opts.decodeMs) && opts.decodeMs > 0) && Number.isFinite(effectiveMs) && effectiveMs > 0) {
+    const waitMs =
+      (Number.isFinite(opts.queueWaitMs) && opts.queueWaitMs > 0 ? Number(opts.queueWaitMs) : 0) +
+      (Number.isFinite(opts.addedWaitMs) && opts.addedWaitMs > 0 ? Number(opts.addedWaitMs) : 0);
+    if (waitMs > 0 && effectiveMs - waitMs >= minMs) {
+      effectiveMs -= waitMs;
+    }
+    const toolMs = Number.isFinite(opts.toolDurationMs) && opts.toolDurationMs > 0 ? Number(opts.toolDurationMs) : 0;
+    if (toolMs > 0 && effectiveMs - toolMs >= minMs) {
+      effectiveMs -= toolMs;
+    }
+    const saneTtft = sanitizeTtftMs(opts.ttftMs, effectiveMs);
+    if (saneTtft !== null && effectiveMs > saneTtft) {
+      const reasMs =
+        Number.isFinite(opts.reasoningDurationMs) && opts.reasoningDurationMs > 0 && opts.reasoningDurationMs <= saneTtft
+          ? Number(opts.reasoningDurationMs)
+          : 0;
+      const pureDecode = effectiveMs - (saneTtft - reasMs);
+      if (pureDecode >= minMs) {
+        effectiveMs = pureDecode;
+      }
+    }
   }
-  const tps = genTokens / (genMs / 1000);
+
+  if (!Number.isFinite(effectiveMs) || effectiveMs < minMs || !Number.isFinite(genTokens) || genTokens < minTokens) {
+    return { tpot_ms: null, tok_per_sec: null, speed_confidence: 'unavailable' };
+  }
+  const tps = genTokens / (effectiveMs / 1000);
   if (!Number.isFinite(tps) || tps <= 0 || tps > maxTps) {
-    return { tpot_ms: null, tok_per_sec: null, speed_confidence: 'unknown' };
+    return { tpot_ms: null, tok_per_sec: null, speed_confidence: 'unavailable' };
   }
   return {
-    tpot_ms: Math.round((genMs / genTokens) * 100) / 100,
+    tpot_ms: Math.round((effectiveMs / genTokens) * 100) / 100,
     tok_per_sec: Math.round(tps * 10) / 10,
     speed_confidence: confidence,
   };
 }
 
 /** Deterministic cross-run / cross-session dedup signature rounded to whole seconds. */
-export function makeDedupSig(source, createdIso, modelId, inTok, outTok, cacheRead = 0) {
+export function makeDedupSig(source, createdIso, modelId, inTok, outTok, cacheRead = 0, extra = null) {
   const ms = createdIso ? Date.parse(createdIso) : NaN;
   const sec = Number.isFinite(ms) ? Math.floor(ms / 1000) : 0;
   const m = String(modelId || 'unknown').trim().toLowerCase();
-  return `${String(source || 'unknown')}|${sec}|${m}|${Math.max(0, Math.round(num(inTok)))}|${Math.max(0, Math.round(num(outTok)))}|${Math.max(0, Math.round(num(cacheRead)))}`;
+  const base = `${String(source || 'unknown')}|${sec}|${m}|${Math.max(0, Math.round(num(inTok)))}|${Math.max(0, Math.round(num(outTok)))}|${Math.max(0, Math.round(num(cacheRead)))}`;
+  return extra !== null && extra !== undefined && extra !== '' ? `${base}|${extra}` : base;
 }
 
 function splitEnvDirs(envVal) {
@@ -505,7 +565,8 @@ export function readJsonlIncremental(file, cursor, { maxBytes = 256 * 1024 * 102
   for (;;) {
     const nl = text.indexOf('\n', start);
     if (nl < 0) break;
-    const raw = text.slice(start, nl);
+    let raw = text.slice(start, nl);
+    if (pos === 0) raw = stripBom(raw);
     lineNo += 1;
     lines.push({ text: raw.endsWith('\r') ? raw.slice(0, -1) : raw, lineNo, offset: pos });
     pos += Buffer.byteLength(text.slice(start, nl + 1), 'utf8');
@@ -515,8 +576,9 @@ export function readJsonlIncremental(file, cursor, { maxBytes = 256 * 1024 * 102
 }
 
 export function parseJsonSafe(s) {
+  if (typeof s !== 'string' || !s) return null;
   try {
-    return JSON.parse(s);
+    return JSON.parse(stripBom(s));
   } catch (err) {
     debugLog(err, 'parseJsonSafe');
     return null;

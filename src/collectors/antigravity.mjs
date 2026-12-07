@@ -28,6 +28,7 @@ import {
   hasTable,
   knownModelSet,
   makeDedupSig,
+  mergeIntervalsMs,
   num,
   openReadOnly,
   parseJsonSafe,
@@ -35,6 +36,7 @@ import {
   resolveLocalPaths,
   resolveModel,
   statSafe,
+  stripBom,
   tableColumns,
   toIso,
 } from './util.mjs';
@@ -80,7 +82,7 @@ function listConversationDirs(root) {
 
 function safeRead(f) {
   try {
-    return fs.readFileSync(f, 'utf8');
+    return stripBom(fs.readFileSync(f, 'utf8'));
   } catch (err) {
     debugLog(err, 'safeRead');
     return '';
@@ -182,13 +184,57 @@ export function loadSummaries(root) {
   return out;
 }
 
+function computeInvocationToolTiming(preTsMs, toolEvents) {
+  let firstPreToolMs = null;
+  const openById = new Map();
+  const openByName = new Map();
+  const intervals = [];
+
+  for (const ev of toolEvents) {
+    if (!ev.ts) continue;
+    if (ev.hookEventName === 'PreToolUse') {
+      if (preTsMs && ev.ts > preTsMs && (firstPreToolMs === null || ev.ts < firstPreToolMs)) {
+        firstPreToolMs = ev.ts;
+      }
+      if (ev.toolCallId) {
+        openById.set(ev.toolCallId, ev.ts);
+      } else {
+        const key = ev.toolName || '*';
+        const q = openByName.get(key) || [];
+        q.push(ev.ts);
+        openByName.set(key, q);
+      }
+    } else if (ev.hookEventName === 'PostToolUse') {
+      let startMs = null;
+      if (ev.toolCallId && openById.has(ev.toolCallId)) {
+        startMs = openById.get(ev.toolCallId);
+        openById.delete(ev.toolCallId);
+      } else {
+        const key = ev.toolName || '*';
+        const q = openByName.get(key) || openByName.get('*');
+        if (q && q.length) startMs = q.shift();
+      }
+      if (startMs !== null && ev.ts > startMs && ev.ts - startMs <= 600000) {
+        intervals.push([startMs, ev.ts]);
+      }
+    }
+  }
+
+  const merged = mergeIntervalsMs(intervals);
+  return {
+    firstPreToolMs,
+    toolDurationMs: merged > 0 ? Math.round(merged) : null,
+  };
+}
+
 /**
  * Live stamps: convId -> sorted [{ ts, step, model, account, hookEventName, invocationNum, initialNumSteps, workspace }]
- * with `.invocations` containing paired PreInvocation/PostInvocation records keyed by (conversationId, invocationNum).
+ * with `.invocations` containing paired PreInvocation/PostInvocation + PreToolUse/PostToolUse timing records.
  */
 export function loadHookStamps(file = HOOK_EVENTS_LOG) {
   const map = new Map();
   const invMaps = new Map(); // convId -> Map<invocationNum, pairedObj>
+  const toolEventsByConv = new Map(); // convId -> [{ ts, hookEventName, invocationNum, toolCallId, toolName }]
   const st = statSafe(file);
   if (!st) return map;
   let text = '';
@@ -205,7 +251,7 @@ export function loadHookStamps(file = HOOK_EVENTS_LOG) {
         fs.closeSync(fd);
       }
     } else {
-      text = fs.readFileSync(file, 'utf8');
+      text = stripBom(fs.readFileSync(file, 'utf8'));
     }
   } catch (err) {
     debugLog(err, 'loadHookStamps');
@@ -227,6 +273,19 @@ export function loadHookStamps(file = HOOK_EVENTS_LOG) {
     const step = o.stepIdx ?? o.step_index ?? o.stepIndex ?? null;
     if (!model && !account && !hookEventName) continue;
     const ts = Number(o.tsMs) || Date.parse(toIso(o.ts || o.timestamp || o.created_at || o.time) || '') || 0;
+
+    if (hookEventName === 'PreToolUse' || hookEventName === 'PostToolUse') {
+      const tArr = toolEventsByConv.get(conv) || [];
+      tArr.push({
+        ts,
+        hookEventName,
+        invocationNum,
+        toolCallId: typeof o.toolCallId === 'string' && o.toolCallId.trim() ? o.toolCallId.trim() : null,
+        toolName: typeof o.toolName === 'string' && o.toolName.trim() ? o.toolName.trim() : null,
+      });
+      toolEventsByConv.set(conv, tArr);
+      continue;
+    }
 
     const arr = map.get(conv) || [];
     arr.push({
@@ -253,6 +312,8 @@ export function loadHookStamps(file = HOOK_EVENTS_LOG) {
           invocationNum,
           preTsMs: null,
           postTsMs: null,
+          firstPreToolMs: null,
+          toolDurationMs: null,
           initialNumSteps: null,
           step: null,
           model: null,
@@ -277,9 +338,32 @@ export function loadHookStamps(file = HOOK_EVENTS_LOG) {
   for (const [conv, arr] of map.entries()) {
     arr.sort((a, b) => a.ts - b.ts);
     const imap = invMaps.get(conv);
-    arr.invocations = imap
+    const invs = imap
       ? [...imap.values()].sort((a, b) => (a.preTsMs || a.postTsMs || 0) - (b.preTsMs || b.postTsMs || 0))
       : [];
+    const tEvents = toolEventsByConv.get(conv);
+    if (tEvents?.length && invs.length) {
+      tEvents.sort((a, b) => a.ts - b.ts);
+      for (let idx = 0; idx < invs.length; idx++) {
+        const pair = invs[idx];
+        const nextPre = invs[idx + 1]?.preTsMs || null;
+        const winEnd = pair.postTsMs ? pair.postTsMs + 50 : nextPre ? nextPre - 1 : pair.preTsMs ? pair.preTsMs + 600000 : null;
+        const matched = [];
+        for (const te of tEvents) {
+          if (te.invocationNum !== null) {
+            if (te.invocationNum === pair.invocationNum) matched.push(te);
+          } else if (pair.preTsMs && te.ts >= pair.preTsMs - 50 && (winEnd === null || te.ts <= winEnd)) {
+            matched.push(te);
+          }
+        }
+        if (matched.length) {
+          const tt = computeInvocationToolTiming(pair.preTsMs, matched);
+          pair.firstPreToolMs = tt.firstPreToolMs;
+          pair.toolDurationMs = tt.toolDurationMs;
+        }
+      }
+    }
+    arr.invocations = invs;
   }
   return map;
 }
@@ -333,10 +417,11 @@ export function pickStamp(stamps, stepIndex, tsMs) {
         }
       }
     }
-    // 4. Closest PreInvocation preceding tsMs within 300s
+    // 4. Closest open/in-flight PreInvocation preceding tsMs within 300s (never match an already-closed invocation!)
     if (!paired && tsMs) {
       let bestDelta = Infinity;
       for (const p of invs) {
+        if (p.postTsMs && tsMs > p.postTsMs + 1500) continue;
         if (p.preTsMs && p.preTsMs <= tsMs + 1500) {
           const delta = tsMs - p.preTsMs;
           if (delta <= 300000 && delta < bestDelta) {
@@ -358,18 +443,18 @@ function defaultAccountMeta(tool) {
   return { id: `${tool}-main`, label: tool };
 }
 
-function peekNextStepCreatedMs(lines, startIdx) {
+function peekNextStepInfo(lines, startIdx) {
   for (let j = startIdx + 1; j < lines.length; j++) {
     const txt = lines[j]?.text;
     if (!txt || !txt.trim()) continue;
     const nextObj = parseJsonSafe(txt);
     if (!nextObj) continue;
     const iso = toIso(nextObj.created_at);
-    if (iso) {
-      const ms = Date.parse(iso);
-      if (Number.isFinite(ms)) return ms;
-    }
-    return null;
+    const ms = iso ? Date.parse(iso) : NaN;
+    return {
+      ms: Number.isFinite(ms) ? ms : null,
+      type: typeof nextObj.type === 'string' ? nextObj.type : null,
+    };
   }
   return null;
 }
@@ -479,6 +564,7 @@ export function collectAntigravity(db, opts = {}) {
           const sum = summaries.get(conv.id) || {};
           const member = members.get(conv.id) || null;
           const stamps = stampsAll.get(conv.id) || null;
+          const usedPairedInvs = new Set();
           let checkpointTouched = false;
 
           for (let li = 0; li < r.lines.length; li++) {
@@ -487,16 +573,28 @@ export function collectAntigravity(db, opts = {}) {
             if (!t) continue;
             const hasPlanner = t.includes('"PLANNER_RESPONSE"');
             const hasCheckpoint = t.includes('"CHECKPOINT"');
-            const hasTrigger = t.includes('"USER_INPUT"') || t.includes('"TOOL_RESPONSE"');
+            const hasTrigger =
+              t.includes('"USER_INPUT"') ||
+              t.includes('"TOOL_RESPONSE"') ||
+              t.includes('"GENERIC"') ||
+              t.includes('"SYSTEM_MESSAGE"');
             const hasSetting = t.includes('Model Selection');
             if (!hasPlanner && !hasCheckpoint && !hasTrigger && !hasSetting) continue;
             const o = parseJsonSafe(t);
             if (!o) continue;
 
-            if (o.type === 'USER_INPUT' || o.type === 'TOOL_RESPONSE') {
+            if (
+              o.type === 'USER_INPUT' ||
+              o.type === 'TOOL_RESPONSE' ||
+              o.type === 'GENERIC' ||
+              o.type === 'SYSTEM_MESSAGE' ||
+              o.type === 'CHECKPOINT'
+            ) {
               const trigIso = toIso(o.created_at);
               const trigMs = trigIso ? Date.parse(trigIso) : 0;
-              if (trigMs) state.lastTriggerMs = trigMs;
+              if (trigMs && (!state.lastTriggerMs || trigMs >= state.lastTriggerMs)) {
+                state.lastTriggerMs = trigMs;
+              }
               if (o.type === 'USER_INPUT') {
                 state.lastUserChars = typeof o.content === 'string' ? o.content.length : 0;
               }
@@ -611,36 +709,73 @@ export function collectAntigravity(db, opts = {}) {
               modelSource = 'none';
             }
 
-            // Latency timing: paired PreInvocation/PostInvocation > step_delta_1s fallback (never fabricate ttft_ms)
+            // Latency timing: hook_pre_to_tool > hook_pre_post > hook_pre_next_step > hook_pre_step > step_delta_1s (never fabricate ttft_ms)
+            // Each paired PreInvocation..PostInvocation owns timing for at most one PLANNER_RESPONSE step
+            const invTimingKey = paired ? `${paired.invocationNum}:${paired.preTsMs || 0}` : null;
+            const timingPaired = paired && invTimingKey && !usedPairedInvs.has(invTimingKey) ? paired : null;
+            if (timingPaired) usedPairedInvs.add(invTimingKey);
+
             let latency_ms = null;
             let latencySource = null;
-            if (paired?.preTsMs) {
-              if (toolCallsCount === 0 && paired.postTsMs && paired.postTsMs > paired.preTsMs) {
-                const dt = paired.postTsMs - paired.preTsMs;
+            let nextStep = null;
+            let completedAt = null;
+            const tool_duration_ms = timingPaired?.toolDurationMs > 0 ? timingPaired.toolDurationMs : null;
+
+            if (timingPaired?.preTsMs) {
+              if (timingPaired.firstPreToolMs && timingPaired.firstPreToolMs > timingPaired.preTsMs) {
+                const dt = timingPaired.firstPreToolMs - timingPaired.preTsMs;
+                if (dt >= 1 && dt <= 600000) {
+                  latency_ms = Math.round(dt);
+                  latencySource = 'hook_pre_to_tool';
+                  completedAt = new Date(timingPaired.firstPreToolMs).toISOString();
+                }
+              } else if (toolCallsCount === 0 && timingPaired.postTsMs && timingPaired.postTsMs > timingPaired.preTsMs) {
+                const dt = timingPaired.postTsMs - timingPaired.preTsMs;
                 if (dt >= 1 && dt <= 600000) {
                   latency_ms = Math.round(dt);
                   latencySource = 'hook_pre_post';
+                  completedAt = new Date(timingPaired.postTsMs).toISOString();
                 }
               } else if (toolCallsCount > 0) {
-                const nextStepCreatedMs = peekNextStepCreatedMs(r.lines, li);
-                if (nextStepCreatedMs && nextStepCreatedMs > paired.preTsMs) {
-                  const dt = nextStepCreatedMs - paired.preTsMs;
+                nextStep = peekNextStepInfo(r.lines, li);
+                if (
+                  nextStep?.ms &&
+                  (nextStep.type === 'GENERIC' || nextStep.type === 'TOOL_RESPONSE') &&
+                  nextStep.ms > timingPaired.preTsMs
+                ) {
+                  const dt = nextStep.ms - timingPaired.preTsMs;
                   if (dt >= 1 && dt <= 600000) {
                     latency_ms = Math.round(dt);
                     latencySource = 'hook_pre_next_step';
+                    completedAt = new Date(timingPaired.preTsMs + latency_ms).toISOString();
                   }
-                } else if (tsMs && tsMs > paired.preTsMs) {
-                  const dt = tsMs - paired.preTsMs;
+                } else if (tsMs && tsMs > timingPaired.preTsMs) {
+                  const dt = tsMs - timingPaired.preTsMs;
                   if (dt >= 1 && dt <= 600000) {
                     latency_ms = Math.round(dt);
                     latencySource = 'hook_pre_step';
                   }
                 }
-              } else if (tsMs && tsMs > paired.preTsMs) {
-                const dt = tsMs - paired.preTsMs;
+              } else if (tsMs && tsMs > timingPaired.preTsMs) {
+                const dt = tsMs - timingPaired.preTsMs;
                 if (dt >= 1 && dt <= 600000) {
                   latency_ms = Math.round(dt);
                   latencySource = 'hook_pre_step';
+                }
+              }
+            }
+            if (latency_ms === null && toolCallsCount > 0 && tsMs) {
+              if (nextStep === null) nextStep = peekNextStepInfo(r.lines, li);
+              if (
+                nextStep?.ms &&
+                (nextStep.type === 'GENERIC' || nextStep.type === 'TOOL_RESPONSE') &&
+                nextStep.ms > tsMs
+              ) {
+                const delta = nextStep.ms - tsMs;
+                if (delta >= 1000 && delta <= 300000) {
+                  latency_ms = Math.round(delta);
+                  latencySource = 'step_delta_1s';
+                  completedAt = new Date(nextStep.ms).toISOString();
                 }
               }
             }
@@ -657,7 +792,7 @@ export function collectAntigravity(db, opts = {}) {
               minMs: 250,
               minTokens: 8,
               maxTps: 800,
-              confidence: latencySource === 'step_delta_1s' ? 'estimated' : 'medium',
+              measured: latencySource === 'hook_pre_to_tool',
             });
 
             // Account identity: Antigravity 2.0 defaults to antigravity-main / '' / 'Antigravity 2.0'
@@ -685,12 +820,7 @@ export function collectAntigravity(db, opts = {}) {
               dedup_sig: makeDedupSig(root.tool, createdIso, model_id, inTok, outTok, cacheRead),
               source_tool: root.tool,
               created_at: createdIso,
-              completed_at:
-                latencySource === 'hook_pre_post' && paired?.postTsMs
-                  ? new Date(paired.postTsMs).toISOString()
-                  : latencySource === 'hook_pre_next_step' && paired?.preTsMs && latency_ms
-                    ? new Date(paired.preTsMs + latency_ms).toISOString()
-                    : null,
+              completed_at: completedAt,
               session_id: conv.id,
               step_index: o.step_index,
               account_id,
@@ -714,6 +844,7 @@ export function collectAntigravity(db, opts = {}) {
               tok_per_sec: speed.tok_per_sec,
               speed_confidence: speed.speed_confidence,
               latency_ms,
+              tool_duration_ms,
               is_probe: 0,
               status: o.error ? 'error' : 'ok',
               era,
@@ -737,6 +868,7 @@ export function collectAntigravity(db, opts = {}) {
                 model_source: modelSource,
                 latency_source: latencySource || undefined,
                 speed_confidence: speed.speed_confidence,
+                tool_duration_ms: tool_duration_ms ?? undefined,
                 tool_calls: toolCallsCount,
                 swarm_role: member?.role || undefined,
                 run_status: sum.run_status || undefined,
@@ -855,4 +987,42 @@ export function collectAntigravity(db, opts = {}) {
     res.notes.push(`${root.tool}: ${counts.files} transcripts, ${counts.filesChanged} changed, ${counts.events} new step events`);
   }
   return res;
+}
+
+/**
+ * Read-only scan returning per-dedup_key timing & instructions updates for safe UPDATE-only backfill.
+ * Never mutates cursors, transcripts, or DB state.
+ */
+export function scanAntigravityTimingBackfill(opts = {}) {
+  const scanned = collectAntigravity(null, { ...opts, dryRun: true });
+  const updates = [];
+  for (const ev of scanned.events) {
+    if (!ev?.dedup_key) continue;
+    if (
+      ev.latency_ms === null &&
+      ev.tok_per_sec === null &&
+      ev.tpot_ms === null &&
+      ev.tool_duration_ms === null &&
+      !(ev.instructions_tokens > 0)
+    ) {
+      continue;
+    }
+    updates.push({
+      dedup_key: ev.dedup_key,
+      latency_ms: ev.latency_ms ?? null,
+      tok_per_sec: ev.tok_per_sec ?? null,
+      tpot_ms: ev.tpot_ms ?? null,
+      speed_confidence: ev.speed_confidence || 'unavailable',
+      tool_duration_ms: ev.tool_duration_ms ?? null,
+      instructions_tokens: ev.instructions_tokens ?? null,
+      completed_at: ev.completed_at ?? null,
+    });
+  }
+  return {
+    updates,
+    events: scanned.events,
+    counts: scanned.counts,
+    notes: scanned.notes,
+    errors: scanned.errors,
+  };
 }

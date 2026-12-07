@@ -7,7 +7,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const __contractsDir = path.dirname(fileURLToPath(import.meta.url));
-export const VERSION = '0.3.0';
+export const VERSION = '0.4.0';
 export const ROOT_DIR = path.resolve(__contractsDir, '..');
 export const DATA_DIR = process.env.WIRETOK_DATA_DIR
   ? path.resolve(process.env.WIRETOK_DATA_DIR)
@@ -61,14 +61,46 @@ export const HARNESS_DEFAULT_CONTEXT_WINDOWS = Object.freeze({
 });
 
 export const MAX_SANE_TOK_PER_SEC = 1000;
+export const MAX_SANE_TTFT_MS = 180000;
+
+export const WATCH_MODES = /** @type {const} */ (['auto', 'poll']);
 
 export const SPEED_CONFIDENCES = /** @type {const} */ ([
+  'measured',
+  'estimated',
+  'unavailable',
   'high',
   'medium',
   'low',
-  'estimated',
   'unknown',
 ]);
+
+/**
+ * Strip a leading UTF-8 BOM (`\uFEFF`) if present.
+ * @param {string} text
+ * @returns {string}
+ */
+export function stripUtf8Bom(text) {
+  if (typeof text !== 'string') return '';
+  return text.replace(/^\uFEFF/, '');
+}
+
+/**
+ * Detect implausible TTFT outliers caused by sleep/wake pauses or broken turn deltas.
+ * @param {number|null|undefined} ttftMs
+ * @param {number|null|undefined} [latencyMs]
+ * @returns {boolean}
+ */
+export function isWildTtft(ttftMs, latencyMs = null) {
+  if (ttftMs === null || ttftMs === undefined) return false;
+  const t = Number(ttftMs);
+  if (!Number.isFinite(t) || t < 0 || t > MAX_SANE_TTFT_MS) return true;
+  if (latencyMs !== null && latencyMs !== undefined) {
+    const lat = Number(latencyMs);
+    if (Number.isFinite(lat) && lat > 0 && t > lat * 1.05) return true;
+  }
+  return false;
+}
 
 /**
  * Detect physically implausible generation speeds caused by clock rounding or sub-50ms deltas.
