@@ -1,8 +1,8 @@
 {
   "name": "wiretok",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "license": "MIT",
-  "description": "Update-proof, zero-ToS-violation context, token, cache, per-request cost & multi-protocol SSE model fingerprint forensics tracker for Antigravity 2.0, OmniRoute, 9Router, Claude Code, Codex, and OpenCode.",
+  "description": "Local-first, zero-ToS-violation context, token, cache, per-request cost, and multi-protocol SSE model fingerprint forensics tracker for Antigravity, OmniRoute, 9Router, Claude Code, Codex, OpenCode, Cherry Studio, Cursor, Copilot CLI, SillyTavern, and Hermes.",
   "type": "module",
   "private": true,
   "bin": {

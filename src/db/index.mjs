@@ -1,5 +1,5 @@
 /**
- * Wiretok — Unified Database & Pricing Facade (`src/db/index.mjs`)
+ * Wiretok — Unified Database, Maintenance & Pricing Facade (`src/db/index.mjs`)
  */
 export {
   openDatabase,
@@ -8,6 +8,7 @@ export {
   initDb,
   closeDatabase,
   initSchema,
+  runV03Migrations,
 } from './schema.mjs';
 
 export {
@@ -16,9 +17,11 @@ export {
   setSetting,
   getSettings,
   updateSettings,
+  resolveCompactTarget,
   getSyncCursor,
   setSyncCursor,
   upsertAccount,
+  upsertAccountIntel,
   upsertQuotaSnapshot,
   upsertQuotaSnapshots,
   insertRequestBatch,
@@ -26,10 +29,12 @@ export {
   backfillRequestTimings,
   buildFilterClause,
   listAccounts,
+  compareAccounts,
   updateAccount,
   listModels,
   updateModel,
   listRequests,
+  getRequestById,
   listSessions,
   getLiveContext,
   getSwarmTrees,
@@ -38,6 +43,20 @@ export {
   listForensicCaptures,
   exportData,
 } from './queries.mjs';
+
+export {
+  resolveDbFilePath,
+  getBackupsDir,
+  createBackup,
+  listBackups,
+  ensurePreV03Backup,
+  analyzeDuplicatesAndAnomalies,
+  recomputeSessionTotals,
+  runDedup,
+  runPurge,
+  runVacuum,
+  getMaintenanceStats,
+} from './maintenance.mjs';
 
 export {
   retagLegacy,

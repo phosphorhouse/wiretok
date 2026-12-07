@@ -9,6 +9,8 @@
  * disk, placed in the returned object, or echoed inside error messages (error text is scrubbed).
  */
 import dns from 'node:dns';
+import http from 'node:http';
+import https from 'node:https';
 import net from 'node:net';
 import { performance } from 'node:perf_hooks';
 import { isSafeObjectKey } from '../contracts.mjs';
@@ -125,29 +127,443 @@ export function assertSafeUpstreamUrl(rawUrl, opts = {}) {
   return u;
 }
 
-async function assertResolvedHostSafe(hostname) {
+/**
+ * Resolve a hostname once, fail closed on DNS error or empty result, reject any blocked SSRF IP
+ * (including IPv4-mapped IPv6), and return the validated records for connect-time socket pinning.
+ * @param {string} hostname
+ * @param {typeof dns.promises.lookup} [lookupImpl]
+ * @returns {Promise<Array<{ address: string, family: 4 | 6 }>>}
+ */
+export async function resolveAndPinHost(hostname, lookupImpl = dns.promises.lookup) {
   const clean = String(hostname || '').replace(/^\[|\]$/g, '').split('%')[0].toLowerCase();
-  if (!clean || clean === 'localhost' || net.isIP(clean)) return;
-  let records;
-  try {
-    records = await dns.promises.lookup(clean, { all: true, verbatim: true });
-  } catch (err) {
-    if (process.env.WIRETOK_DEBUG) {
-      console.error('[wiretok:active-prober] DNS lookup skipped/failed:', err?.message || err);
-    }
-    return;
+  if (!clean) {
+    const err = new Error('Upstream URL must include a hostname');
+    err.statusCode = 400;
+    throw err;
   }
-  for (const rec of records) {
-    if (isBlockedIpAddress(rec.address)) {
-      const err = new Error(`Blocked SSRF DNS resolution target (${rec.address})`);
+  const literalFamily = net.isIP(clean);
+  if (literalFamily === 4 || literalFamily === 6) {
+    if (isBlockedIpAddress(clean)) {
+      const err = new Error(`Blocked SSRF IP range: ${clean}`);
       err.statusCode = 403;
+      err.ssrfBlocked = true;
       throw err;
     }
+    return [{ address: clean, family: literalFamily }];
   }
+
+  let records;
+  try {
+    records = await lookupImpl(clean, { all: true, verbatim: true });
+  } catch (lookupErr) {
+    const err = new Error(
+      `DNS resolution failed for host: ${clean} (${lookupErr?.code || lookupErr?.message || 'lookup error'})`
+    );
+    err.statusCode = 502;
+    throw err;
+  }
+
+  const list = Array.isArray(records) ? records : records ? [records] : [];
+  if (list.length === 0) {
+    const err = new Error(`DNS resolution returned no records for host: ${clean}`);
+    err.statusCode = 502;
+    throw err;
+  }
+
+  const pinned = [];
+  for (const rec of list) {
+    const addr = typeof rec === 'string' ? rec : rec?.address;
+    const cleanAddr = String(addr || '').replace(/^\[|\]$/g, '').split('%')[0];
+    const fam = net.isIP(cleanAddr);
+    if ((fam !== 4 && fam !== 6) || isBlockedIpAddress(cleanAddr)) {
+      const err = new Error(`Blocked SSRF DNS resolution target (${cleanAddr || 'invalid'})`);
+      err.statusCode = 403;
+      err.ssrfBlocked = true;
+      throw err;
+    }
+    pinned.push({ address: cleanAddr, family: fam });
+  }
+  return pinned;
+}
+
+/**
+ * Execute a streaming HTTP/HTTPS POST pinned to pre-validated IP records via custom socket lookup.
+ * Prevents DNS rebinding between validation and TCP connect, preserves TLS SNI hostname verification,
+ * and hard-blocks all 3xx redirects.
+ */
+function pinnedHttpStreamRequest(url, { headers, bodyStr, signal, pinnedRecords, apiKey, t0 }) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      const reason = signal.reason instanceof Error ? signal.reason : new Error(String(signal.reason || 'probe aborted'));
+      reject(reason);
+      return;
+    }
+
+    const transport = url.protocol === 'https:' ? https : http;
+    const cleanHost = url.hostname.replace(/^\[|\]$/g, '');
+    const bodyBuf = Buffer.from(bodyStr, 'utf8');
+    const reqHeaders = Object.assign(Object.create(null), headers, {
+      'content-length': String(bodyBuf.byteLength),
+    });
+
+    const pinnedLookup = (_host, lookupOpts, cbArg) => {
+      const cb = typeof lookupOpts === 'function' ? lookupOpts : cbArg;
+      const opts = typeof lookupOpts === 'object' && lookupOpts !== null ? lookupOpts : {};
+      for (const rec of pinnedRecords) {
+        if (isBlockedIpAddress(rec.address)) {
+          const blocked = new Error(`Blocked SSRF pinned target (${rec.address})`);
+          blocked.statusCode = 403;
+          blocked.ssrfBlocked = true;
+          process.nextTick(() => cb(blocked));
+          return;
+        }
+      }
+      const reqFamily = opts.family === 4 || opts.family === 6 ? opts.family : 0;
+      const matching = reqFamily ? pinnedRecords.filter((r) => r.family === reqFamily) : pinnedRecords;
+      const pool = matching.length > 0 ? matching : pinnedRecords;
+      if (opts.all) {
+        process.nextTick(() =>
+          cb(null, pool.map((r) => ({ address: r.address, family: r.family })))
+        );
+        return;
+      }
+      const chosen = pool[0];
+      process.nextTick(() => cb(null, chosen.address, chosen.family));
+    };
+
+    const reqOpts = {
+      protocol: url.protocol,
+      hostname: cleanHost,
+      port: url.port ? Number(url.port) : url.protocol === 'https:' ? 443 : 80,
+      path: `${url.pathname}${url.search}`,
+      method: 'POST',
+      headers: reqHeaders,
+      lookup: pinnedLookup,
+      agent: false,
+    };
+    if (url.protocol === 'https:' && !net.isIP(cleanHost)) {
+      reqOpts.servername = cleanHost;
+    }
+
+    let settled = false;
+    const chunks = [];
+    let rawBytes = 0;
+
+    const cleanup = () => {
+      if (signal) signal.removeEventListener('abort', onAbort);
+    };
+
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    };
+
+    const req = transport.request(reqOpts, (res) => {
+      const remoteAddr = res.socket?.remoteAddress;
+      if (remoteAddr && isBlockedIpAddress(remoteAddr)) {
+        res.resume();
+        req.destroy();
+        const blocked = new Error(`Blocked SSRF remote address (${remoteAddr})`);
+        blocked.statusCode = 403;
+        blocked.ssrfBlocked = true;
+        fail(blocked);
+        return;
+      }
+
+      const status = Number(res.statusCode || 0);
+      if (status >= 300 && status < 400) {
+        res.resume();
+        req.destroy();
+        const redirErr = new Error(`Upstream redirect (${status}) blocked by SSRF policy`);
+        redirErr.statusCode = 403;
+        redirErr.ssrfBlocked = true;
+        fail(redirErr);
+        return;
+      }
+
+      const tHeaders = performance.now();
+      const statusText = scrubSecretText(res.statusMessage || '', apiKey);
+      const respHeaders = pickHeaders(res.headers, apiKey);
+      const dec = new TextDecoder('utf-8');
+
+      res.on('data', (buf) => {
+        const t = performance.now();
+        rawBytes += buf.byteLength;
+        const text = dec.decode(buf, { stream: true });
+        if (text) chunks.push({ t: t - t0, text: scrubSecretText(text, apiKey) });
+      });
+
+      res.on('end', () => {
+        if (settled) return;
+        const t = performance.now();
+        const tail = dec.decode();
+        if (tail) chunks.push({ t: t - t0, text: scrubSecretText(tail, apiKey) });
+        settled = true;
+        cleanup();
+        resolve({
+          status,
+          statusText,
+          respHeaders,
+          chunks,
+          rawBytes,
+          tHeaders,
+          tEnd: t,
+        });
+      });
+
+      res.on('close', () => {
+        if (!settled && !res.complete) {
+          fail(new Error('Upstream stream closed before completion'));
+        }
+      });
+
+      res.on('error', fail);
+    });
+
+    const onAbort = () => {
+      const reason =
+        signal?.reason instanceof Error
+          ? signal.reason
+          : new Error(String(signal?.reason || 'probe aborted'));
+      req.destroy(reason);
+      fail(reason);
+    };
+    if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    req.on('error', fail);
+    req.end(bodyBuf);
+  });
 }
 
 export const DEFAULT_PROBE_PROMPT =
   'Reply as a short bullet list with exactly five lines: your provider, product, exact model name, API, and knowledge cutoff.';
+
+export const PROBE_PRESETS = Object.freeze({
+  cutoff: Object.freeze({
+    id: 'cutoff',
+    label: 'Knowledge Cutoff Check',
+    prompt:
+      'Reply as a short bullet list with exactly five lines: provider, product, exact model name, API mode, and exact knowledge cutoff month and year.',
+    maxOutputTokens: 160,
+    thinking: false,
+  }),
+  token_accounting: Object.freeze({
+    id: 'token_accounting',
+    label: 'Token Accounting Verification',
+    prompt:
+      'Reply with ONLY the integers 1 through 20 separated by single spaces, nothing else.',
+    maxOutputTokens: 128,
+    thinking: false,
+  }),
+  thinking_signature: Object.freeze({
+    id: 'thinking_signature',
+    label: 'Thinking Signature Verification',
+    prompt:
+      'Compute (17 * 23) + (19 * 11). Show only the final integer answer after reasoning.',
+    maxOutputTokens: 256,
+    thinking: 1024,
+    reasoningEffort: 'medium',
+  }),
+});
+
+/**
+ * Evaluate preset-specific forensic checks on a completed `probeEndpoint()` result.
+ * @param {'cutoff'|'token_accounting'|'thinking_signature'} presetId
+ * @param {object} probeResult
+ */
+export function evaluatePresetCheck(presetId, probeResult) {
+  const f = probeResult?.forensics || null;
+  if (!probeResult?.ok || !f) {
+    return {
+      name: presetId,
+      passed: false,
+      detail: probeResult?.error || 'Probe failed before analysis',
+      metrics: {},
+    };
+  }
+  const tokens = f.tokens || {};
+  const parsed = f.parsed || {};
+  const text = String(parsed.output_text || '');
+
+  if (presetId === 'cutoff') {
+    const cutoffMatch = text.match(
+      /\b(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+20\d{2}\b|\b20\d{2}-\d{2}\b/i
+    );
+    const mismatch = Boolean(f.selfReportVsWire?.mismatch);
+    const passed = Boolean(cutoffMatch) && !mismatch;
+    return {
+      name: 'cutoff',
+      passed,
+      detail: mismatch
+        ? `Model self-report mismatch vs wire model (${f.wireModel || 'unknown'})`
+        : cutoffMatch
+        ? `Reported cutoff ${cutoffMatch[0]} on wire model ${f.wireModel || 'unknown'}`
+        : 'No explicit knowledge cutoff date detected in response',
+      metrics: {
+        detected_cutoff: cutoffMatch ? cutoffMatch[0] : null,
+        wire_model: f.wireModel || null,
+        self_report_mismatch: mismatch,
+        verdict: f.verdict || 'UNVERIFIED',
+      },
+    };
+  }
+
+  if (presetId === 'token_accounting') {
+    const inTok = Number(tokens.input_tokens || 0);
+    const outTok = Number(tokens.output_tokens || 0);
+    const cacheRead = Number(tokens.cache_read_tokens || 0);
+    const cacheWrite = Number(tokens.cache_write_tokens || 0);
+    const reasonTok = Number(tokens.reasoning_tokens || 0);
+    const attr = f.usageAttribution || null;
+    const reconciles = attr ? Boolean(attr.input_reconciles && attr.output_reconciles) : null;
+    const passed = inTok > 0 && outTok > 0 && (reconciles === null || reconciles === true);
+    return {
+      name: 'token_accounting',
+      passed,
+      detail: passed
+        ? `Usage reported (in=${inTok}, out=${outTok}, cache_read=${cacheRead}, reason=${reasonTok})`
+        : inTok === 0 || outTok === 0
+        ? 'Missing input or output token counts in stream usage block'
+        : 'Usage attribution totals failed reconciliation check',
+      metrics: {
+        input_tokens: inTok,
+        output_tokens: outTok,
+        cache_read_tokens: cacheRead,
+        cache_write_tokens: cacheWrite,
+        reasoning_tokens: reasonTok,
+        attribution_reconciles: reconciles,
+      },
+    };
+  }
+
+  if (presetId === 'thinking_signature') {
+    const blocks = Array.isArray(parsed.thinking) ? parsed.thinking : [];
+    const plausibleSig = blocks.some((b) => Boolean(b?.signature?.plausible));
+    const maxSigLen = blocks.reduce((m, b) => Math.max(m, Number(b?.signature?.length || 0)), 0);
+    const reasonTok = Number(tokens.reasoning_tokens || 0);
+    const hasReasoningBlock = blocks.length > 0 || reasonTok > 0;
+    const requiresSig = probeResult.endpointMode === 'messages' || probeResult.endpointMode === 'gemini';
+    const passed = requiresSig ? plausibleSig : plausibleSig || hasReasoningBlock;
+    return {
+      name: 'thinking_signature',
+      passed,
+      detail: plausibleSig
+        ? `Plausible cryptographic thinking signature detected (${maxSigLen} chars)`
+        : hasReasoningBlock
+        ? `Reasoning emitted (${reasonTok} tokens, ${blocks.length} blocks) without verifiable signature`
+        : 'No thinking signature or reasoning tokens detected',
+      metrics: {
+        has_signature: plausibleSig,
+        signature_length: maxSigLen,
+        thinking_blocks: blocks.length,
+        reasoning_tokens: reasonTok,
+        verdict: f.verdict || 'UNVERIFIED',
+      },
+    };
+  }
+
+  return { name: String(presetId), passed: false, detail: 'Unknown preset', metrics: {} };
+}
+
+/**
+ * Execute a built-in probe preset (`cutoff`, `token_accounting`, `thinking_signature`, or `full_suite`).
+ * API key is scrubbed from errors and never retained in returned results.
+ * @param {object} opts
+ */
+export async function runProbePreset(opts = {}) {
+  const preset = String(opts.preset || '').trim().toLowerCase();
+  if (preset === 'full_suite') {
+    const order = ['cutoff', 'token_accounting', 'thinking_signature'];
+    const results = [];
+    for (const id of order) {
+      const spec = PROBE_PRESETS[id];
+      const probe = await probeEndpoint({
+        ...opts,
+        prompt: spec.prompt,
+        maxOutputTokens: spec.maxOutputTokens,
+        thinking: id === 'thinking_signature' ? opts.thinking || spec.thinking : false,
+        reasoningEffort:
+          id === 'thinking_signature' ? opts.reasoningEffort || spec.reasoningEffort : undefined,
+      });
+      results.push({
+        preset: id,
+        probe,
+        presetCheck: evaluatePresetCheck(id, probe),
+      });
+    }
+    const passed = results.filter((r) => r.presetCheck.passed).length;
+    const okAny = results.some((r) => r.probe.ok);
+    const scores = results
+      .map((r) => r.probe.forensics?.authenticityScore)
+      .filter((n) => typeof n === 'number' && Number.isFinite(n));
+    const avgScore = scores.length
+      ? Math.round(scores.reduce((s, n) => s + n, 0) / scores.length)
+      : 0;
+    const verdictOrder = [
+      'SUSPECTED_SPOOF',
+      'TRANSLATED_PROXY',
+      'UNVERIFIED',
+      'LIKELY_NATIVE',
+      'VERIFIED_NATIVE',
+    ];
+    const verdicts = results.map((r) => r.probe.forensics?.verdict).filter(Boolean);
+    const worstVerdict = verdicts.length
+      ? verdicts.sort((a, b) => verdictOrder.indexOf(a) - verdictOrder.indexOf(b))[0]
+      : 'UNVERIFIED';
+    return deepScrubSecrets(
+      {
+        ok: okAny,
+        preset: 'full_suite',
+        summary: {
+          passed,
+          total: results.length,
+          verdict: worstVerdict,
+          authenticityScore: avgScore,
+        },
+        results,
+      },
+      opts.apiKey
+    );
+  }
+
+  const spec = PROBE_PRESETS[preset];
+  if (!spec) {
+    const err = new Error(
+      `Unsupported probe preset "${preset}". Allowed: cutoff, token_accounting, thinking_signature, full_suite`
+    );
+    err.statusCode = 400;
+    throw err;
+  }
+
+  const probe = await probeEndpoint({
+    ...opts,
+    prompt: opts.prompt || spec.prompt,
+    maxOutputTokens: opts.maxOutputTokens ?? spec.maxOutputTokens,
+    thinking:
+      preset === 'thinking_signature'
+        ? opts.thinking !== undefined
+          ? opts.thinking
+          : spec.thinking
+        : opts.thinking,
+    reasoningEffort:
+      preset === 'thinking_signature'
+        ? opts.reasoningEffort || spec.reasoningEffort
+        : opts.reasoningEffort,
+  });
+  return deepScrubSecrets(
+    {
+      ok: probe.ok,
+      preset,
+      probe,
+      presetCheck: evaluatePresetCheck(preset, probe),
+    },
+    opts.apiKey
+  );
+}
 
 const PATHS = {
   responses: '/responses',
@@ -233,29 +649,105 @@ function buildHeaders(endpointMode, apiKey, authStyle, extraHeaders) {
   return h;
 }
 
-function pickHeaders(headers) {
-  const out = {};
-  for (const [k, v] of headers.entries()) {
+function pickHeaders(headers, apiKey) {
+  const out = Object.create(null);
+  if (!headers) return Object.assign({}, out);
+  const iter =
+    typeof headers.entries === 'function' ? headers.entries() : Object.entries(headers);
+  for (const [k, v] of iter) {
+    if (!isSafeObjectKey(k) || k === '__proto__' || k === 'constructor' || k === 'prototype') {
+      continue;
+    }
     if (SECRET_HEADER_RE.test(k)) continue;
-    if (CAPTURE_HEADER_RE.test(k)) out[k.toLowerCase()] = v;
+    if (CAPTURE_HEADER_RE.test(k)) {
+      const rawVal = Array.isArray(v) ? v.join(', ') : String(v ?? '');
+      out[k.toLowerCase()] = scrubSecretText(rawVal, apiKey);
+    }
   }
-  return out;
+  return Object.assign({}, out);
 }
 
-function scrub(text, apiKey) {
+function collectSecretNeedles(apiKey) {
+  if (typeof apiKey !== 'string' || apiKey.length === 0) return [];
+  const needles = new Set();
+  const addVariant = (val) => {
+    if (!val || val.length < 4) return;
+    needles.add(val);
+    needles.add(`Bearer ${val}`);
+    needles.add(`bearer ${val}`);
+    needles.add(`BEARER ${val}`);
+    const enc = encodeURIComponent(val);
+    if (enc.length >= 4) needles.add(enc);
+    if (val.length >= 8) {
+      const b64 = Buffer.from(val, 'utf8').toString('base64');
+      needles.add(b64);
+      const unpadded = b64.replace(/=+$/, '');
+      if (unpadded.length >= 8) needles.add(unpadded);
+      const b64url = unpadded.replace(/\+/g, '-').replace(/\//g, '_');
+      if (b64url.length >= 8) needles.add(b64url);
+    }
+  };
+  addVariant(apiKey);
+  const trimmed = apiKey.trim();
+  if (trimmed !== apiKey) addVariant(trimmed);
+  return [...needles].sort((a, b) => b.length - a.length);
+}
+
+/**
+ * Scrub all representations of a transient API key (raw, trimmed, Bearer-prefixed, URL-encoded,
+ * base64 / base64url when length >= 8) plus generic provider token patterns, replacing with `[REDACTED]`.
+ * @param {unknown} text
+ * @param {string} [apiKey]
+ * @returns {string}
+ */
+export function scrubSecretText(text, apiKey) {
   let s = String(text ?? '');
-  if (apiKey && apiKey.length >= 4) s = s.split(apiKey).join('***');
+  const needles = collectSecretNeedles(apiKey);
+  for (const needle of needles) {
+    if (s.includes(needle)) {
+      s = s.split(needle).join('[REDACTED]');
+    }
+  }
   return s
-    .replace(/(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, '$1***')
-    .replace(/\b(sk|rk|pk|sess|key|AIza)[-_A-Za-z0-9]{12,}/g, '***');
+    .replace(/(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, '$1[REDACTED]')
+    .replace(/\b(sk|rk|pk|sess|key|AIza)[-_A-Za-z0-9]{12,}/g, '[REDACTED]');
 }
 
-function safeUrl(u) {
+/**
+ * Recursively scrub secret strings and strip secret header keys from arbitrary objects/arrays.
+ * @template T
+ * @param {T} value
+ * @param {string} [apiKey]
+ * @param {number} [depth]
+ * @returns {T}
+ */
+export function deepScrubSecrets(value, apiKey, depth = 0) {
+  if (typeof value === 'string') return scrubSecretText(value, apiKey);
+  if (value === null || value === undefined || typeof value !== 'object') return value;
+  if (depth > 20) return null;
+  if (value instanceof Date) return value.toISOString();
+  if (Array.isArray(value)) {
+    return value.map((item) => deepScrubSecrets(item, apiKey, depth + 1));
+  }
+  const out = Object.create(null);
+  for (const [k, v] of Object.entries(value)) {
+    if (!isSafeObjectKey(k) || k === '__proto__' || k === 'constructor' || k === 'prototype') {
+      continue;
+    }
+    if (SECRET_HEADER_RE.test(k)) continue;
+    out[k] = deepScrubSecrets(v, apiKey, depth + 1);
+  }
+  return Object.assign({}, out);
+}
+
+function safeUrl(u, apiKey) {
   const c = new URL(u.toString());
-  for (const k of [...c.searchParams.keys()]) if (/key|token|secret|sig/i.test(k)) c.searchParams.set(k, '***');
+  for (const k of [...c.searchParams.keys()]) {
+    if (/key|token|secret|sig/i.test(k)) c.searchParams.set(k, '[REDACTED]');
+  }
   c.username = '';
   c.password = '';
-  return c.toString();
+  return scrubSecretText(c.toString(), apiKey);
 }
 
 /**
@@ -264,7 +756,8 @@ function safeUrl(u) {
  *   baseUrl: string, apiKey?: string, endpointMode?: 'responses'|'messages'|'chat_completions'|'gemini',
  *   model: string, prompt?: string, timeoutMs?: number, maxOutputTokens?: number, thinking?: boolean|number,
  *   reasoningEffort?: string, authStyle?: 'auto'|'bearer'|'x-api-key'|'both'|'x-goog-api-key',
- *   extraHeaders?: object, privacy?: boolean, keepFrames?: boolean, fetchImpl?: typeof fetch
+ *   extraHeaders?: object, privacy?: boolean, keepFrames?: boolean, fetchImpl?: typeof fetch,
+ *   lookupImpl?: typeof dns.promises.lookup
  * }} opts
  */
 export async function probeEndpoint(opts = {}) {
@@ -282,28 +775,39 @@ export async function probeEndpoint(opts = {}) {
     extraHeaders,
     privacy = true,
     fetchImpl = globalThis.fetch,
+    lookupImpl = dns.promises.lookup,
   } = opts;
+  const usePinnedTransport = fetchImpl === globalThis.fetch;
   const startedAt = new Date().toISOString();
   const base = { ok: false, startedAt, endpointMode, model: model || null, keyProvided: !!apiKey };
   let url;
+  let pinnedRecords = null;
   try {
     if (!model) throw new Error('model is required');
     assertSafeUpstreamUrl(baseUrl);
     url = buildProbeUrl(baseUrl, endpointMode, model);
     assertSafeUpstreamUrl(url.toString());
-    if (fetchImpl === globalThis.fetch) {
-      await assertResolvedHostSafe(url.hostname);
+    if (usePinnedTransport) {
+      pinnedRecords = await resolveAndPinHost(url.hostname, lookupImpl);
     }
   } catch (e) {
-    return { ...base, error: scrub(e.message, apiKey) };
+    return deepScrubSecrets(
+      {
+        ...base,
+        ...(e?.ssrfBlocked || e?.statusCode === 403 ? { blocked: true } : {}),
+        error: scrubSecretText(e?.message || String(e), apiKey),
+      },
+      apiKey
+    );
   }
   const body = buildProbeBody(endpointMode, { model, prompt, maxOutputTokens, thinking, reasoningEffort });
+  const bodyStr = JSON.stringify(body);
   const headers = buildHeaders(endpointMode, apiKey, authStyle, extraHeaders);
   const ac = new AbortController();
   const timeoutSignal = AbortSignal.timeout(timeoutMs);
   const signal = typeof AbortSignal.any === 'function' ? AbortSignal.any([ac.signal, timeoutSignal]) : ac.signal;
   const timer = setTimeout(() => ac.abort(new Error(`probe timed out after ${timeoutMs} ms`)), timeoutMs);
-  const chunks = [];
+  let chunks = [];
   const t0 = performance.now();
   let tHeaders = null;
   let tEnd = null;
@@ -313,47 +817,83 @@ export async function probeEndpoint(opts = {}) {
   let rawBytes = 0;
   let errorText = null;
   let aborted = false;
+  let ssrfBlocked = false;
   try {
-    const res = await fetchImpl(url, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(body),
-      redirect: 'error',
-      signal,
-    });
-    tHeaders = performance.now();
-    status = res.status;
-    statusText = res.statusText;
-    respHeaders = pickHeaders(res.headers);
-    if (res.body) {
-      const reader = res.body.getReader();
-      const dec = new TextDecoder('utf-8');
-      for (;;) {
-        const { value, done } = await reader.read();
-        const t = performance.now();
-        if (done) {
-          const tail = dec.decode();
-          if (tail) chunks.push({ t: t - t0, text: tail });
-          break;
+    if (usePinnedTransport) {
+      const pinnedRes = await pinnedHttpStreamRequest(url, {
+        headers,
+        bodyStr,
+        signal,
+        pinnedRecords,
+        apiKey,
+        t0,
+      });
+      status = pinnedRes.status;
+      statusText = pinnedRes.statusText;
+      respHeaders = pinnedRes.respHeaders;
+      chunks = pinnedRes.chunks;
+      rawBytes = pinnedRes.rawBytes;
+      tHeaders = pinnedRes.tHeaders;
+      tEnd = pinnedRes.tEnd;
+      if (status < 200 || status >= 300) {
+        errorText = scrubSecretText(chunks.map((c) => c.text).join('').slice(0, 2000), apiKey);
+      }
+    } else {
+      const res = await fetchImpl(url, {
+        method: 'POST',
+        headers,
+        body: bodyStr,
+        redirect: 'error',
+        signal,
+      });
+      tHeaders = performance.now();
+      status = res.status;
+      if (status >= 300 && status < 400) {
+        await res.body?.cancel?.();
+        const redirErr = new Error(`Upstream redirect (${status}) blocked by SSRF policy`);
+        redirErr.statusCode = 403;
+        redirErr.ssrfBlocked = true;
+        throw redirErr;
+      }
+      statusText = scrubSecretText(res.statusText || '', apiKey);
+      respHeaders = pickHeaders(res.headers, apiKey);
+      if (res.body) {
+        const reader = res.body.getReader();
+        const dec = new TextDecoder('utf-8');
+        for (;;) {
+          const { value, done } = await reader.read();
+          const t = performance.now();
+          if (done) {
+            const tail = dec.decode();
+            if (tail) chunks.push({ t: t - t0, text: scrubSecretText(tail, apiKey) });
+            break;
+          }
+          rawBytes += value.byteLength;
+          const text = dec.decode(value, { stream: true });
+          if (text) chunks.push({ t: t - t0, text: scrubSecretText(text, apiKey) });
         }
-        rawBytes += value.byteLength;
-        const text = dec.decode(value, { stream: true });
-        if (text) chunks.push({ t: t - t0, text });
+      }
+      tEnd = performance.now();
+      if (!res.ok) {
+        errorText = scrubSecretText(chunks.map((c) => c.text).join('').slice(0, 2000), apiKey);
       }
     }
-    tEnd = performance.now();
-    if (!res.ok) errorText = scrub(chunks.map((c) => c.text).join('').slice(0, 2000), apiKey);
   } catch (e) {
     tEnd = performance.now();
+    ssrfBlocked = Boolean(e?.ssrfBlocked || e?.statusCode === 403);
     aborted = ac.signal.aborted || timeoutSignal.aborted || e?.name === 'TimeoutError';
-    errorText = scrub(aborted ? `timeout/abort: ${e?.message || e}` : e?.message || String(e), apiKey);
+    errorText = scrubSecretText(
+      aborted ? `timeout/abort: ${e?.message || e}` : e?.message || String(e),
+      apiKey
+    );
   } finally {
     clearTimeout(timer);
   }
 
   const result = {
     ...base,
-    url: safeUrl(url),
+    ...(ssrfBlocked ? { blocked: true } : {}),
+    url: safeUrl(url, apiKey),
     status,
     statusText,
     aborted,
@@ -369,16 +909,18 @@ export async function probeEndpoint(opts = {}) {
     finishedAt: new Date().toISOString(),
   };
 
-  if (status != null && status >= 200 && status < 300 && chunks.length) {
+  if (!ssrfBlocked && status != null && status >= 200 && status < 300 && chunks.length) {
     const analysis = analyzeForensics(chunks, { endpointMode, mode: 'auto', claimedModel: model, headers: respHeaders, privacy, t0: 0, tEnd: tEnd - t0 });
     result.ok = true;
     result.forensics = analysis;
     if (tHeaders != null) result.forensics.timing = { ...analysis.timing, headersMs: result.capture.headersMs };
   } else {
-    result.error = errorText || `HTTP ${status} ${statusText}`.trim();
+    result.error = scrubSecretText(errorText || `HTTP ${status} ${statusText}`.trim(), apiKey);
   }
-  if (opts.keepFrames && chunks.length) result.rawCapture = scrub(chunks.map((c) => c.text).join(''), apiKey);
-  return result;
+  if (opts.keepFrames && chunks.length) {
+    result.rawCapture = scrubSecretText(chunks.map((c) => c.text).join(''), apiKey);
+  }
+  return deepScrubSecrets(result, apiKey);
 }
 
 export default probeEndpoint;

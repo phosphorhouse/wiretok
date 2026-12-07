@@ -187,6 +187,33 @@ export function createLanAuthManager({ defaultLanPort = DEFAULT_LAN_PORT } = {})
     return false;
   }
 
+  function isOriginAllowed(req) {
+    const secFetchSite = String(req.headers?.['sec-fetch-site'] || '').trim().toLowerCase();
+    if (secFetchSite === 'cross-site') return false;
+    const origin = req.headers?.origin;
+    if (!origin || typeof origin !== 'string') return true;
+    const trimmed = origin.trim();
+    if (!trimmed || trimmed === 'null') return false;
+    let parsed;
+    try {
+      parsed = new URL(trimmed);
+    } catch {
+      return false;
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:' && parsed.protocol !== 'tauri:') {
+      return false;
+    }
+    const hostName = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+    if (hostName === '127.0.0.1' || hostName === 'localhost' || hostName === '::1') {
+      return true;
+    }
+    if (enabled) {
+      const localIps = getLocalLanIps();
+      if (localIps.includes(hostName)) return true;
+    }
+    return false;
+  }
+
   function buildUrls(portNum, nonce) {
     const ips = getLocalLanIps();
     const hostIp = ips[0] || null;
@@ -378,6 +405,7 @@ export function createLanAuthManager({ defaultLanPort = DEFAULT_LAN_PORT } = {})
     rotateCredentials,
     getStatus,
     isHostAllowed,
+    isOriginAllowed,
     hasValidSession,
     verifyPairAttempt,
     disable,
@@ -397,6 +425,13 @@ export function isNonLoopbackForbiddenRoute(method, pathname) {
   if (
     p === '/api/integrations' ||
     p.startsWith('/api/integrations/') ||
+    p === '/api/maintenance' ||
+    p.startsWith('/api/maintenance/') ||
+    p === '/api/sync' ||
+    p.startsWith('/api/sync/') ||
+    p === '/api/settings/compact-snippets' ||
+    p === '/api/settings/compact-preview' ||
+    p === '/api/settings/compact-apply' ||
     p === '/api/tee' ||
     p.startsWith('/api/tee/') ||
     p === '/api/forensics/probe' ||

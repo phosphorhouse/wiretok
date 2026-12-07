@@ -223,6 +223,25 @@ export async function syncLiveModels(db, opts = {}) {
   const lmsModels = lmsRes.status === 'fulfilled' ? parseLmspeedTxt(lmsRes.value) : [];
   const tpModels = tpRes.status === 'fulfilled' ? parseTokenPricingTxt(tpRes.value) : [];
 
+  // Preserve existing live DB pricing when all remote feeds are unreachable (offline safety).
+  if (orModels.length === 0 && lmsModels.length === 0 && tpModels.length === 0) {
+    const existingCount = db
+      ? Number(db.prepare(`SELECT COUNT(*) AS cnt FROM models`).get()?.cnt ?? 0)
+      : SEED_MODELS.length;
+    return {
+      ok: true,
+      offline: true,
+      syncedAt: null,
+      sourcesReached: {
+        openrouter: 0,
+        lmspeed: 0,
+        tokenpricing: 0,
+      },
+      upsertedCount: 0,
+      totalModels: existingCount,
+    };
+  }
+
   // Merge catalog: start with SEED_MODELS baseline, then layer TokenPricing, OpenRouter, LMSpeed
   const mergedMap = new Map();
 

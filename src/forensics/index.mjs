@@ -26,7 +26,19 @@ export {
   compactAnalysis,
 } from './fingerprint-engine.mjs';
 
-export { probeEndpoint, buildProbeUrl, buildProbeBody, assertSafeUpstreamUrl, DEFAULT_PROBE_PROMPT } from './active-prober.mjs';
+export {
+  probeEndpoint,
+  buildProbeUrl,
+  buildProbeBody,
+  assertSafeUpstreamUrl,
+  resolveAndPinHost,
+  scrubSecretText,
+  deepScrubSecrets,
+  DEFAULT_PROBE_PROMPT,
+  PROBE_PRESETS,
+  evaluatePresetCheck,
+  runProbePreset,
+} from './active-prober.mjs';
 
 export { createTeeProxy, createDefaultStore, sanitizeHeaders, endpointModeFromPath, joinUpstream } from './tee-proxy.mjs';
 

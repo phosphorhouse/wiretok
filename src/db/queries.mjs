@@ -3,10 +3,17 @@
  * Strictly uses parameterized prepared statements (`?`) across all operations.
  */
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import {
+  DATA_DIR,
+  DB_PATH,
   DEFAULT_FX_USD_TRY,
+  HARNESS_DEFAULT_CONTEXT_WINDOWS,
   SEED_MODELS,
+  SPEED_CONFIDENCES,
   isSafeObjectKey,
+  isWildSpeed,
   maskEmail,
   maskIdentifier,
   maskWorkspacePath,
@@ -27,7 +34,9 @@ const SYNC_CURSOR_COLS = `
 const ACCOUNT_COLS = `
   account_id, source_tool, provider, email_or_label, display_name, auth_type,
   plan_type, monthly_fee_usd, daily_budget_usd, monthly_budget_usd, group_name,
-  is_active, is_user_configured, created_at, updated_at
+  is_active, is_user_configured, detected_plan, detected_tier_source,
+  detected_tier_confidence, fast_tier, quota_5h_remaining_pct, quota_5h_reset_at,
+  quota_7d_remaining_pct, quota_7d_reset_at, metadata_json, created_at, updated_at
 `;
 
 const MODEL_COLS = `
@@ -40,14 +49,18 @@ const MODEL_COLS = `
 const SESSION_COLS = `
   session_id, source_tool, account_id, title, workspace, parent_session_id,
   agent_name, group_id, primary_model_id, context_window, latest_context_tokens,
-  peak_context_tokens, total_requests, total_input_tokens, total_output_tokens,
+  peak_context_tokens, instructions_tokens, compaction_count, last_compaction_at,
+  last_compaction_step, last_compaction_summary_tokens, compacted_since_last_response,
+  observed_compaction_peak, effort, detected_plan, metadata_json,
+  total_requests, total_input_tokens, total_output_tokens,
   total_cache_read_tokens, total_cache_write_tokens, total_reasoning_tokens,
   total_api_list_cost_usd, total_billed_cost_usd, total_cache_savings_usd,
   era, started_at, last_event_at, run_status, not_fully_idle, killed, nesting_depth
 `;
 
 const REQUEST_COLS = `
-  id, dedup_key, created_at, completed_at, era, source_tool, account_id,
+  id, dedup_key, dedup_sig, merged_into_id, is_probe, speed_confidence,
+  created_at, completed_at, era, source_tool, account_id,
   account_email, session_id, step_index, parent_session_id, agent_name, group_id,
   title, workspace, endpoint_mode, endpoint, combo_name, model_raw, raw_model,
   model_id, provider, effort, plan_type, input_tokens, uncached_input_tokens,
@@ -61,6 +74,33 @@ const REQUEST_COLS = `
   prompt_cache_retention, safety_identifier, response_id, system_fingerprint,
   has_signature, authenticity_score, verdict, status, status_code, meta_json
 `;
+
+const SPEED_CONFIDENCE_SET = new Set(SPEED_CONFIDENCES);
+const PROBE_MODELS_SET = new Set(['connection-test', 'model-sync', 'health-check', 'healthcheck']);
+const DEFAULT_ALERTS = Object.freeze({
+  enabled: true,
+  compaction_warn: true,
+  compaction_crit: true,
+  daily_budget_usd: 0,
+  quota_low_pct: 15,
+});
+const DEFAULT_HUD_PREFS = Object.freeze({
+  always_on_top: true,
+  opacity: 0.94,
+  compact: false,
+  show_speed: true,
+  show_eta: true,
+});
+const DEFAULT_AGY_COMPACT_HOOK = Object.freeze({
+  mode: 'off',
+  cooldown_minutes: 10,
+  skip_subagents: true,
+});
+const AGY_COMPACT_HOOK_MODES = new Set(['off', 'notify', 'gate', 'auto_inject']);
+const COMPACT_PATTERN_RE = /^[a-z0-9._:*/-]+$/i;
+const ROLLING_WINDOW_HOURS = 5;
+const ROLLING_WINDOW_MS = ROLLING_WINDOW_HOURS * 60 * 60 * 1000;
+const ROLLING_WINDOW_MINUTES = ROLLING_WINDOW_HOURS * 60;
 
 const FORENSIC_COLS = `
   id, capture_id, created_at, source_tool, endpoint_mode, base_url,
@@ -158,6 +198,267 @@ export function setMeta(db, key, value) {
 
 export const setSetting = setMeta;
 
+function safeJsonParse(raw, fallback) {
+  if (!raw || typeof raw !== 'string') return fallback;
+  try {
+    return JSON.parse(raw);
+  } catch (err) {
+    debugLog('safeJsonParse', err);
+    return fallback;
+  }
+}
+
+function sanitizePlainObject(obj) {
+  const out = Object.create(null);
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return out;
+  for (const [k, v] of Object.entries(obj)) {
+    if (!isSafeObjectKey(k) || k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+    out[k] = v;
+  }
+  return out;
+}
+
+function sanitizeWindowOverrides(raw) {
+  const clean = Object.create(null);
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return clean;
+  for (const [k, v] of Object.entries(raw)) {
+    if (!isSafeObjectKey(k) || k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+    const key = String(k).trim();
+    const num = Math.round(Number(v));
+    if (key && Number.isFinite(num) && num >= 1024 && num <= 100_000_000) {
+      clean[key] = num;
+    }
+  }
+  return clean;
+}
+
+function sanitizeCustomPaths(raw) {
+  const clean = Object.create(null);
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return clean;
+  for (const [k, v] of Object.entries(raw)) {
+    if (!isSafeObjectKey(k) || k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+    const key = String(k).trim();
+    if (!key) continue;
+    if (typeof v === 'string' && v.trim()) {
+      clean[key] = v.trim();
+    } else if (Array.isArray(v)) {
+      const arr = v.filter((x) => typeof x === 'string' && x.trim()).map((x) => x.trim());
+      if (arr.length) clean[key] = arr;
+    }
+  }
+  return clean;
+}
+
+function sanitizeCompactTargets(raw) {
+  const clean = Object.create(null);
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return clean;
+  for (const [k, v] of Object.entries(raw)) {
+    if (!isSafeObjectKey(k) || k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+    const key = String(k).trim().toLowerCase();
+    if (!key || key.length > 120 || !COMPACT_PATTERN_RE.test(key)) continue;
+    const num = Math.round(Number(v));
+    if (Number.isFinite(num) && num >= 1024 && num <= 100_000_000) {
+      clean[key] = num;
+    }
+  }
+  return clean;
+}
+
+function sanitizeAgyCompactHook(raw, fallback = DEFAULT_AGY_COMPACT_HOOK) {
+  const base = fallback || DEFAULT_AGY_COMPACT_HOOK;
+  const baseSkip = base.skip_subagents !== undefined ? Boolean(base.skip_subagents) : true;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { mode: base.mode, cooldown_minutes: base.cooldown_minutes, skip_subagents: baseSkip };
+  }
+  const clean = sanitizePlainObject(raw);
+  const rawMode = clean.mode !== undefined ? String(clean.mode).trim().toLowerCase() : base.mode;
+  const mode = AGY_COMPACT_HOOK_MODES.has(rawMode) ? rawMode : base.mode;
+  const rawCooldown =
+    clean.cooldown_minutes !== undefined ? Math.round(Number(clean.cooldown_minutes)) : base.cooldown_minutes;
+  const cooldownMinutes = Number.isFinite(rawCooldown)
+    ? Math.min(1440, Math.max(1, rawCooldown))
+    : DEFAULT_AGY_COMPACT_HOOK.cooldown_minutes;
+  const skipSubagents =
+    clean.skip_subagents !== undefined ? Boolean(clean.skip_subagents) : baseSkip;
+  return { mode, cooldown_minutes: cooldownMinutes, skip_subagents: skipSubagents };
+}
+
+function writeCompactPolicyFile(db, compactTargets, agyCompactHook, explicitDir) {
+  let targetDir = explicitDir ? path.resolve(explicitDir) : null;
+  if (!targetDir) {
+    try {
+      const list = db.prepare('PRAGMA database_list').all();
+      const mainFile = list.find((r) => r.name === 'main')?.file || '';
+      if (!mainFile) return false; // skip disk write for :memory: databases
+      const resolvedMain = path.resolve(mainFile);
+      targetDir = resolvedMain === path.resolve(DB_PATH) ? DATA_DIR : path.dirname(resolvedMain);
+    } catch (err) {
+      debugLog('writeCompactPolicyFile.pragma', err);
+      return false;
+    }
+  }
+  try {
+    fs.mkdirSync(targetDir, { recursive: true });
+    const realDir = fs.realpathSync(targetDir);
+    const outPath = path.resolve(realDir, 'compact-policy.json');
+    if (!outPath.startsWith(realDir + path.sep)) return false;
+    const tmpPath = `${outPath}.tmp-${process.pid}-${Date.now()}`;
+    const payload = JSON.stringify(
+      {
+        version: 1,
+        updated_at: new Date().toISOString(),
+        compact_targets: { ...compactTargets },
+        agy_compact_hook: { ...agyCompactHook },
+      },
+      null,
+      2
+    );
+    fs.writeFileSync(tmpPath, `${payload}\n`, 'utf8');
+    const retryWait = new Int32Array(new SharedArrayBuffer(4));
+    let written = false;
+    let renamed = false;
+    try {
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        try {
+          fs.renameSync(tmpPath, outPath);
+          renamed = true;
+          written = true;
+          break;
+        } catch (renameErr) {
+          const code = renameErr?.code;
+          const isWinLock = code === 'EPERM' || code === 'EBUSY' || code === 'EACCES';
+          if (isWinLock && attempt < 2) {
+            Atomics.wait(retryWait, 0, 0, 15 * (attempt + 1));
+            continue;
+          }
+          if (isWinLock) {
+            fs.copyFileSync(tmpPath, outPath);
+            written = true;
+            break;
+          }
+          throw renameErr;
+        }
+      }
+    } finally {
+      if (!renamed) {
+        try {
+          if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+        } catch (unlinkErr) {
+          debugLog('writeCompactPolicyFile.cleanup', unlinkErr);
+        }
+      }
+    }
+    return written;
+  } catch (err) {
+    debugLog('writeCompactPolicyFile', err);
+    return false;
+  }
+}
+
+/**
+ * Resolve auto-compact token target using deterministic precedence:
+ *   1. Exact `source:model`
+ *   2. Longest wildcard prefix `source:<prefix>*`
+ *   3. Source wildcard `source:*`
+ *   (For `antigravity-ide`/`antigravity-cli`, also falls back to `antigravity:` rules)
+ *   4. Exact `model`
+ *   5. Longest model wildcard `<prefix>*`
+ *   6. Global `*`
+ * @param {string} sourceTool
+ * @param {string} modelId
+ * @param {Record<string, number>} compactTargets
+ * @returns {{ tokens: number | null, rule: string | null }}
+ */
+export function resolveCompactTarget(sourceTool, modelId, compactTargets) {
+  if (!compactTargets || typeof compactTargets !== 'object') {
+    return { tokens: null, rule: null };
+  }
+  const entries = Object.entries(compactTargets).filter(
+    ([k, v]) => isSafeObjectKey(k) && typeof v === 'number' && Number.isFinite(v) && v > 0
+  );
+  if (entries.length === 0) return { tokens: null, rule: null };
+
+  const map = new Map(entries.map(([k, v]) => [k.toLowerCase(), Math.round(v)]));
+  const src = String(sourceTool || '').trim().toLowerCase();
+  const rawModel = String(modelId || '').trim().toLowerCase();
+  const normModel = rawModel === '*' ? '*' : normalizeModelId(rawModel || 'unknown');
+  const sourcesToTry =
+    src && src !== 'antigravity' && src.startsWith('antigravity-') ? [src, 'antigravity'] : src ? [src] : [];
+
+  for (const s of sourcesToTry) {
+    if (normModel && normModel !== 'unknown' && normModel !== '*') {
+      const exactKey = `${s}:${normModel}`;
+      if (map.has(exactKey)) return { tokens: map.get(exactKey), rule: exactKey };
+
+      let bestRule = null;
+      let bestLen = -1;
+      const srcPfx = `${s}:`;
+      for (const [pattern] of map) {
+        if (!pattern.startsWith(srcPfx) || !pattern.endsWith('*') || pattern === `${s}:*`) continue;
+        const modelPrefix = pattern.slice(srcPfx.length, -1);
+        if (modelPrefix && normModel.startsWith(modelPrefix)) {
+          if (modelPrefix.length > bestLen || (modelPrefix.length === bestLen && pattern < bestRule)) {
+            bestRule = pattern;
+            bestLen = modelPrefix.length;
+          }
+        }
+      }
+      if (bestRule) return { tokens: map.get(bestRule), rule: bestRule };
+    }
+
+    const wildSrc = `${s}:*`;
+    if (map.has(wildSrc)) return { tokens: map.get(wildSrc), rule: wildSrc };
+  }
+
+  if (normModel && normModel !== 'unknown' && normModel !== '*') {
+    if (map.has(normModel)) return { tokens: map.get(normModel), rule: normModel };
+    let bestModelRule = null;
+    let bestModelLen = -1;
+    for (const [pattern] of map) {
+      if (pattern.includes(':') || !pattern.endsWith('*') || pattern === '*') continue;
+      const prefix = pattern.slice(0, -1);
+      if (prefix && normModel.startsWith(prefix)) {
+        if (prefix.length > bestModelLen || (prefix.length === bestModelLen && pattern < bestModelRule)) {
+          bestModelRule = pattern;
+          bestModelLen = prefix.length;
+        }
+      }
+    }
+    if (bestModelRule) return { tokens: map.get(bestModelRule), rule: bestModelRule };
+  }
+
+  if (map.has('*')) return { tokens: map.get('*'), rule: '*' };
+  return { tokens: null, rule: null };
+}
+
+function sanitizeStringArray(raw) {
+  if (!Array.isArray(raw)) return [];
+  return [...new Set(raw.filter((s) => typeof s === 'string' && s.trim()).map((s) => s.trim()))];
+}
+
+function normalizeSpeedConfidence(raw, fallback = 'unknown') {
+  if (!raw || typeof raw !== 'string') return fallback;
+  const s = raw.trim().toLowerCase();
+  return SPEED_CONFIDENCE_SET.has(s) ? s : fallback;
+}
+
+function detectEventIsProbe(ev, normModelId, rawModel, totalTokens) {
+  if (ev.is_probe !== undefined && ev.is_probe !== null) {
+    return parseBoolFlag(ev.is_probe, false) ? 1 : 0;
+  }
+  const src = String(ev.source_tool || '');
+  if (src === 'active-prober' || src === 'cli-probe') return 1;
+  const ep = String(ev.endpoint || '').toLowerCase();
+  if (ep.includes('/api/providers/') || ep.includes('count_tokens') || ep.endsWith('/health')) {
+    return 1;
+  }
+  if (PROBE_MODELS_SET.has(String(normModelId || '').toLowerCase()) || PROBE_MODELS_SET.has(String(rawModel || '').toLowerCase())) {
+    return 1;
+  }
+  if (src === 'omniroute' && totalTokens === 0) return 1;
+  return 0;
+}
+
 /**
  * Get global settings from `meta`.
  * @param {import('node:sqlite').DatabaseSync} db
@@ -165,30 +466,103 @@ export const setSetting = setMeta;
 export function getSettings(db) {
   const milestoneAt = getMeta(db, 'milestone_at', new Date().toISOString());
   const fxUsdTry = getUsdTry(db);
-  const privacyRaw = getMeta(db, 'privacy_mask', '1');
-  const privacyMask = parseBoolFlag(privacyRaw, true);
+  const privacyMask = parseBoolFlag(getMeta(db, 'privacy_mask', '1'), true);
+  const collectionPaused = parseBoolFlag(getMeta(db, 'collection_paused', '0'), false);
+  const disabledSources = sanitizeStringArray(safeJsonParse(getMeta(db, 'disabled_sources', '[]'), []));
+  const pollRaw = Math.round(Number(getMeta(db, 'poll_interval_ms', '6000')) || 6000);
+  const pollIntervalMs = Math.min(300_000, Math.max(2000, pollRaw));
+  const contextWindowOverrides = sanitizeWindowOverrides(
+    safeJsonParse(getMeta(db, 'context_window_overrides', '{}'), {})
+  );
+  const compactTargets = sanitizeCompactTargets(
+    safeJsonParse(getMeta(db, 'compact_targets', '{}'), {})
+  );
+  const agyCompactHook = sanitizeAgyCompactHook(
+    safeJsonParse(getMeta(db, 'agy_compact_hook', '{}'), {}),
+    DEFAULT_AGY_COMPACT_HOOK
+  );
+  const warnRaw = Math.round(Number(getMeta(db, 'compaction_warn_pct', '65')) || 65);
+  const compactionWarnPct = Math.min(95, Math.max(10, warnRaw));
+  const critRaw = Math.round(Number(getMeta(db, 'compaction_crit_pct', '80')) || 80);
+  const compactionCritPct = Math.min(99, Math.max(compactionWarnPct + 1, critRaw));
+  const hideProbes = parseBoolFlag(getMeta(db, 'hide_probes', '1'), true);
+  const mergeProxyHops = parseBoolFlag(getMeta(db, 'merge_proxy_hops', '1'), true);
+  const rawCurrency = String(getMeta(db, 'currency', 'USD') || 'USD').toUpperCase();
+  const currency = ['USD', 'TRY', 'BOTH'].includes(rawCurrency) ? rawCurrency : 'USD';
+  const parsedAlerts = sanitizePlainObject(safeJsonParse(getMeta(db, 'alerts', '{}'), {}));
+  const alerts = {
+    enabled: parsedAlerts.enabled !== undefined ? Boolean(parsedAlerts.enabled) : DEFAULT_ALERTS.enabled,
+    compaction_warn:
+      parsedAlerts.compaction_warn !== undefined
+        ? Boolean(parsedAlerts.compaction_warn)
+        : DEFAULT_ALERTS.compaction_warn,
+    compaction_crit:
+      parsedAlerts.compaction_crit !== undefined
+        ? Boolean(parsedAlerts.compaction_crit)
+        : DEFAULT_ALERTS.compaction_crit,
+    daily_budget_usd: Math.max(0, Number(parsedAlerts.daily_budget_usd ?? DEFAULT_ALERTS.daily_budget_usd) || 0),
+    quota_low_pct: Math.min(
+      100,
+      Math.max(1, Number(parsedAlerts.quota_low_pct ?? DEFAULT_ALERTS.quota_low_pct) || 15)
+    ),
+  };
+  const parsedHud = sanitizePlainObject(safeJsonParse(getMeta(db, 'hud_prefs', '{}'), {}));
+  const hudOpacity = Number(parsedHud.opacity ?? DEFAULT_HUD_PREFS.opacity);
+  const hudPrefs = {
+    always_on_top:
+      parsedHud.always_on_top !== undefined ? Boolean(parsedHud.always_on_top) : DEFAULT_HUD_PREFS.always_on_top,
+    opacity: Number.isFinite(hudOpacity) ? Math.min(1, Math.max(0.3, roundNum(hudOpacity, 2))) : 0.94,
+    compact: parsedHud.compact !== undefined ? Boolean(parsedHud.compact) : DEFAULT_HUD_PREFS.compact,
+    show_speed: parsedHud.show_speed !== undefined ? Boolean(parsedHud.show_speed) : DEFAULT_HUD_PREFS.show_speed,
+    show_eta: parsedHud.show_eta !== undefined ? Boolean(parsedHud.show_eta) : DEFAULT_HUD_PREFS.show_eta,
+  };
+  const customPaths = sanitizeCustomPaths(safeJsonParse(getMeta(db, 'custom_paths', '{}'), {}));
+  const recentRaw = Math.round(Number(getMeta(db, 'recent_limit', '6')) || 6);
+  const recentLimit = Math.min(50, Math.max(1, recentRaw));
+  const useRustScanner = parseBoolFlag(getMeta(db, 'use_rust_scanner', '0'), false);
   const modelsSyncedAt = getMeta(db, 'models_synced_at', null);
   const fxUpdatedAt = getMeta(db, 'fx_updated_at', null);
 
   return {
     milestone_at: milestoneAt,
     milestoneAt,
-    fx_usd_try: fxUsdTry,
-    fxUsdTry,
+    collection_paused: collectionPaused,
+    disabled_sources: disabledSources,
+    poll_interval_ms: pollIntervalMs,
+    context_window_overrides: contextWindowOverrides,
+    compact_targets: compactTargets,
+    agy_compact_hook: agyCompactHook,
+    compaction_warn_pct: compactionWarnPct,
+    compaction_crit_pct: compactionCritPct,
+    hide_probes: hideProbes,
+    merge_proxy_hops: mergeProxyHops,
     privacy_mask: privacyMask,
     privacyMask,
+    currency,
+    fx_usd_try: fxUsdTry,
+    fxUsdTry,
+    alerts,
+    hud_prefs: hudPrefs,
+    custom_paths: customPaths,
+    recent_limit: recentLimit,
+    use_rust_scanner: useRustScanner,
     models_synced_at: modelsSyncedAt,
     fx_updated_at: fxUpdatedAt,
   };
 }
 
 /**
- * Update global settings (`fx_usd_try`, `privacy_mask`, `milestone_at`).
+ * Update persistent global settings in `meta`.
  * When `milestone_at` is updated, recalculates `era` across `requests` and `sessions`.
  * @param {import('node:sqlite').DatabaseSync} db
  * @param {object} patch
  */
 export function updateSettings(db, patch = {}) {
+  if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
+    return getSettings(db);
+  }
+  const current = getSettings(db);
+
   if (patch.fx_usd_try !== undefined || patch.fxUsdTry !== undefined) {
     const fx = Number(patch.fx_usd_try ?? patch.fxUsdTry);
     if (Number.isFinite(fx) && fx > 0) {
@@ -203,21 +577,157 @@ export function updateSettings(db, patch = {}) {
     setMeta(db, 'v02_privacy_default', '1');
   }
 
+  if (patch.collection_paused !== undefined || patch.collectionPaused !== undefined) {
+    const paused = parseBoolFlag(patch.collection_paused ?? patch.collectionPaused, false);
+    setMeta(db, 'collection_paused', paused ? '1' : '0');
+  }
+
+  if (patch.disabled_sources !== undefined || patch.disabledSources !== undefined) {
+    const list = sanitizeStringArray(patch.disabled_sources ?? patch.disabledSources);
+    setMeta(db, 'disabled_sources', JSON.stringify(list));
+  }
+
+  if (patch.poll_interval_ms !== undefined || patch.pollIntervalMs !== undefined) {
+    const ms = Math.round(Number(patch.poll_interval_ms ?? patch.pollIntervalMs));
+    if (Number.isFinite(ms)) {
+      setMeta(db, 'poll_interval_ms', String(Math.min(300_000, Math.max(2000, ms))));
+    }
+  }
+
+  if (patch.context_window_overrides !== undefined || patch.contextWindowOverrides !== undefined) {
+    const clean = sanitizeWindowOverrides(patch.context_window_overrides ?? patch.contextWindowOverrides);
+    setMeta(db, 'context_window_overrides', JSON.stringify(clean));
+  }
+
+  let compactPolicyChanged = false;
+  if (patch.compact_targets !== undefined || patch.compactTargets !== undefined) {
+    const clean = sanitizeCompactTargets(patch.compact_targets ?? patch.compactTargets);
+    setMeta(db, 'compact_targets', JSON.stringify(clean));
+    compactPolicyChanged = true;
+  }
+
+  if (patch.agy_compact_hook !== undefined || patch.agyCompactHook !== undefined) {
+    const clean = sanitizeAgyCompactHook(
+      patch.agy_compact_hook ?? patch.agyCompactHook,
+      current.agy_compact_hook
+    );
+    setMeta(db, 'agy_compact_hook', JSON.stringify(clean));
+    compactPolicyChanged = true;
+  }
+
+  let nextWarn = current.compaction_warn_pct;
+  if (patch.compaction_warn_pct !== undefined || patch.compactionWarnPct !== undefined) {
+    const w = Math.round(Number(patch.compaction_warn_pct ?? patch.compactionWarnPct));
+    if (Number.isFinite(w)) {
+      nextWarn = Math.min(95, Math.max(10, w));
+      setMeta(db, 'compaction_warn_pct', String(nextWarn));
+    }
+  }
+
+  if (patch.compaction_crit_pct !== undefined || patch.compactionCritPct !== undefined) {
+    const c = Math.round(Number(patch.compaction_crit_pct ?? patch.compactionCritPct));
+    if (Number.isFinite(c)) {
+      const nextCrit = Math.min(99, Math.max(nextWarn + 1, c));
+      setMeta(db, 'compaction_crit_pct', String(nextCrit));
+    }
+  } else if (current.compaction_crit_pct <= nextWarn) {
+    setMeta(db, 'compaction_crit_pct', String(Math.min(99, nextWarn + 1)));
+  }
+
+  if (patch.hide_probes !== undefined || patch.hideProbes !== undefined) {
+    const hp = parseBoolFlag(patch.hide_probes ?? patch.hideProbes, true);
+    setMeta(db, 'hide_probes', hp ? '1' : '0');
+  }
+
+  if (patch.merge_proxy_hops !== undefined || patch.mergeProxyHops !== undefined) {
+    const mph = parseBoolFlag(patch.merge_proxy_hops ?? patch.mergeProxyHops, true);
+    setMeta(db, 'merge_proxy_hops', mph ? '1' : '0');
+  }
+
+  if (patch.currency !== undefined) {
+    const cur = String(patch.currency || '').trim().toUpperCase();
+    if (['USD', 'TRY', 'BOTH'].includes(cur)) {
+      setMeta(db, 'currency', cur);
+    }
+  }
+
+  if (patch.alerts !== undefined && patch.alerts && typeof patch.alerts === 'object') {
+    const clean = sanitizePlainObject(patch.alerts);
+    const merged = {
+      ...current.alerts,
+      ...(clean.enabled !== undefined ? { enabled: Boolean(clean.enabled) } : {}),
+      ...(clean.compaction_warn !== undefined ? { compaction_warn: Boolean(clean.compaction_warn) } : {}),
+      ...(clean.compaction_crit !== undefined ? { compaction_crit: Boolean(clean.compaction_crit) } : {}),
+      ...(clean.daily_budget_usd !== undefined
+        ? { daily_budget_usd: Math.max(0, Number(clean.daily_budget_usd) || 0) }
+        : {}),
+      ...(clean.quota_low_pct !== undefined
+        ? { quota_low_pct: Math.min(100, Math.max(1, Number(clean.quota_low_pct) || 15)) }
+        : {}),
+    };
+    setMeta(db, 'alerts', JSON.stringify(merged));
+  }
+
+  if (patch.hud_prefs !== undefined || patch.hudPrefs !== undefined) {
+    const rawHud = patch.hud_prefs ?? patch.hudPrefs;
+    if (rawHud && typeof rawHud === 'object') {
+      const clean = sanitizePlainObject(rawHud);
+      const op = clean.opacity !== undefined ? Number(clean.opacity) : current.hud_prefs.opacity;
+      const merged = {
+        ...current.hud_prefs,
+        ...(clean.always_on_top !== undefined ? { always_on_top: Boolean(clean.always_on_top) } : {}),
+        ...(Number.isFinite(op) ? { opacity: Math.min(1, Math.max(0.3, roundNum(op, 2))) } : {}),
+        ...(clean.compact !== undefined ? { compact: Boolean(clean.compact) } : {}),
+        ...(clean.show_speed !== undefined ? { show_speed: Boolean(clean.show_speed) } : {}),
+        ...(clean.show_eta !== undefined ? { show_eta: Boolean(clean.show_eta) } : {}),
+      };
+      setMeta(db, 'hud_prefs', JSON.stringify(merged));
+    }
+  }
+
+  if (patch.custom_paths !== undefined || patch.customPaths !== undefined) {
+    const clean = sanitizeCustomPaths(patch.custom_paths ?? patch.customPaths);
+    setMeta(db, 'custom_paths', JSON.stringify(clean));
+  }
+
+  if (patch.recent_limit !== undefined || patch.recentLimit !== undefined) {
+    const rl = Math.round(Number(patch.recent_limit ?? patch.recentLimit));
+    if (Number.isFinite(rl)) {
+      setMeta(db, 'recent_limit', String(Math.min(50, Math.max(1, rl))));
+    }
+  }
+
+  if (patch.use_rust_scanner !== undefined || patch.useRustScanner !== undefined) {
+    const ur = parseBoolFlag(patch.use_rust_scanner ?? patch.useRustScanner, false);
+    setMeta(db, 'use_rust_scanner', ur ? '1' : '0');
+  }
+
   if (patch.milestone_at !== undefined || patch.milestoneAt !== undefined) {
     const rawMs = patch.milestone_at ?? patch.milestoneAt;
     const msIso = rawMs === 'now' || !rawMs ? new Date().toISOString() : String(rawMs).trim();
-    setMeta(db, 'milestone_at', msIso);
-    db.prepare(`
-      UPDATE requests
-      SET era = CASE WHEN created_at >= ? THEN 'live' ELSE 'pre_milestone' END
-    `).run(msIso);
-    db.prepare(`
-      UPDATE sessions
-      SET era = CASE WHEN last_event_at >= ? THEN 'live' ELSE 'pre_milestone' END
-    `).run(msIso);
+    db.exec('BEGIN');
+    try {
+      setMeta(db, 'milestone_at', msIso);
+      db.prepare(`
+        UPDATE requests
+        SET era = CASE WHEN created_at >= ? THEN 'live' ELSE 'pre_milestone' END
+      `).run(msIso);
+      db.prepare(`
+        UPDATE sessions
+        SET era = CASE WHEN last_event_at >= ? THEN 'live' ELSE 'pre_milestone' END
+      `).run(msIso);
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
   }
 
-  return getSettings(db);
+  const updated = getSettings(db);
+  if (compactPolicyChanged) {
+    writeCompactPolicyFile(db, updated.compact_targets, updated.agy_compact_hook);
+  }
+  return updated;
 }
 
 /**
@@ -333,6 +843,13 @@ export function upsertAccount(db, account = {}) {
   const monthlyFee =
     account.monthly_fee_usd !== undefined ? Number(account.monthly_fee_usd) : 0.0;
 
+  const metadataJson =
+    typeof account.metadata_json === 'string'
+      ? account.metadata_json
+      : account.metadata_json && typeof account.metadata_json === 'object'
+      ? JSON.stringify(sanitizePlainObject(account.metadata_json))
+      : null;
+
   db.prepare(`
     INSERT INTO accounts (
       account_id,
@@ -347,14 +864,32 @@ export function upsertAccount(db, account = {}) {
       monthly_budget_usd,
       group_name,
       is_active,
+      detected_plan,
+      detected_tier_source,
+      detected_tier_confidence,
+      fast_tier,
+      quota_5h_remaining_pct,
+      quota_5h_reset_at,
+      quota_7d_remaining_pct,
+      quota_7d_reset_at,
+      metadata_json,
       created_at,
       updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(account_id) DO UPDATE SET
       source_tool = CASE WHEN accounts.source_tool = '' THEN excluded.source_tool ELSE accounts.source_tool END,
       provider = CASE WHEN accounts.provider = '' OR accounts.provider = 'unknown' THEN excluded.provider ELSE accounts.provider END,
       email_or_label = CASE WHEN accounts.email_or_label = '' THEN excluded.email_or_label ELSE accounts.email_or_label END,
       display_name = CASE WHEN accounts.display_name = '' THEN excluded.display_name ELSE accounts.display_name END,
+      detected_plan = CASE WHEN excluded.detected_plan != '' THEN excluded.detected_plan ELSE accounts.detected_plan END,
+      detected_tier_source = CASE WHEN excluded.detected_tier_source != '' THEN excluded.detected_tier_source ELSE accounts.detected_tier_source END,
+      detected_tier_confidence = CASE WHEN excluded.detected_tier_confidence != '' THEN excluded.detected_tier_confidence ELSE accounts.detected_tier_confidence END,
+      fast_tier = CASE WHEN excluded.fast_tier != 0 THEN excluded.fast_tier ELSE accounts.fast_tier END,
+      quota_5h_remaining_pct = COALESCE(excluded.quota_5h_remaining_pct, accounts.quota_5h_remaining_pct),
+      quota_5h_reset_at = COALESCE(excluded.quota_5h_reset_at, accounts.quota_5h_reset_at),
+      quota_7d_remaining_pct = COALESCE(excluded.quota_7d_remaining_pct, accounts.quota_7d_remaining_pct),
+      quota_7d_reset_at = COALESCE(excluded.quota_7d_reset_at, accounts.quota_7d_reset_at),
+      metadata_json = COALESCE(excluded.metadata_json, accounts.metadata_json),
       updated_at = excluded.updated_at
   `).run(
     accountId,
@@ -369,6 +904,15 @@ export function upsertAccount(db, account = {}) {
     Number(account.monthly_budget_usd ?? 0),
     String(account.group_name || account.group || ''),
     account.is_active !== undefined ? (account.is_active ? 1 : 0) : 1,
+    String(account.detected_plan || '').trim(),
+    String(account.detected_tier_source || '').trim(),
+    String(account.detected_tier_confidence || '').trim(),
+    account.fast_tier ? 1 : 0,
+    toNullableNum(account.quota_5h_remaining_pct),
+    account.quota_5h_reset_at ? String(account.quota_5h_reset_at) : null,
+    toNullableNum(account.quota_7d_remaining_pct),
+    account.quota_7d_reset_at ? String(account.quota_7d_reset_at) : null,
+    metadataJson,
     now,
     now
   );
@@ -376,6 +920,97 @@ export function upsertAccount(db, account = {}) {
   return db
     .prepare(`SELECT ${ACCOUNT_COLS} FROM accounts WHERE account_id = ? LIMIT 1`)
     .get(accountId);
+}
+
+/**
+ * Batch-upsert passive account plan/tier/quota intelligence inside a transaction.
+ * Never overwrites user-configured `plan_type` or `monthly_fee_usd` (`is_user_configured = 1`).
+ * @param {import('node:sqlite').DatabaseSync} db
+ * @param {Array<object>|object} items
+ */
+export function upsertAccountIntel(db, items = []) {
+  const list = Array.isArray(items) ? items : items && typeof items === 'object' ? [items] : [];
+  if (list.length === 0) return { updated: 0, total: 0 };
+
+  const now = new Date().toISOString();
+  const stmt = db.prepare(`
+    INSERT INTO accounts (
+      account_id, source_tool, provider, email_or_label, display_name,
+      auth_type, plan_type, monthly_fee_usd,
+      detected_plan, detected_tier_source, detected_tier_confidence, fast_tier,
+      quota_5h_remaining_pct, quota_5h_reset_at, quota_7d_remaining_pct, quota_7d_reset_at,
+      metadata_json, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(account_id) DO UPDATE SET
+      source_tool = CASE WHEN accounts.source_tool = '' THEN excluded.source_tool ELSE accounts.source_tool END,
+      provider = CASE WHEN accounts.provider = '' OR accounts.provider = 'unknown' THEN excluded.provider ELSE accounts.provider END,
+      display_name = CASE WHEN accounts.is_user_configured = 0 AND accounts.display_name = '' AND excluded.display_name != '' THEN excluded.display_name ELSE accounts.display_name END,
+      detected_plan = CASE WHEN excluded.detected_plan != '' THEN excluded.detected_plan ELSE accounts.detected_plan END,
+      detected_tier_source = CASE WHEN excluded.detected_tier_source != '' THEN excluded.detected_tier_source ELSE accounts.detected_tier_source END,
+      detected_tier_confidence = CASE WHEN excluded.detected_tier_confidence != '' THEN excluded.detected_tier_confidence ELSE accounts.detected_tier_confidence END,
+      fast_tier = CASE WHEN ? IS NOT NULL THEN ? ELSE accounts.fast_tier END,
+      quota_5h_remaining_pct = COALESCE(excluded.quota_5h_remaining_pct, accounts.quota_5h_remaining_pct),
+      quota_5h_reset_at = COALESCE(excluded.quota_5h_reset_at, accounts.quota_5h_reset_at),
+      quota_7d_remaining_pct = COALESCE(excluded.quota_7d_remaining_pct, accounts.quota_7d_remaining_pct),
+      quota_7d_reset_at = COALESCE(excluded.quota_7d_reset_at, accounts.quota_7d_reset_at),
+      metadata_json = COALESCE(excluded.metadata_json, accounts.metadata_json),
+      updated_at = excluded.updated_at
+  `);
+
+  let updated = 0;
+  db.exec('BEGIN');
+  try {
+    for (const item of list) {
+      if (!item || typeof item !== 'object') continue;
+      const accountId = String(item.account_id || item.id || '').trim();
+      if (!accountId) continue;
+      const sourceTool = String(item.source_tool || 'antigravity').trim();
+      const provider = String(item.provider || 'unknown').trim();
+      const emailOrLabel = String(item.email_or_label || item.email || accountId).trim();
+      const displayName = String(item.display_name || item.name || emailOrLabel).trim();
+      const authType = String(item.auth_type || 'oauth').trim();
+      const planType = inferDefaultPlanType(sourceTool, authType, item.plan_type);
+      const monthlyFee = item.monthly_fee_usd !== undefined ? Number(item.monthly_fee_usd) || 0 : 0;
+      const hasFastTier = item.fast_tier !== undefined && item.fast_tier !== null;
+      const fastTierVal = hasFastTier ? (item.fast_tier ? 1 : 0) : null;
+      const metaJson =
+        typeof item.metadata_json === 'string'
+          ? item.metadata_json
+          : item.metadata_json && typeof item.metadata_json === 'object'
+          ? JSON.stringify(sanitizePlainObject(item.metadata_json))
+          : null;
+      const res = stmt.run(
+        accountId,
+        sourceTool,
+        provider,
+        emailOrLabel,
+        displayName,
+        authType,
+        planType,
+        monthlyFee,
+        String(item.detected_plan || '').trim(),
+        String(item.detected_tier_source || '').trim(),
+        String(item.detected_tier_confidence || '').trim(),
+        fastTierVal ?? 0,
+        toNullableNum(item.quota_5h_remaining_pct),
+        item.quota_5h_reset_at ? String(item.quota_5h_reset_at) : null,
+        toNullableNum(item.quota_7d_remaining_pct),
+        item.quota_7d_reset_at ? String(item.quota_7d_reset_at) : null,
+        metaJson,
+        now,
+        now,
+        fastTierVal,
+        fastTierVal
+      );
+      if (res.changes > 0) updated += 1;
+    }
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+
+  return { updated, total: list.length };
 }
 
 const UPSERT_QUOTA_SQL = `
@@ -618,6 +1253,10 @@ export function insertRequestBatch(db, events = []) {
   const insertReqStmt = db.prepare(`
     INSERT OR IGNORE INTO requests (
       dedup_key,
+      dedup_sig,
+      merged_into_id,
+      is_probe,
+      speed_confidence,
       created_at,
       completed_at,
       era,
@@ -689,8 +1328,58 @@ export function insertRequestBatch(db, events = []) {
       ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
       ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
       ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-      ?, ?, ?, ?, ?
+      ?, ?, ?, ?, ?, ?, ?, ?, ?
     )
+  `);
+
+  const selectExistingReqStmt = db.prepare(`
+    SELECT id, session_id, merged_into_id, is_probe,
+           input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
+           reasoning_tokens, api_list_cost_usd, billed_cost_usd, cache_savings_usd
+    FROM requests
+    WHERE dedup_key = ?
+    LIMIT 1
+  `);
+
+  const updateFinalizedUsageStmt = db.prepare(`
+    UPDATE requests
+    SET input_tokens = ?,
+        uncached_input_tokens = ?,
+        output_tokens = ?,
+        cache_read_tokens = ?,
+        cache_write_tokens = ?,
+        reasoning_tokens = ?,
+        instructions_tokens = MAX(instructions_tokens, ?),
+        context_tokens = MAX(context_tokens, ?),
+        context_utilization = MAX(context_utilization, ?),
+        token_cost_usd = ?,
+        api_list_cost_usd = ?,
+        billed_cost_usd = ?,
+        cache_savings_usd = ?,
+        ttft_ms = COALESCE(?, ttft_ms),
+        tpot_ms = COALESCE(?, tpot_ms),
+        latency_ms = COALESCE(?, latency_ms),
+        tok_per_sec = COALESCE(?, tok_per_sec),
+        speed_confidence = CASE WHEN ? != 'unknown' THEN ? ELSE speed_confidence END,
+        completed_at = COALESCE(?, completed_at),
+        dedup_sig = COALESCE(dedup_sig, ?)
+    WHERE dedup_key = ?
+  `);
+
+  const adjustSessionDeltaStmt = db.prepare(`
+    UPDATE sessions
+    SET total_input_tokens = MAX(0, total_input_tokens + ?),
+        total_output_tokens = MAX(0, total_output_tokens + ?),
+        total_cache_read_tokens = MAX(0, total_cache_read_tokens + ?),
+        total_cache_write_tokens = MAX(0, total_cache_write_tokens + ?),
+        total_reasoning_tokens = MAX(0, total_reasoning_tokens + ?),
+        total_api_list_cost_usd = ROUND(MAX(0, total_api_list_cost_usd + ?), 8),
+        total_billed_cost_usd = ROUND(MAX(0, total_billed_cost_usd + ?), 8),
+        total_cache_savings_usd = ROUND(MAX(0, total_cache_savings_usd + ?), 8),
+        latest_context_tokens = CASE WHEN ? > latest_context_tokens THEN ? ELSE latest_context_tokens END,
+        peak_context_tokens = MAX(peak_context_tokens, ?),
+        instructions_tokens = CASE WHEN ? > 0 THEN ? ELSE instructions_tokens END
+    WHERE session_id = ?
   `);
 
   const enrichReqStmt = db.prepare(`
@@ -701,7 +1390,8 @@ export function insertRequestBatch(db, events = []) {
         workspace = CASE WHEN requests.workspace = '' AND ? != '' THEN ? ELSE requests.workspace END,
         parent_session_id = COALESCE(requests.parent_session_id, ?),
         agent_name = COALESCE(requests.agent_name, ?),
-        group_id = COALESCE(requests.group_id, ?)
+        group_id = COALESCE(requests.group_id, ?),
+        dedup_sig = COALESCE(requests.dedup_sig, ?)
     WHERE dedup_key = ?
   `);
 
@@ -719,6 +1409,15 @@ export function insertRequestBatch(db, events = []) {
       context_window,
       latest_context_tokens,
       peak_context_tokens,
+      instructions_tokens,
+      compaction_count,
+      last_compaction_at,
+      last_compaction_step,
+      last_compaction_summary_tokens,
+      compacted_since_last_response,
+      observed_compaction_peak,
+      effort,
+      detected_plan,
       total_requests,
       total_input_tokens,
       total_output_tokens,
@@ -735,7 +1434,7 @@ export function insertRequestBatch(db, events = []) {
       not_fully_idle,
       killed,
       nesting_depth
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(session_id) DO UPDATE SET
       account_id = CASE WHEN sessions.account_id IN ('unknown', 'legacy_unattributed', '') AND excluded.account_id NOT IN ('unknown', 'legacy_unattributed', '') THEN excluded.account_id ELSE sessions.account_id END,
       title = CASE WHEN excluded.title != '' THEN excluded.title ELSE sessions.title END,
@@ -747,7 +1446,16 @@ export function insertRequestBatch(db, events = []) {
       context_window = MAX(sessions.context_window, excluded.context_window),
       latest_context_tokens = CASE WHEN excluded.last_event_at >= sessions.last_event_at AND excluded.latest_context_tokens > 0 THEN excluded.latest_context_tokens ELSE sessions.latest_context_tokens END,
       peak_context_tokens = MAX(sessions.peak_context_tokens, excluded.peak_context_tokens),
-      total_requests = sessions.total_requests + 1,
+      instructions_tokens = CASE WHEN excluded.last_event_at >= sessions.last_event_at AND excluded.instructions_tokens > 0 THEN excluded.instructions_tokens ELSE sessions.instructions_tokens END,
+      compaction_count = MAX(sessions.compaction_count, excluded.compaction_count),
+      last_compaction_at = COALESCE(excluded.last_compaction_at, sessions.last_compaction_at),
+      last_compaction_step = COALESCE(excluded.last_compaction_step, sessions.last_compaction_step),
+      last_compaction_summary_tokens = CASE WHEN excluded.last_compaction_summary_tokens > 0 THEN excluded.last_compaction_summary_tokens ELSE sessions.last_compaction_summary_tokens END,
+      compacted_since_last_response = CASE WHEN excluded.compacted_since_last_response != 0 THEN 1 ELSE sessions.compacted_since_last_response END,
+      observed_compaction_peak = MAX(sessions.observed_compaction_peak, excluded.observed_compaction_peak),
+      effort = COALESCE(excluded.effort, sessions.effort),
+      detected_plan = CASE WHEN excluded.detected_plan != '' THEN excluded.detected_plan ELSE sessions.detected_plan END,
+      total_requests = sessions.total_requests + excluded.total_requests,
       total_input_tokens = sessions.total_input_tokens + excluded.total_input_tokens,
       total_output_tokens = sessions.total_output_tokens + excluded.total_output_tokens,
       total_cache_read_tokens = sessions.total_cache_read_tokens + excluded.total_cache_read_tokens,
@@ -850,35 +1558,63 @@ export function insertRequestBatch(db, events = []) {
         accountRow
       );
 
-      const ttftMs = ev.ttft_ms != null ? Number(ev.ttft_ms) : null;
-      const ttfrMs = ev.ttfr_ms != null ? Number(ev.ttfr_ms) : null;
-      const ttfaMs = ev.ttfa_ms != null ? Number(ev.ttfa_ms) : null;
+      const ttftMs = toNullableNum(ev.ttft_ms);
+      const ttfrMs = toNullableNum(ev.ttfr_ms);
+      const ttfaMs = toNullableNum(ev.ttfa_ms);
       const latencyMs =
         ev.latency_ms != null
-          ? Number(ev.latency_ms)
+          ? toNullableNum(ev.latency_ms)
           : ev.duration_ms != null
-          ? Number(ev.duration_ms)
+          ? toNullableNum(ev.duration_ms)
           : null;
 
-      let tpotMs = ev.tpot_ms != null ? Number(ev.tpot_ms) : null;
-      let tokPerSec = ev.tok_per_sec != null ? Number(ev.tok_per_sec) : null;
+      // Respect explicit null from collector (intentional speed rejection); never recompute sub-50ms spikes.
+      const callerRejectedSpeed = Object.prototype.hasOwnProperty.call(ev, 'tok_per_sec') && ev.tok_per_sec === null;
+      let tpotMs = toNullableNum(ev.tpot_ms);
+      let tokPerSec = toNullableNum(ev.tok_per_sec);
+      let speedConfidence = normalizeSpeedConfidence(ev.speed_confidence, 'unknown');
       const generatedTokens = ev.reasoning_included_in_output
         ? cost.output_tokens
         : cost.output_tokens + cost.reasoning_tokens;
-      if (latencyMs && latencyMs > 0 && generatedTokens > 0) {
-        const genMs = Math.max(
-          1,
-          ttftMs != null && ttftMs >= 0 && latencyMs > ttftMs
+      const genMs =
+        latencyMs !== null && latencyMs > 0
+          ? ttftMs !== null && ttftMs >= 0 && latencyMs > ttftMs
             ? latencyMs - ttftMs
             : latencyMs
-        );
-        if (tokPerSec === null) {
-          tokPerSec = roundNum((generatedTokens / genMs) * 1000, 2);
-        }
-        if (tpotMs === null) {
-          tpotMs = roundNum(genMs / generatedTokens, 2);
+          : null;
+
+      if (!callerRejectedSpeed && tokPerSec === null && genMs !== null && genMs >= 50 && generatedTokens > 0) {
+        const candidateTps = roundNum((generatedTokens / genMs) * 1000, 2);
+        if (!isWildSpeed(candidateTps, genMs, generatedTokens)) {
+          tokPerSec = candidateTps;
+          if (tpotMs === null) tpotMs = roundNum(genMs / generatedTokens, 2);
+          if (speedConfidence === 'unknown') {
+            speedConfidence = ttftMs !== null ? 'medium' : 'estimated';
+          }
         }
       }
+
+      if (tokPerSec !== null && isWildSpeed(tokPerSec, genMs ?? latencyMs, generatedTokens)) {
+        tokPerSec = null;
+        tpotMs = null;
+        speedConfidence = 'unknown';
+      } else if (tokPerSec !== null && speedConfidence === 'unknown') {
+        speedConfidence = ttftMs !== null ? 'high' : 'medium';
+      }
+
+      const eventTotalTokens =
+        cost.input_tokens +
+        cost.output_tokens +
+        cost.cache_read_tokens +
+        cost.cache_write_tokens +
+        cost.reasoning_tokens;
+      const isProbe = detectEventIsProbe(ev, cost.model_id, rawModel, eventTotalTokens);
+      const dedupSig = ev.dedup_sig ? String(ev.dedup_sig).trim() : null;
+      const mergedIntoId =
+        ev.merged_into_id !== undefined && ev.merged_into_id !== null && Number.isInteger(Number(ev.merged_into_id))
+          ? Number(ev.merged_into_id)
+          : null;
+      const instructionsTokens = Math.max(0, Math.round(Number(ev.instructions_tokens ?? 0) || 0));
 
       const title = String(ev.title || '').trim();
       const workspace = String(ev.workspace || '').trim();
@@ -886,11 +1622,12 @@ export function insertRequestBatch(db, events = []) {
       const parentSessionId = ev.parent_session_id ? String(ev.parent_session_id).trim() : null;
       const agentName = ev.agent_name ? String(ev.agent_name).trim() : null;
       const groupId = ev.group_id ? String(ev.group_id).trim() : null;
+      const rawMeta = ev.meta_json ?? ev.metadata_json;
       const metaJson =
-        typeof ev.meta_json === 'string'
-          ? ev.meta_json
-          : ev.meta_json
-          ? JSON.stringify(ev.meta_json)
+        typeof rawMeta === 'string'
+          ? rawMeta
+          : rawMeta
+          ? JSON.stringify(rawMeta)
           : null;
 
       const statusStr = String(ev.status || 'ok');
@@ -903,6 +1640,10 @@ export function insertRequestBatch(db, events = []) {
 
       const res = insertReqStmt.run(
         dedupKey,
+        dedupSig,
+        mergedIntoId,
+        isProbe,
+        speedConfidence,
         createdAt,
         completedAt,
         era,
@@ -936,7 +1677,7 @@ export function insertRequestBatch(db, events = []) {
         Math.max(0, Number(ev.cache_ttl_12h_tokens ?? 0) || 0),
         cost.reasoning_tokens,
         cost.compressed_tokens,
-        Math.max(0, Number(ev.instructions_tokens ?? 0) || 0),
+        instructionsTokens,
         cost.context_tokens,
         cost.context_window,
         cost.context_utilization,
@@ -972,6 +1713,7 @@ export function insertRequestBatch(db, events = []) {
       if (res.changes > 0) {
         inserted += 1;
         if (sessionId) {
+          const countInSession = mergedIntoId === null && isProbe === 0 ? 1 : 0;
           upsertSessionStmt.run(
             sessionId,
             sourceTool,
@@ -985,14 +1727,24 @@ export function insertRequestBatch(db, events = []) {
             cost.context_window,
             cost.context_tokens,
             cost.context_tokens,
-            cost.input_tokens,
-            cost.output_tokens,
-            cost.cache_read_tokens,
-            cost.cache_write_tokens,
-            cost.reasoning_tokens,
-            cost.api_list_cost_usd,
-            cost.billed_cost_usd,
-            cost.cache_savings_usd,
+            instructionsTokens,
+            Math.max(0, Math.round(Number(ev.compaction_count ?? 0) || 0)),
+            ev.last_compaction_at ? String(ev.last_compaction_at) : null,
+            ev.last_compaction_step != null ? Math.round(Number(ev.last_compaction_step)) : null,
+            Math.max(0, Math.round(Number(ev.last_compaction_summary_tokens ?? 0) || 0)),
+            ev.compacted_since_last_response ? 1 : 0,
+            Math.max(0, Math.round(Number(ev.observed_compaction_peak ?? 0) || 0)),
+            ev.effort ? String(ev.effort) : null,
+            String(ev.detected_plan || '').trim(),
+            countInSession,
+            countInSession ? cost.input_tokens : 0,
+            countInSession ? cost.output_tokens : 0,
+            countInSession ? cost.cache_read_tokens : 0,
+            countInSession ? cost.cache_write_tokens : 0,
+            countInSession ? cost.reasoning_tokens : 0,
+            countInSession ? cost.api_list_cost_usd : 0,
+            countInSession ? cost.billed_cost_usd : 0,
+            countInSession ? cost.cache_savings_usd : 0,
             era,
             createdAt,
             completedAt || createdAt,
@@ -1005,8 +1757,63 @@ export function insertRequestBatch(db, events = []) {
         }
       } else {
         skipped += 1;
-        // Enrich metadata on existing row if new metadata arrived (without re-adding token counts)
-        if (title || workspace || parentSessionId || agentName || accountEmail) {
+        // Apply finalized streaming usage deltas when an existing row had partial tokens (P1-5)
+        const existing = eventTotalTokens > 0 ? selectExistingReqStmt.get(dedupKey) : null;
+        const existingTotal = existing
+          ? Number(existing.input_tokens || 0) +
+            Number(existing.output_tokens || 0) +
+            Number(existing.cache_read_tokens || 0) +
+            Number(existing.cache_write_tokens || 0) +
+            Number(existing.reasoning_tokens || 0)
+          : 0;
+        if (existing && eventTotalTokens > existingTotal) {
+          const updRes = updateFinalizedUsageStmt.run(
+            cost.input_tokens,
+            cost.uncached_input_tokens,
+            cost.output_tokens,
+            cost.cache_read_tokens,
+            cost.cache_write_tokens,
+            cost.reasoning_tokens,
+            instructionsTokens,
+            cost.context_tokens,
+            cost.context_utilization,
+            cost.token_cost_usd,
+            cost.api_list_cost_usd,
+            cost.billed_cost_usd,
+            cost.cache_savings_usd,
+            ttftMs,
+            tpotMs,
+            latencyMs,
+            tokPerSec,
+            speedConfidence,
+            speedConfidence,
+            completedAt,
+            dedupSig,
+            dedupKey
+          );
+          if (updRes.changes > 0) {
+            updated += 1;
+            const targetSession = existing.session_id || sessionId;
+            if (targetSession && existing.merged_into_id === null && Number(existing.is_probe || 0) === 0) {
+              adjustSessionDeltaStmt.run(
+                cost.input_tokens - Number(existing.input_tokens || 0),
+                cost.output_tokens - Number(existing.output_tokens || 0),
+                cost.cache_read_tokens - Number(existing.cache_read_tokens || 0),
+                cost.cache_write_tokens - Number(existing.cache_write_tokens || 0),
+                cost.reasoning_tokens - Number(existing.reasoning_tokens || 0),
+                cost.api_list_cost_usd - Number(existing.api_list_cost_usd || 0),
+                cost.billed_cost_usd - Number(existing.billed_cost_usd || 0),
+                cost.cache_savings_usd - Number(existing.cache_savings_usd || 0),
+                cost.context_tokens,
+                cost.context_tokens,
+                cost.context_tokens,
+                instructionsTokens,
+                instructionsTokens,
+                targetSession
+              );
+            }
+          }
+        } else if (title || workspace || parentSessionId || agentName || accountEmail || dedupSig) {
           const enrichRes = enrichReqStmt.run(
             accountId,
             accountId,
@@ -1019,6 +1826,7 @@ export function insertRequestBatch(db, events = []) {
             parentSessionId,
             agentName,
             groupId,
+            dedupSig,
             dedupKey
           );
           if (enrichRes.changes > 0) updated += 1;
@@ -1053,10 +1861,23 @@ export function updateSessionStates(db, states = []) {
 
   const stmt = db.prepare(`
     UPDATE sessions
-    SET run_status = ?,
-        not_fully_idle = ?,
-        killed = ?,
-        nesting_depth = ?
+    SET run_status = CASE WHEN ? IS NOT NULL THEN ? ELSE run_status END,
+        not_fully_idle = CASE WHEN ? IS NOT NULL THEN ? ELSE not_fully_idle END,
+        killed = CASE WHEN ? IS NOT NULL THEN ? ELSE killed END,
+        nesting_depth = CASE WHEN ? IS NOT NULL THEN ? ELSE nesting_depth END,
+        instructions_tokens = CASE WHEN ? IS NOT NULL THEN ? ELSE instructions_tokens END,
+        latest_context_tokens = CASE WHEN ? IS NOT NULL THEN ? ELSE latest_context_tokens END,
+        peak_context_tokens = CASE WHEN ? IS NOT NULL THEN MAX(peak_context_tokens, ?) ELSE peak_context_tokens END,
+        compaction_count = CASE WHEN ? IS NOT NULL THEN ? ELSE compaction_count END,
+        last_compaction_at = CASE WHEN ? IS NOT NULL THEN ? ELSE last_compaction_at END,
+        last_compaction_step = CASE WHEN ? IS NOT NULL THEN ? ELSE last_compaction_step END,
+        last_compaction_summary_tokens = CASE WHEN ? IS NOT NULL THEN ? ELSE last_compaction_summary_tokens END,
+        compacted_since_last_response = CASE WHEN ? IS NOT NULL THEN ? ELSE compacted_since_last_response END,
+        observed_compaction_peak = CASE WHEN ? IS NOT NULL THEN MAX(observed_compaction_peak, ?) ELSE observed_compaction_peak END,
+        effort = CASE WHEN ? IS NOT NULL THEN ? ELSE effort END,
+        detected_plan = CASE WHEN ? IS NOT NULL THEN ? ELSE detected_plan END,
+        primary_model_id = CASE WHEN ? IS NOT NULL THEN ? ELSE primary_model_id END,
+        metadata_json = CASE WHEN ? IS NOT NULL THEN ? ELSE metadata_json END
     WHERE session_id = ?
   `);
 
@@ -1073,14 +1894,92 @@ export function updateSessionStates(db, states = []) {
           s.session_id || s.sessionId || s.conversation_id || s.id || ''
         ).trim();
         if (!sessionId) continue;
-        const runStatus = String(s.run_status ?? s.status ?? '').trim();
-        const notFullyIdle = s.not_fully_idle ?? s.notFullyIdle ? 1 : 0;
-        const killed = s.killed ? 1 : 0;
-        const nestingDepth = Math.max(
-          0,
-          Math.round(Number(s.nesting_depth ?? s.nestingDepth ?? 0) || 0)
+        const runStatus =
+          s.run_status !== undefined || s.status !== undefined
+            ? String(s.run_status ?? s.status ?? '').trim()
+            : null;
+        const notFullyIdle =
+          s.not_fully_idle !== undefined || s.notFullyIdle !== undefined
+            ? s.not_fully_idle ?? s.notFullyIdle
+              ? 1
+              : 0
+            : null;
+        const killed = s.killed !== undefined ? (s.killed ? 1 : 0) : null;
+        const nestingDepth =
+          s.nesting_depth !== undefined || s.nestingDepth !== undefined
+            ? Math.max(0, Math.round(Number(s.nesting_depth ?? s.nestingDepth ?? 0) || 0))
+            : null;
+        const instrTok =
+          s.instructions_tokens !== undefined && s.instructions_tokens !== null
+            ? Math.max(0, Math.round(Number(s.instructions_tokens) || 0))
+            : null;
+        const latestCtx =
+          s.latest_context_tokens !== undefined && s.latest_context_tokens !== null
+            ? Math.max(0, Math.round(Number(s.latest_context_tokens) || 0))
+            : null;
+        const compCount =
+          s.compaction_count !== undefined && s.compaction_count !== null
+            ? Math.max(0, Math.round(Number(s.compaction_count) || 0))
+            : null;
+        const lastCompAt =
+          s.last_compaction_at !== undefined && s.last_compaction_at !== null
+            ? String(s.last_compaction_at)
+            : null;
+        const lastCompStep =
+          s.last_compaction_step !== undefined && s.last_compaction_step !== null
+            ? Math.round(Number(s.last_compaction_step) || 0)
+            : null;
+        const lastCompSummary =
+          s.last_compaction_summary_tokens !== undefined && s.last_compaction_summary_tokens !== null
+            ? Math.max(0, Math.round(Number(s.last_compaction_summary_tokens) || 0))
+            : null;
+        const compactedSince =
+          s.compacted_since_last_response !== undefined && s.compacted_since_last_response !== null
+            ? s.compacted_since_last_response
+              ? 1
+              : 0
+            : null;
+        const obsPeak =
+          s.observed_compaction_peak !== undefined && s.observed_compaction_peak !== null
+            ? Math.max(0, Math.round(Number(s.observed_compaction_peak) || 0))
+            : null;
+        const effort = s.effort !== undefined && s.effort !== null ? String(s.effort).trim() : null;
+        const detectedPlan =
+          s.detected_plan !== undefined && s.detected_plan !== null
+            ? String(s.detected_plan).trim()
+            : null;
+        const rawPrimaryModel = s.primary_model_id ?? s.model_id;
+        const primaryModel =
+          rawPrimaryModel !== undefined && rawPrimaryModel !== null && String(rawPrimaryModel).trim() !== ''
+            ? normalizeModelId(String(rawPrimaryModel))
+            : null;
+        const metaJson =
+          typeof s.metadata_json === 'string'
+            ? s.metadata_json
+            : s.metadata_json && typeof s.metadata_json === 'object'
+            ? JSON.stringify(sanitizePlainObject(s.metadata_json))
+            : null;
+
+        const res = stmt.run(
+          runStatus, runStatus,
+          notFullyIdle, notFullyIdle,
+          killed, killed,
+          nestingDepth, nestingDepth,
+          instrTok, instrTok,
+          latestCtx, latestCtx,
+          latestCtx, latestCtx,
+          compCount, compCount,
+          lastCompAt, lastCompAt,
+          lastCompStep, lastCompStep,
+          lastCompSummary, lastCompSummary,
+          compactedSince, compactedSince,
+          obsPeak, obsPeak,
+          effort, effort,
+          detectedPlan, detectedPlan,
+          primaryModel, primaryModel,
+          metaJson, metaJson,
+          sessionId
         );
-        const res = stmt.run(runStatus, notFullyIdle, killed, nestingDepth, sessionId);
         if (res.changes > 0) updated += 1;
       }
       db.exec('COMMIT');
@@ -1094,8 +1993,9 @@ export function updateSessionStates(db, states = []) {
 }
 
 /**
- * Batch-backfill timing metrics (`ttft_ms`, `ttfr_ms`, `ttfa_ms`, `tpot_ms`, `tok_per_sec`, `latency_ms`)
+ * Batch-backfill timing metrics (`ttft_ms`, `ttfr_ms`, `ttfa_ms`, `tpot_ms`, `tok_per_sec`, `latency_ms`, `speed_confidence`)
  * onto existing `requests` rows by `dedup_key` inside chunked transactions.
+ * Rejects physically implausible speeds via `isWildSpeed`.
  * @param {import('node:sqlite').DatabaseSync} db
  * @param {Array<object>} [updates=[]]
  */
@@ -1111,7 +2011,8 @@ export function backfillRequestTimings(db, updates = []) {
         ttfa_ms = COALESCE(?, ttfa_ms),
         tpot_ms = COALESCE(?, tpot_ms),
         tok_per_sec = COALESCE(?, tok_per_sec),
-        latency_ms = COALESCE(?, latency_ms)
+        latency_ms = COALESCE(?, latency_ms),
+        speed_confidence = CASE WHEN ? != 'unknown' THEN ? ELSE speed_confidence END
     WHERE dedup_key = ?
   `);
 
@@ -1129,20 +2030,37 @@ export function backfillRequestTimings(db, updates = []) {
         const ttftMs = toNullableNum(u.ttft_ms);
         const ttfrMs = toNullableNum(u.ttfr_ms);
         const ttfaMs = toNullableNum(u.ttfa_ms);
-        const tpotMs = toNullableNum(u.tpot_ms);
-        const tokPerSec = toNullableNum(u.tok_per_sec);
         const latencyMs = toNullableNum(u.latency_ms);
+        let tpotMs = toNullableNum(u.tpot_ms);
+        let tokPerSec = toNullableNum(u.tok_per_sec);
+        let speedConfidence = normalizeSpeedConfidence(u.speed_confidence, 'unknown');
+        if (tokPerSec !== null && isWildSpeed(tokPerSec, latencyMs, 0)) {
+          tokPerSec = null;
+          tpotMs = null;
+          speedConfidence = 'unknown';
+        }
         if (
           ttftMs === null &&
           ttfrMs === null &&
           ttfaMs === null &&
           tpotMs === null &&
           tokPerSec === null &&
-          latencyMs === null
+          latencyMs === null &&
+          speedConfidence === 'unknown'
         ) {
           continue;
         }
-        const res = stmt.run(ttftMs, ttfrMs, ttfaMs, tpotMs, tokPerSec, latencyMs, dedupKey);
+        const res = stmt.run(
+          ttftMs,
+          ttfrMs,
+          ttfaMs,
+          tpotMs,
+          tokPerSec,
+          latencyMs,
+          speedConfidence,
+          speedConfidence,
+          dedupKey
+        );
         if (res.changes > 0) updated += 1;
       }
       db.exec('COMMIT');
@@ -1155,8 +2073,25 @@ export function backfillRequestTimings(db, updates = []) {
   return { updated, total: updates.length };
 }
 
+function resolveVisibilityFlags(filters, settings) {
+  const includeRawHops =
+    filters.includeRawHops !== undefined
+      ? parseBoolFlag(filters.includeRawHops, false)
+      : filters.include_raw_hops !== undefined
+      ? parseBoolFlag(filters.include_raw_hops, false)
+      : !(settings?.merge_proxy_hops ?? true);
+  const includeProbes =
+    filters.includeProbes !== undefined
+      ? parseBoolFlag(filters.includeProbes, false)
+      : filters.include_probes !== undefined
+      ? parseBoolFlag(filters.include_probes, false)
+      : !(settings?.hide_probes ?? true);
+  return { includeRawHops, includeProbes };
+}
+
 /**
  * Build parameterized SQL WHERE clause and parameter bindings from standard filter object.
+ * Hides merged proxy hops and probe rows by default unless `includeRawHops` / `includeProbes` is true.
  * @param {object} [filters]
  * @param {string} [tableAlias='']
  */
@@ -1164,6 +2099,15 @@ export function buildFilterClause(filters = {}, tableAlias = '') {
   const pfx = tableAlias ? `${tableAlias}.` : '';
   const clauses = [];
   const params = [];
+
+  const includeRawHops = parseBoolFlag(filters.includeRawHops ?? filters.include_raw_hops, false);
+  const includeProbes = parseBoolFlag(filters.includeProbes ?? filters.include_probes, false);
+  if (!includeRawHops) {
+    clauses.push(`${pfx}merged_into_id IS NULL`);
+  }
+  if (!includeProbes) {
+    clauses.push(`COALESCE(${pfx}is_probe, 0) = 0`);
+  }
 
   const era = filters.era;
   if (era && era !== 'all') {
@@ -1185,20 +2129,20 @@ export function buildFilterClause(filters = {}, tableAlias = '') {
     params.push(toIso);
   }
 
-  const accountId = filters.accountId || filters.account_id;
+  const accountId = filters.accountId || filters.account_id || filters.account;
   if (accountId && accountId !== 'all') {
     clauses.push(`${pfx}account_id = ?`);
     params.push(String(accountId));
   }
 
-  const modelId = filters.modelId || filters.model_id;
+  const modelId = filters.modelId || filters.model_id || filters.model;
   if (modelId && modelId !== 'all') {
     clauses.push(`(${pfx}model_id = ? OR ${pfx}model_raw = ?)`);
     const norm = normalizeModelId(String(modelId));
     params.push(norm, String(modelId));
   }
 
-  const sourceTool = filters.sourceTool || filters.source_tool;
+  const sourceTool = filters.sourceTool || filters.source_tool || filters.source;
   if (sourceTool && sourceTool !== 'all') {
     clauses.push(`${pfx}source_tool = ?`);
     params.push(String(sourceTool));
@@ -1215,8 +2159,25 @@ export function buildFilterClause(filters = {}, tableAlias = '') {
     params.push(String(sessionId));
   }
 
-  if (filters.q) {
-    const qLike = `%${String(filters.q).trim()}%`;
+  const statusFilter = filters.status ? String(filters.status).trim().toLowerCase() : '';
+  if (statusFilter && statusFilter !== 'all') {
+    if (statusFilter === 'ok' || statusFilter === 'success') {
+      clauses.push(`(${pfx}status = 'ok' AND ${pfx}status_code < 400)`);
+    } else if (statusFilter === 'error' || statusFilter === 'err') {
+      clauses.push(`(${pfx}status != 'ok' OR ${pfx}status_code >= 400)`);
+    } else if (statusFilter === '4xx') {
+      clauses.push(`(${pfx}status_code >= 400 AND ${pfx}status_code < 500)`);
+    } else if (statusFilter === '5xx') {
+      clauses.push(`${pfx}status_code >= 500`);
+    } else {
+      clauses.push(`${pfx}status = ?`);
+      params.push(statusFilter);
+    }
+  }
+
+  const searchTerm = filters.q || filters.search;
+  if (searchTerm) {
+    const qLike = `%${String(searchTerm).trim()}%`;
     clauses.push(
       `(${pfx}model_id LIKE ? OR ${pfx}model_raw LIKE ? OR ${pfx}account_id LIKE ? OR ${pfx}title LIKE ? OR ${pfx}workspace LIKE ? OR ${pfx}session_id LIKE ? OR ${pfx}endpoint LIKE ?)`
     );
@@ -1227,7 +2188,7 @@ export function buildFilterClause(filters = {}, tableAlias = '') {
   return { whereSql, clauses, params };
 }
 
-function maybeMaskAccountFields(obj, privacyMask) {
+function maybeMaskAccountFields(obj, privacyMask, maskAccountIdDirectly = false) {
   if (!privacyMask || !obj) return obj;
   const out = { ...obj };
   if (out.email_or_label && out.email_or_label.includes('@')) {
@@ -1239,8 +2200,12 @@ function maybeMaskAccountFields(obj, privacyMask) {
   if (out.account_email) {
     out.account_email = maskEmail(out.account_email);
   }
-  if (out.account_id && out.account_id.includes('@')) {
-    out.account_id_masked = maskEmail(out.account_id);
+  if (out.account_id && typeof out.account_id === 'string' && out.account_id.includes('@')) {
+    const masked = maskEmail(out.account_id);
+    out.account_id_masked = masked;
+    if (maskAccountIdDirectly) {
+      out.account_id = masked;
+    }
   }
   if (out.safety_identifier) {
     out.safety_identifier = maskIdentifier(out.safety_identifier);
@@ -1254,6 +2219,62 @@ function maybeMaskAccountFields(obj, privacyMask) {
   return out;
 }
 
+function queryRolling5hStats(db, { includeRawHops = false, includeProbes = false } = {}) {
+  const sinceIso = new Date(Date.now() - ROLLING_WINDOW_MS).toISOString();
+  const clauses = ['created_at >= ?'];
+  if (!includeRawHops) clauses.push('merged_into_id IS NULL');
+  if (!includeProbes) clauses.push('COALESCE(is_probe, 0) = 0');
+  const rows = db
+    .prepare(
+      `SELECT
+         account_id,
+         COUNT(*) AS requests,
+         COALESCE(SUM(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens + reasoning_tokens), 0) AS tokens,
+         COALESCE(SUM(api_list_cost_usd), 0) AS api_list_cost_usd,
+         COALESCE(SUM(billed_cost_usd), 0) AS billed_cost_usd
+       FROM requests
+       WHERE ${clauses.join(' AND ')}
+       GROUP BY account_id`
+    )
+    .all(sinceIso);
+
+  const byAccount = new Map();
+  let totalRequests = 0;
+  let totalTokens = 0;
+  let totalApiListUsd = 0;
+  let totalBilledUsd = 0;
+  for (const r of rows) {
+    const reqs = Number(r.requests || 0);
+    const toks = Number(r.tokens || 0);
+    const listCost = roundNum(r.api_list_cost_usd || 0, 6);
+    const billedCost = roundNum(r.billed_cost_usd || 0, 6);
+    byAccount.set(r.account_id, {
+      requests: reqs,
+      tokens: toks,
+      api_list_cost_usd: listCost,
+      billed_cost_usd: billedCost,
+      burn_rate_tok_min: roundNum(toks / ROLLING_WINDOW_MINUTES, 1),
+    });
+    totalRequests += reqs;
+    totalTokens += toks;
+    totalApiListUsd += listCost;
+    totalBilledUsd += billedCost;
+  }
+
+  return {
+    byAccount,
+    global: {
+      window_hours: ROLLING_WINDOW_HOURS,
+      since: sinceIso,
+      requests: totalRequests,
+      tokens: totalTokens,
+      api_list_cost_usd: roundNum(totalApiListUsd, 6),
+      billed_cost_usd: roundNum(totalBilledUsd, 6),
+      burn_rate_tok_min: roundNum(totalTokens / ROLLING_WINDOW_MINUTES, 1),
+    },
+  };
+}
+
 /**
  * List accounts with aggregated token/cost usage, value multipliers, and quota snapshots.
  * @param {import('node:sqlite').DatabaseSync} db
@@ -1263,9 +2284,11 @@ export function listAccounts(db, filters = {}) {
   const settings = getSettings(db);
   const privacyMask =
     filters.privacyMask !== undefined ? Boolean(filters.privacyMask) : settings.privacyMask;
+  const maskIdDirectly = Boolean(filters.maskAccountIdDirectly);
   const fxUsdTry = settings.fxUsdTry || DEFAULT_FX_USD_TRY;
+  const vis = resolveVisibilityFlags(filters, settings);
 
-  const { whereSql, params } = buildFilterClause(filters);
+  const { whereSql, params } = buildFilterClause({ ...filters, ...vis });
   const usageRows = db
     .prepare(
       `SELECT
@@ -1293,6 +2316,8 @@ export function listAccounts(db, filters = {}) {
     )
     .all(...params);
 
+  const rolling5h = queryRolling5hStats(db, vis);
+
   const usageMap = new Map(usageRows.map((u) => [u.account_id, u]));
   let dbAccounts = db
     .prepare(`SELECT ${ACCOUNT_COLS} FROM accounts ORDER BY is_active DESC, account_id ASC LIMIT 2000`)
@@ -1317,15 +2342,24 @@ export function listAccounts(db, filters = {}) {
         group_name: '',
         is_active: 1,
         is_user_configured: 0,
+        detected_plan: '',
+        detected_tier_source: '',
+        detected_tier_confidence: '',
+        fast_tier: 0,
+        quota_5h_remaining_pct: null,
+        quota_5h_reset_at: null,
+        quota_7d_remaining_pct: null,
+        quota_7d_reset_at: null,
+        metadata_json: null,
       });
     }
   }
 
-  const filterAccountId = filters.accountId || filters.account_id;
+  const filterAccountId = filters.accountId || filters.account_id || filters.account;
   if (filterAccountId && filterAccountId !== 'all') {
     dbAccounts = dbAccounts.filter((a) => a.account_id === String(filterAccountId));
   }
-  const filterSourceTool = filters.sourceTool || filters.source_tool;
+  const filterSourceTool = filters.sourceTool || filters.source_tool || filters.source;
   if (filterSourceTool && filterSourceTool !== 'all') {
     dbAccounts = dbAccounts.filter(
       (a) => a.source_tool === String(filterSourceTool) || usageMap.has(a.account_id)
@@ -1336,11 +2370,17 @@ export function listAccounts(db, filters = {}) {
   const quotasByAccount = new Map();
   for (const q of quotaRows) {
     if (!quotasByAccount.has(q.account_id)) quotasByAccount.set(q.account_id, []);
-    quotasByAccount.get(q.account_id).push(maybeMaskAccountFields(q, privacyMask));
+    quotasByAccount.get(q.account_id).push(maybeMaskAccountFields(q, privacyMask, maskIdDirectly));
   }
 
   const results = dbAccounts.map((acc) => {
     const u = usageMap.get(acc.account_id) || {};
+    const r5 = rolling5h.byAccount.get(acc.account_id) || {
+      tokens: 0,
+      requests: 0,
+      api_list_cost_usd: 0,
+      burn_rate_tok_min: 0,
+    };
     const requests = Number(u.requests || 0);
     const inputTokens = Number(u.input_tokens || 0);
     const uncachedInputTokens = Number(u.uncached_input_tokens || 0);
@@ -1368,6 +2408,15 @@ export function listAccounts(db, filters = {}) {
 
     const row = {
       ...acc,
+      fast_tier: Boolean(acc.fast_tier),
+      is_user_configured: Boolean(acc.is_user_configured),
+      detected_plan: acc.detected_plan || '',
+      detected_tier_source: acc.detected_tier_source || '',
+      detected_tier_confidence: acc.detected_tier_confidence || '',
+      quota_5h_remaining_pct: toNullableNum(acc.quota_5h_remaining_pct),
+      quota_5h_reset_at: acc.quota_5h_reset_at || null,
+      quota_7d_remaining_pct: toNullableNum(acc.quota_7d_remaining_pct),
+      quota_7d_reset_at: acc.quota_7d_reset_at || null,
       requests,
       total_requests: requests,
       input_tokens: inputTokens,
@@ -1378,6 +2427,10 @@ export function listAccounts(db, filters = {}) {
       reasoning_tokens: reasoningTokens,
       compressed_tokens: compressedTokens,
       total_tokens: totalTokens,
+      rolling_5h_tokens: r5.tokens,
+      rolling_5h_requests: r5.requests,
+      rolling_5h_cost_usd: r5.api_list_cost_usd,
+      burn_rate_tok_min: r5.burn_rate_tok_min,
       cache_hit_pct: cacheHitPct,
       api_list_cost_usd: apiListUsd,
       api_list_cost_try: roundNum(apiListUsd * fxUsdTry, 2),
@@ -1397,11 +2450,141 @@ export function listAccounts(db, filters = {}) {
       quotas: quotasByAccount.get(acc.account_id) || [],
     };
 
-    return maybeMaskAccountFields(row, privacyMask);
+    return maybeMaskAccountFields(row, privacyMask, maskIdDirectly);
   });
 
   results.sort((a, b) => b.api_list_cost_usd - a.api_list_cost_usd || b.total_tokens - a.total_tokens);
   return results;
+}
+
+/**
+ * Side-by-side comparison cards for accounts/slots with rolling 5h burn rate and top models.
+ * @param {import('node:sqlite').DatabaseSync} db
+ * @param {object} [filters]
+ */
+export function compareAccounts(db, filters = {}) {
+  const settings = getSettings(db);
+  const privacyMask =
+    filters.privacyMask !== undefined ? Boolean(filters.privacyMask) : settings.privacyMask;
+  const maskIdDirectly = Boolean(filters.maskAccountIdDirectly);
+  const fxUsdTry = settings.fxUsdTry || DEFAULT_FX_USD_TRY;
+  const vis = resolveVisibilityFlags(filters, settings);
+
+  // Compute raw unmasked IDs first so top_models joins cleanly, then mask each card.
+  const baseAccounts = listAccounts(db, {
+    ...filters,
+    ...vis,
+    privacyMask: false,
+    maskAccountIdDirectly: false,
+  });
+
+  const { whereSql, params } = buildFilterClause({ ...filters, ...vis });
+  const topModelRows = db
+    .prepare(
+      `SELECT
+         account_id,
+         model_id,
+         COUNT(*) AS requests,
+         COALESCE(SUM(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens + reasoning_tokens), 0) AS total_tokens,
+         COALESCE(SUM(api_list_cost_usd), 0) AS api_list_cost_usd
+       FROM requests
+       ${whereSql}
+       GROUP BY account_id, model_id
+       ORDER BY account_id ASC, api_list_cost_usd DESC, requests DESC`
+    )
+    .all(...params);
+
+  const modelsByAcc = new Map();
+  for (const r of topModelRows) {
+    let arr = modelsByAcc.get(r.account_id);
+    if (!arr) {
+      arr = [];
+      modelsByAcc.set(r.account_id, arr);
+    }
+    if (arr.length < 5) {
+      arr.push({
+        model_id: r.model_id,
+        requests: Number(r.requests || 0),
+        total_tokens: Number(r.total_tokens || 0),
+        api_list_cost_usd: roundNum(r.api_list_cost_usd || 0, 6),
+      });
+    }
+  }
+
+  let totalApiList = 0;
+  let totalBilled = 0;
+  let totalEffectivePaid = 0;
+  let totalR5Tok = 0;
+  let totalR5Reqs = 0;
+  let totalR5Cost = 0;
+
+  const cards = baseAccounts.map((acc) => {
+    totalApiList += Number(acc.api_list_cost_usd || 0);
+    totalBilled += Number(acc.billed_cost_usd || 0);
+    if (acc.total_requests > 0) {
+      totalEffectivePaid += Number(acc.effective_paid_usd || 0);
+    }
+    totalR5Tok += Number(acc.rolling_5h_tokens || 0);
+    totalR5Reqs += Number(acc.rolling_5h_requests || 0);
+    totalR5Cost += Number(acc.rolling_5h_cost_usd || 0);
+
+    const card = {
+      account_id: acc.account_id,
+      display_name: acc.display_name || acc.email_or_label || acc.account_id,
+      email_or_label: acc.email_or_label || acc.account_id,
+      source_tool: acc.source_tool,
+      provider: acc.provider,
+      plan_type: acc.plan_type,
+      monthly_fee_usd: Number(acc.monthly_fee_usd || 0),
+      detected_plan: acc.detected_plan || '',
+      detected_tier_source: acc.detected_tier_source || '',
+      detected_tier_confidence: acc.detected_tier_confidence || '',
+      fast_tier: Boolean(acc.fast_tier),
+      quota_5h_remaining_pct: acc.quota_5h_remaining_pct,
+      quota_5h_reset_at: acc.quota_5h_reset_at,
+      quota_7d_remaining_pct: acc.quota_7d_remaining_pct,
+      quota_7d_reset_at: acc.quota_7d_reset_at,
+      api_list_cost_usd: acc.api_list_cost_usd,
+      api_list_cost_try: acc.api_list_cost_try,
+      billed_cost_usd: acc.billed_cost_usd,
+      billed_cost_try: acc.billed_cost_try,
+      effective_paid_usd: acc.effective_paid_usd,
+      list_value_multiplier: acc.list_value_multiplier,
+      cache_hit_pct: acc.cache_hit_pct,
+      cache_savings_usd: acc.cache_savings_usd,
+      total_requests: acc.total_requests,
+      total_tokens: acc.total_tokens,
+      rolling_5h_tokens: acc.rolling_5h_tokens,
+      rolling_5h_requests: acc.rolling_5h_requests,
+      rolling_5h_cost_usd: acc.rolling_5h_cost_usd,
+      burn_rate_tok_min: acc.burn_rate_tok_min,
+      top_models: modelsByAcc.get(acc.account_id) || [],
+      is_user_configured: Boolean(acc.is_user_configured),
+      quotas: (acc.quotas || []).map((q) => maybeMaskAccountFields(q, privacyMask, maskIdDirectly)),
+    };
+    return maybeMaskAccountFields(card, privacyMask, maskIdDirectly);
+  });
+
+  const roundedList = roundNum(totalApiList, 6);
+  const roundedPaid = roundNum(totalEffectivePaid, 4);
+  return {
+    accounts: cards,
+    totals: {
+      account_count: cards.length,
+      api_list_cost_usd: roundedList,
+      billed_cost_usd: roundNum(totalBilled, 6),
+      effective_paid_usd: roundedPaid,
+      list_value_multiplier:
+        roundedPaid > 0 ? roundNum(roundedList / roundedPaid, 2) : roundedList > 0 ? null : 0,
+      rolling_5h_tokens: totalR5Tok,
+      rolling_5h_requests: totalR5Reqs,
+      rolling_5h_cost_usd: roundNum(totalR5Cost, 6),
+      burn_rate_tok_min: roundNum(totalR5Tok / ROLLING_WINDOW_MINUTES, 1),
+    },
+    fxUsdTry,
+    privacyMask,
+    updatedAt: new Date().toISOString(),
+  };
 }
 
 /**
@@ -1536,7 +2719,9 @@ export function updateAccount(db, accountId, patch = {}) {
  * @param {object} [filters]
  */
 export function listModels(db, filters = {}) {
-  const { whereSql, params } = buildFilterClause(filters);
+  const settings = getSettings(db);
+  const vis = resolveVisibilityFlags(filters, settings);
+  const { whereSql, params } = buildFilterClause({ ...filters, ...vis });
   const usageRows = db
     .prepare(
       `SELECT
@@ -1715,8 +2900,58 @@ const REQUEST_SORT_COLUMNS = {
   tokens_per_sec: 'tok_per_sec',
 };
 
+function fetchMergedHopSummaries(db, parentIds, privacyMask, maskIdDirectly = false) {
+  const map = new Map();
+  if (!Array.isArray(parentIds) || parentIds.length === 0) return map;
+
+  const CHUNK_SIZE = 400;
+  for (let i = 0; i < parentIds.length; i += CHUNK_SIZE) {
+    const chunk = parentIds.slice(i, i + CHUNK_SIZE);
+    const placeholders = chunk.map(() => '?').join(', ');
+    const rows = db
+      .prepare(
+        `SELECT id, merged_into_id, source_tool, account_id, provider, combo_name,
+                ttft_ms, tok_per_sec, latency_ms, provider_cost_usd
+         FROM requests
+         WHERE merged_into_id IN (${placeholders})
+         ORDER BY id ASC
+         LIMIT 5000`
+      )
+      .all(...chunk);
+    for (const r of rows) {
+      let arr = map.get(r.merged_into_id);
+      if (!arr) {
+        arr = [];
+        map.set(r.merged_into_id, arr);
+      }
+      arr.push(maybeMaskAccountFields(r, privacyMask, maskIdDirectly));
+    }
+  }
+
+  const summaries = new Map();
+  for (const [parentId, hops] of map.entries()) {
+    const primary =
+      hops.find((h) => h.source_tool === 'omniroute' || h.source_tool === '9router' || h.source_tool === 'tee-proxy') ||
+      hops[0];
+    summaries.set(parentId, {
+      count: hops.length,
+      hop_ids: hops.map((h) => h.id),
+      source_tool: primary.source_tool,
+      account_id: primary.account_id,
+      ...(primary.account_id_masked ? { account_id_masked: primary.account_id_masked } : {}),
+      provider: primary.provider || 'unknown',
+      combo_name: primary.combo_name || '',
+      ttft_ms: primary.ttft_ms != null ? roundNum(primary.ttft_ms, 1) : null,
+      tok_per_sec: primary.tok_per_sec != null ? roundNum(primary.tok_per_sec, 1) : null,
+      provider_cost_usd: primary.provider_cost_usd ?? null,
+    });
+  }
+  return summaries;
+}
+
 /**
- * List individual requests with filtering, search, pagination, and sorting.
+ * List individual requests with filtering, search, pagination (offset or keyset cursor), sorting,
+ * probe/proxy-hop filtering, and linked `merged_hop` summaries.
  * @param {import('node:sqlite').DatabaseSync} db
  * @param {object} [filters]
  */
@@ -1724,30 +2959,69 @@ export function listRequests(db, filters = {}) {
   const settings = getSettings(db);
   const privacyMask =
     filters.privacyMask !== undefined ? Boolean(filters.privacyMask) : settings.privacyMask;
+  const maskIdDirectly = Boolean(filters.maskAccountIdDirectly);
   const fxUsdTry = settings.fxUsdTry || DEFAULT_FX_USD_TRY;
+  const vis = resolveVisibilityFlags(filters, settings);
 
-  const { whereSql, params } = buildFilterClause(filters);
+  const { clauses, params, whereSql } = buildFilterClause({ ...filters, ...vis });
   const sortKey = REQUEST_SORT_COLUMNS[filters.sort] || 'created_at';
   const sortDir = String(filters.dir || 'DESC').toUpperCase() === 'ASC' ? 'ASC' : 'DESC';
-  const limit = Math.min(1000, Math.max(1, Number(filters.limit) || 100));
+  const maxLimit = filters._allowLargeExport ? 50000 : 1000;
+  const limit = Math.min(maxLimit, Math.max(1, Number(filters.limit) || 100));
   const offset = Math.max(0, Number(filters.offset) || 0);
+  const rawCursor = filters.cursor !== undefined && filters.cursor !== null && filters.cursor !== ''
+    ? Number(filters.cursor)
+    : null;
+  const useCursor = rawCursor !== null && Number.isInteger(rawCursor) && rawCursor > 0;
 
   const countRow = db
     .prepare(`SELECT COUNT(*) AS cnt FROM requests ${whereSql}`)
     .get(...params);
   const total = Number(countRow?.cnt || 0);
 
-  const rows = db
-    .prepare(
-      `SELECT ${REQUEST_COLS}
-       FROM requests
-       ${whereSql}
-       ORDER BY ${sortKey} ${sortDir}, id DESC
-       LIMIT ? OFFSET ?`
-    )
-    .all(...params, limit, offset);
+  let pageWhere = whereSql;
+  let pageParams = [...params];
+  let orderSql = `ORDER BY ${sortKey} ${sortDir}, id DESC`;
+  let offsetClause = 'OFFSET ?';
+  if (useCursor && sortKey === 'created_at') {
+    const cmp = sortDir === 'ASC' ? '>' : '<';
+    const cursorClauses = [...clauses, `id ${cmp} ?`];
+    pageWhere = `WHERE ${cursorClauses.join(' AND ')}`;
+    pageParams.push(rawCursor);
+    orderSql = `ORDER BY id ${sortDir}`;
+    offsetClause = '';
+  }
 
-  const items = rows.map((r) => {
+  const rows = useCursor && sortKey === 'created_at'
+    ? db
+        .prepare(
+          `SELECT ${REQUEST_COLS}
+           FROM requests
+           ${pageWhere}
+           ${orderSql}
+           LIMIT ?`
+        )
+        .all(...pageParams, limit + 1)
+    : db
+        .prepare(
+          `SELECT ${REQUEST_COLS}
+           FROM requests
+           ${pageWhere}
+           ${orderSql}
+           LIMIT ? ${offsetClause}`
+        )
+        .all(...pageParams, limit, offset);
+
+  const hasMoreCursor = useCursor && sortKey === 'created_at' && rows.length > limit;
+  const pageRows = hasMoreCursor ? rows.slice(0, limit) : rows;
+  const hopSummaries = fetchMergedHopSummaries(
+    db,
+    pageRows.map((r) => r.id),
+    privacyMask,
+    maskIdDirectly
+  );
+
+  const items = pageRows.map((r) => {
     const contextPct =
       r.context_window > 0 ? roundNum((r.context_tokens / r.context_window) * 100, 1) : 0;
     const item = {
@@ -1756,9 +3030,15 @@ export function listRequests(db, filters = {}) {
       tokens_per_sec: r.tok_per_sec,
       api_list_cost_try: roundNum((r.api_list_cost_usd || 0) * fxUsdTry, 4),
       billed_cost_try: roundNum((r.billed_cost_usd || 0) * fxUsdTry, 4),
+      merged_hop: hopSummaries.get(r.id) || null,
     };
-    return maybeMaskAccountFields(item, privacyMask);
+    return maybeMaskAccountFields(item, privacyMask, maskIdDirectly);
   });
+
+  const nextCursor =
+    pageRows.length > 0 && (hasMoreCursor || offset + pageRows.length < total)
+      ? pageRows[pageRows.length - 1].id
+      : null;
 
   return {
     rows: items,
@@ -1767,9 +3047,90 @@ export function listRequests(db, filters = {}) {
     total,
     limit,
     offset,
+    nextCursor,
+    includeRawHops: vis.includeRawHops,
+    includeProbes: vis.includeProbes,
     fxUsdTry,
     privacyMask,
   };
+}
+
+/**
+ * Fetch full detail for a single request ID including linked proxy hops and parsed `meta_json`.
+ * @param {import('node:sqlite').DatabaseSync} db
+ * @param {number|string} requestId
+ * @param {{ privacyMask?: boolean, maskAccountIdDirectly?: boolean }} [opts]
+ */
+export function getRequestById(db, requestId, opts = {}) {
+  const id = Number(requestId);
+  if (!Number.isInteger(id) || id <= 0) return null;
+  const settings = getSettings(db);
+  const privacyMask = opts.privacyMask !== undefined ? Boolean(opts.privacyMask) : settings.privacyMask;
+  const maskIdDirectly = Boolean(opts.maskAccountIdDirectly);
+  const fxUsdTry = settings.fxUsdTry || DEFAULT_FX_USD_TRY;
+
+  const row = db
+    .prepare(`SELECT ${REQUEST_COLS} FROM requests WHERE id = ? LIMIT 1`)
+    .get(id);
+  if (!row) return null;
+
+  const hops = db
+    .prepare(
+      `SELECT ${REQUEST_COLS}
+       FROM requests
+       WHERE merged_into_id = ?
+       ORDER BY created_at ASC, id ASC
+       LIMIT 100`
+    )
+    .all(id)
+    .map((h) => {
+      const parsedMeta = safeJsonParse(h.meta_json, null);
+      return maybeMaskAccountFields(
+        {
+          ...h,
+          meta: parsedMeta,
+          tokens_per_sec: h.tok_per_sec,
+          api_list_cost_try: roundNum((h.api_list_cost_usd || 0) * fxUsdTry, 4),
+          billed_cost_try: roundNum((h.billed_cost_usd || 0) * fxUsdTry, 4),
+        },
+        privacyMask,
+        maskIdDirectly
+      );
+    });
+
+  let parentRequest = null;
+  if (row.merged_into_id != null) {
+    const parent = db
+      .prepare(
+        `SELECT id, dedup_key, created_at, source_tool, account_id, session_id, model_id,
+                input_tokens, output_tokens, api_list_cost_usd
+         FROM requests
+         WHERE id = ?
+         LIMIT 1`
+      )
+      .get(row.merged_into_id);
+    if (parent) {
+      parentRequest = maybeMaskAccountFields(parent, privacyMask, maskIdDirectly);
+    }
+  }
+
+  const contextPct =
+    row.context_window > 0 ? roundNum((row.context_tokens / row.context_window) * 100, 1) : 0;
+
+  return maybeMaskAccountFields(
+    {
+      ...row,
+      context_pct: contextPct,
+      tokens_per_sec: row.tok_per_sec,
+      api_list_cost_try: roundNum((row.api_list_cost_usd || 0) * fxUsdTry, 4),
+      billed_cost_try: roundNum((row.billed_cost_usd || 0) * fxUsdTry, 4),
+      meta: safeJsonParse(row.meta_json, null),
+      merged_hops: hops,
+      parent_request: parentRequest,
+    },
+    privacyMask,
+    maskIdDirectly
+  );
 }
 
 function buildSessionFilterClause(filters = {}) {
@@ -1779,12 +3140,12 @@ function buildSessionFilterClause(filters = {}) {
     clauses.push('era = ?');
     params.push(String(filters.era));
   }
-  const sourceTool = filters.sourceTool || filters.source_tool;
+  const sourceTool = filters.sourceTool || filters.source_tool || filters.source;
   if (sourceTool && sourceTool !== 'all') {
     clauses.push('source_tool = ?');
     params.push(String(sourceTool));
   }
-  const accountId = filters.accountId || filters.account_id;
+  const accountId = filters.accountId || filters.account_id || filters.account;
   if (accountId && accountId !== 'all') {
     clauses.push('account_id = ?');
     params.push(String(accountId));
@@ -1805,7 +3166,7 @@ function buildSessionFilterClause(filters = {}) {
     clauses.push('started_at <= ?');
     params.push(toIso);
   }
-  const modelId = filters.modelId || filters.model_id;
+  const modelId = filters.modelId || filters.model_id || filters.model;
   if (modelId && modelId !== 'all') {
     const rawModel = String(modelId).trim();
     const normModel = normalizeModelId(rawModel);
@@ -1814,8 +3175,9 @@ function buildSessionFilterClause(filters = {}) {
     );
     params.push(normModel, rawModel, normModel, rawModel);
   }
-  if (filters.q) {
-    const qLike = `%${String(filters.q).trim()}%`;
+  const searchTerm = filters.q || filters.search;
+  if (searchTerm) {
+    const qLike = `%${String(searchTerm).trim()}%`;
     clauses.push(
       `(session_id LIKE ? OR title LIKE ? OR workspace LIKE ? OR account_id LIKE ? OR primary_model_id LIKE ? OR COALESCE(agent_name, '') LIKE ?)`
     );
@@ -1834,13 +3196,18 @@ function fetchLatestSessionTimings(db, sessionIds) {
     const placeholders = chunk.map(() => '?').join(', ');
     const rows = db
       .prepare(
-        `SELECT session_id, ttft_ms, tpot_ms, tok_per_sec
+        `SELECT session_id, ttft_ms, tpot_ms, tok_per_sec, speed_confidence,
+                instructions_tokens, model_id, effort
          FROM (
            SELECT
              session_id,
              ttft_ms,
              tpot_ms,
              tok_per_sec,
+             speed_confidence,
+             instructions_tokens,
+             model_id,
+             effort,
              ROW_NUMBER() OVER (
                PARTITION BY session_id
                ORDER BY
@@ -1850,6 +3217,8 @@ function fetchLatestSessionTimings(db, sessionIds) {
              ) AS rn
            FROM requests
            WHERE session_id IN (${placeholders})
+             AND merged_into_id IS NULL
+             AND COALESCE(is_probe, 0) = 0
          ) ranked
          WHERE rn = 1
          LIMIT ?`
@@ -1862,47 +3231,304 @@ function fetchLatestSessionTimings(db, sessionIds) {
   return map;
 }
 
-function enrichSessionRows(db, rows, fxUsdTry, privacyMask) {
+function fetchCalibratedWindows(db) {
+  const rows = db
+    .prepare(
+      `SELECT source_tool, primary_model_id, observed_compaction_peak
+       FROM sessions
+       WHERE COALESCE(observed_compaction_peak, 0) > 0
+       ORDER BY last_event_at DESC
+       LIMIT 2000`
+    )
+    .all();
+
+  const byPair = new Map();
+  const bySource = new Map();
+  for (const r of rows) {
+    const peak = Number(r.observed_compaction_peak || 0);
+    if (peak <= 0) continue;
+    const src = String(r.source_tool || '');
+    const mod = normalizeModelId(r.primary_model_id || 'unknown');
+    if (mod && mod !== 'unknown') {
+      const pk = `${src}:${mod}`;
+      let list = byPair.get(pk);
+      if (!list) {
+        list = [];
+        byPair.set(pk, list);
+      }
+      list.push(peak);
+    }
+    let sList = bySource.get(src);
+    if (!sList) {
+      sList = [];
+      bySource.set(src, sList);
+    }
+    sList.push(peak);
+  }
+
+  const medianSnap = (vals, sourceTool) => {
+    if (!vals || vals.length === 0) return null;
+    const sorted = [...vals].sort((a, b) => a - b);
+    const med = Math.round(quantile(sorted, 0.5));
+    if (String(sourceTool).startsWith('antigravity') && med >= 480_000 && med <= 560_000) {
+      return 524288;
+    }
+    return med;
+  };
+
+  return { byPair, bySource, medianSnap };
+}
+
+/**
+ * Resolve effective context window with strict v0.3 precedence:
+ * 1. User override (`source:model` > `model` > `source:*`)
+ * 2. Calibrated checkpoint median (`observed_compaction_peak`)
+ * 3. `HARNESS_DEFAULT_CONTEXT_WINDOWS[source_tool]` (524288 for antigravity*)
+ * 4. Model catalog / seed `context_window`
+ */
+function resolveEffectiveContextWindow(session, modelId, modelWindowMap, overrides, calibrated) {
+  const src = String(session.source_tool || '');
+  const normModel = normalizeModelId(modelId || session.primary_model_id || 'unknown');
+  const nominal =
+    Number(modelWindowMap.get(normModel) || session.context_window || 1000000) || 1000000;
+
+  if (overrides && typeof overrides === 'object') {
+    const pairKey = `${src}:${normModel}`;
+    const wildKey = `${src}:*`;
+    if (overrides[pairKey] > 0) {
+      return { effective: overrides[pairKey], nominal, source: 'override' };
+    }
+    if (normModel !== 'unknown' && overrides[normModel] > 0) {
+      return { effective: overrides[normModel], nominal, source: 'override' };
+    }
+    if (overrides[wildKey] > 0) {
+      return { effective: overrides[wildKey], nominal, source: 'override' };
+    }
+  }
+
+  if (calibrated) {
+    const pairVals = normModel !== 'unknown' ? calibrated.byPair.get(`${src}:${normModel}`) : null;
+    const pairMed = calibrated.medianSnap(pairVals, src);
+    if (pairMed && pairMed > 0) {
+      return { effective: pairMed, nominal, source: 'calibrated' };
+    }
+    const srcVals = calibrated.bySource.get(src);
+    const srcMed = calibrated.medianSnap(srcVals, src);
+    if (srcMed && srcMed > 0) {
+      return { effective: srcMed, nominal, source: 'calibrated' };
+    }
+  }
+
+  if (HARNESS_DEFAULT_CONTEXT_WINDOWS[src] > 0) {
+    return {
+      effective: HARNESS_DEFAULT_CONTEXT_WINDOWS[src],
+      nominal,
+      source: 'harness_default',
+    };
+  }
+
+  return { effective: nominal, nominal, source: 'model_seed' };
+}
+
+function fetchSessionGrowthRates(db, sessions) {
+  const map = new Map();
+  if (!Array.isArray(sessions) || sessions.length === 0) return map;
+
+  const compAtBySession = new Map(sessions.map((s) => [s.session_id, s.last_compaction_at || '']));
+  const ids = sessions.map((s) => s.session_id);
+  const CHUNK_SIZE = 200;
+
+  for (let i = 0; i < ids.length; i += CHUNK_SIZE) {
+    const chunk = ids.slice(i, i + CHUNK_SIZE);
+    const placeholders = chunk.map(() => '?').join(', ');
+    const rows = db
+      .prepare(
+        `SELECT session_id, created_at, context_tokens
+         FROM (
+           SELECT
+             session_id,
+             created_at,
+             context_tokens,
+             ROW_NUMBER() OVER (
+               PARTITION BY session_id
+               ORDER BY created_at DESC, id DESC
+             ) AS rn
+           FROM requests
+           WHERE session_id IN (${placeholders})
+             AND merged_into_id IS NULL
+             AND COALESCE(is_probe, 0) = 0
+             AND context_tokens > 0
+         ) recent
+         WHERE rn <= 12
+         ORDER BY session_id ASC, created_at ASC`
+      )
+      .all(...chunk);
+
+    const series = new Map();
+    for (const r of rows) {
+      const compAt = compAtBySession.get(r.session_id) || '';
+      if (compAt && String(r.created_at) < compAt) continue;
+      let list = series.get(r.session_id);
+      if (!list) {
+        list = [];
+        series.set(r.session_id, list);
+      }
+      list.push(Number(r.context_tokens || 0));
+    }
+
+    for (const [sid, pts] of series.entries()) {
+      if (pts.length < 2) continue;
+      const posDeltas = [];
+      for (let j = 1; j < pts.length; j += 1) {
+        const d = pts[j] - pts[j - 1];
+        if (d > 0) posDeltas.push(d);
+      }
+      if (posDeltas.length === 0) continue;
+      // Linear recency weights (1, 2, ..., k) emphasize recent turn context expansion
+      let weightedSum = 0;
+      let weightTotal = 0;
+      for (let k = 0; k < posDeltas.length; k += 1) {
+        const w = k + 1;
+        weightedSum += posDeltas[k] * w;
+        weightTotal += w;
+      }
+      const avgGrowth = Math.round(weightedSum / weightTotal);
+      if (avgGrowth > 0) map.set(sid, avgGrowth);
+    }
+  }
+  return map;
+}
+
+function enrichSessionRows(db, rows, fxUsdTry, privacyMask, opts = {}) {
   if (!Array.isArray(rows) || rows.length === 0) return [];
-  const timingsMap = fetchLatestSessionTimings(
-    db,
-    rows.map((s) => s.session_id)
+  const settings = opts.settings || getSettings(db);
+  const maskIdDirectly = Boolean(opts.maskAccountIdDirectly);
+  const warnPct = settings.compaction_warn_pct ?? 65;
+  const critPct = settings.compaction_crit_pct ?? 80;
+
+  const sessionIds = rows.map((s) => s.session_id);
+  const timingsMap = fetchLatestSessionTimings(db, sessionIds);
+  const growthMap = fetchSessionGrowthRates(db, rows);
+  const calibrated = fetchCalibratedWindows(db);
+  const modelWindowMap = new Map(
+    db
+      .prepare('SELECT model_id, context_window FROM models LIMIT 5000')
+      .all()
+      .map((m) => [m.model_id, Number(m.context_window || 1000000)])
+  );
+  const accPlanMap = new Map(
+    db
+      .prepare('SELECT account_id, detected_plan FROM accounts LIMIT 2000')
+      .all()
+      .map((a) => [a.account_id, a.detected_plan || ''])
   );
 
   return rows.map((s) => {
-    const windowSize = Number(s.context_window || 1000000);
+    const timing = timingsMap.get(s.session_id);
+    const modelId = s.primary_model_id && s.primary_model_id !== 'unknown'
+      ? s.primary_model_id
+      : timing?.model_id || 'unknown';
+    const win = resolveEffectiveContextWindow(
+      s,
+      modelId,
+      modelWindowMap,
+      settings.context_window_overrides,
+      calibrated
+    );
+    const effectiveWindow = win.effective;
+    const nominalWindow = win.nominal;
     const latestCtx = Number(s.latest_context_tokens || 0);
     const activeCtx = Number(s.latest_context_tokens || s.peak_context_tokens || 0);
     const peakCtx = Number(s.peak_context_tokens || activeCtx);
-    const utilizationPct = windowSize > 0 ? roundNum((activeCtx / windowSize) * 100, 1) : 0;
-    const peakUtilizationPct = windowSize > 0 ? roundNum((peakCtx / windowSize) * 100, 1) : 0;
-    const tokensTo65Pct = Math.max(0, Math.round(windowSize * 0.65 - latestCtx));
-    const tokensTo80Pct = Math.max(0, Math.round(windowSize * 0.80 - latestCtx));
+
+    const rawInstr = Math.max(0, Number(s.instructions_tokens || timing?.instructions_tokens || 0));
+    const instructionsTokens = Math.min(activeCtx, rawInstr);
+    const conversationTokens = Math.max(0, activeCtx - instructionsTokens);
+    const freeTokens = Math.max(0, effectiveWindow - activeCtx);
+
+    const utilizationPct = effectiveWindow > 0 ? roundNum((activeCtx / effectiveWindow) * 100, 1) : 0;
+    const peakUtilizationPct = effectiveWindow > 0 ? roundNum((peakCtx / effectiveWindow) * 100, 1) : 0;
+    const instructionsPct =
+      effectiveWindow > 0 ? roundNum((instructionsTokens / effectiveWindow) * 100, 1) : 0;
+    const conversationPct =
+      effectiveWindow > 0 ? roundNum((conversationTokens / effectiveWindow) * 100, 1) : 0;
+    const freePct = effectiveWindow > 0 ? roundNum((freeTokens / effectiveWindow) * 100, 1) : 0;
+
+    const tokensTo65Pct = Math.max(0, Math.round(effectiveWindow * (warnPct / 100) - latestCtx));
+    const tokensTo80Pct = Math.max(0, Math.round(effectiveWindow * (critPct / 100) - latestCtx));
+
+    const avgTurnGrowth = growthMap.get(s.session_id) ?? null;
+    const turnsUntilEta =
+      avgTurnGrowth && avgTurnGrowth > 0 ? Math.floor(freeTokens / avgTurnGrowth) : null;
+
+    const compactMatch = resolveCompactTarget(s.source_tool, modelId, settings.compact_targets);
+    const compactTargetTokens = compactMatch.tokens;
+    const compactTargetRule = compactMatch.rule;
+    const compactTargetPct =
+      compactTargetTokens !== null && effectiveWindow > 0
+        ? Math.round((compactTargetTokens / effectiveWindow) * 1000) / 10
+        : null;
+    const overCompactTarget = compactTargetTokens !== null ? activeCtx >= compactTargetTokens : false;
+    const turnsUntilCompactTarget =
+      compactTargetTokens !== null && avgTurnGrowth && avgTurnGrowth > 0
+        ? Math.max(0, Math.floor((compactTargetTokens - activeCtx) / avgTurnGrowth))
+        : null;
 
     const cacheDenom = Number(s.total_input_tokens || 0) + Number(s.total_cache_read_tokens || 0);
     const cacheHitPct =
       cacheDenom > 0 ? roundNum((Number(s.total_cache_read_tokens || 0) / cacheDenom) * 100, 1) : 0;
 
     let warningLevel = 'normal';
-    if (utilizationPct >= 80) warningLevel = 'critical';
-    else if (utilizationPct >= 65) warningLevel = 'warning';
+    if (utilizationPct >= critPct) warningLevel = 'critical';
+    else if (utilizationPct >= warnPct) warningLevel = 'warning';
 
-    const timing = timingsMap.get(s.session_id);
+    const speedTokS = timing?.tok_per_sec != null ? roundNum(timing.tok_per_sec, 1) : null;
     const item = {
       ...s,
+      model_id: modelId,
+      primary_model_id: modelId,
+      effort: s.effort || timing?.effort || null,
+      detected_plan: s.detected_plan || accPlanMap.get(s.account_id) || '',
+      context_window: effectiveWindow,
+      effective_context_window: effectiveWindow,
+      nominal_context_window: nominalWindow,
+      window_source: win.source,
+      instructions_tokens: instructionsTokens,
+      conversation_tokens: conversationTokens,
+      free_tokens: freeTokens,
       utilization_pct: utilizationPct,
       peak_utilization_pct: peakUtilizationPct,
+      instructions_pct: instructionsPct,
+      conversation_pct: conversationPct,
+      free_pct: freePct,
+      warn_pct: warnPct,
+      crit_pct: critPct,
       tokens_to_65_pct: tokensTo65Pct,
       tokens_to_80_pct: tokensTo80Pct,
+      compacted_since_last_response: Boolean(s.compacted_since_last_response),
+      compaction_count: Number(s.compaction_count || 0),
+      last_compaction_at: s.last_compaction_at || null,
+      last_compaction_step: s.last_compaction_step != null ? Number(s.last_compaction_step) : null,
+      last_compaction_summary_tokens: Number(s.last_compaction_summary_tokens || 0),
+      observed_compaction_peak: Number(s.observed_compaction_peak || 0),
+      avg_turn_growth_tokens: avgTurnGrowth,
+      turns_until_compaction_eta: turnsUntilEta,
+      compact_target_tokens: compactTargetTokens,
+      compact_target_rule: compactTargetRule,
+      compact_target_pct: compactTargetPct,
+      over_compact_target: overCompactTarget,
+      turns_until_compact_target: turnsUntilCompactTarget,
       latest_ttft_ms: timing?.ttft_ms != null ? roundNum(timing.ttft_ms, 1) : null,
       latest_tpot_ms: timing?.tpot_ms != null ? roundNum(timing.tpot_ms, 2) : null,
-      latest_tok_per_sec: timing?.tok_per_sec != null ? roundNum(timing.tok_per_sec, 1) : null,
+      latest_tok_per_sec: speedTokS,
+      speed_tok_s: speedTokS,
+      speed_confidence: timing?.speed_confidence || 'unknown',
       cache_hit_pct: cacheHitPct,
       warning_level: warningLevel,
-      recommend_compact: utilizationPct >= 65,
+      recommend_compact: utilizationPct >= warnPct,
       total_api_list_cost_try: roundNum((s.total_api_list_cost_usd || 0) * fxUsdTry, 2),
     };
-    return maybeMaskAccountFields(item, privacyMask);
+    return maybeMaskAccountFields(item, privacyMask, maskIdDirectly);
   });
 }
 
@@ -1932,7 +3558,10 @@ export function listSessions(db, filters = {}) {
     )
     .all(...params, limit);
 
-  const items = enrichSessionRows(db, rows, fxUsdTry, privacyMask);
+  const items = enrichSessionRows(db, rows, fxUsdTry, privacyMask, {
+    settings,
+    maskAccountIdDirectly: Boolean(filters.maskAccountIdDirectly),
+  });
 
   return {
     items,
@@ -1956,7 +3585,7 @@ export function getLiveContext(db, filters = {}) {
     filters.privacyMask !== undefined ? Boolean(filters.privacyMask) : settings.privacyMask;
   const fxUsdTry = settings.fxUsdTry || DEFAULT_FX_USD_TRY;
   const limit = Math.min(50, Math.max(1, Number(filters.limit) || 15));
-  const recentLimit = Math.min(50, Math.max(1, Number(filters.recentLimit) || 6));
+  const recentLimit = Math.min(50, Math.max(1, Number(filters.recentLimit) || settings.recent_limit || 6));
   const cutoffIso = new Date(Date.now() - 15 * 60 * 1000).toISOString();
 
   const { clauses: baseClauses, params: baseParams } = buildSessionFilterClause(filters);
@@ -2001,14 +3630,21 @@ export function getLiveContext(db, filters = {}) {
     )
     .all(...baseParams, cutoffIso, recentLimit);
 
-  const activeSessions = enrichSessionRows(db, activeRows, fxUsdTry, privacyMask);
-  const recentSessions = enrichSessionRows(db, recentRows, fxUsdTry, privacyMask);
+  const enrichOpts = {
+    settings,
+    maskAccountIdDirectly: Boolean(filters.maskAccountIdDirectly),
+  };
+  const activeSessions = enrichSessionRows(db, activeRows, fxUsdTry, privacyMask, enrichOpts);
+  const recentSessions = enrichSessionRows(db, recentRows, fxUsdTry, privacyMask, enrichOpts);
 
   return {
     sessions: activeSessions,
     activeSessions,
     recentSessions,
     recentLimit,
+    warn_pct: settings.compaction_warn_pct,
+    crit_pct: settings.compaction_crit_pct,
+    collectionPaused: settings.collection_paused,
     activeContextSessions: activeSessions,
     fxUsdTry,
     privacyMask,
@@ -2084,10 +3720,13 @@ export function getOverview(db, filters = {}) {
   const settings = getSettings(db);
   const privacyMask =
     filters.privacyMask !== undefined ? Boolean(filters.privacyMask) : settings.privacyMask;
+  const maskIdDirectly = Boolean(filters.maskAccountIdDirectly);
   const fxUsdTry = settings.fxUsdTry || DEFAULT_FX_USD_TRY;
   const milestoneAt = settings.milestoneAt;
+  const vis = resolveVisibilityFlags(filters, settings);
+  const effectiveFilters = { ...filters, ...vis };
 
-  const { whereSql, params } = buildFilterClause(filters);
+  const { whereSql, params } = buildFilterClause(effectiveFilters);
 
   const kpiRow =
     db
@@ -2105,6 +3744,8 @@ export function getOverview(db, filters = {}) {
            COALESCE(SUM(billed_cost_usd), 0) AS billed_cost_usd,
            COALESCE(SUM(cache_savings_usd), 0) AS cache_savings_usd,
            COALESCE(SUM(compression_savings_usd), 0) AS compression_savings_usd,
+           MIN(api_list_cost_usd) AS min_cost_usd,
+           MAX(api_list_cost_usd) AS max_cost_usd,
            AVG(ttft_ms) AS avg_ttft_ms,
            AVG(latency_ms) AS avg_latency_ms,
            AVG(tok_per_sec) AS avg_tok_per_sec
@@ -2113,18 +3754,6 @@ export function getOverview(db, filters = {}) {
       )
       .get(...params) || {};
 
-  // Per-request cost distribution (avg, p50, p95, max)
-  const costRows = db
-    .prepare(
-      `SELECT api_list_cost_usd
-       FROM requests
-       ${whereSql}
-       ORDER BY api_list_cost_usd ASC
-       LIMIT 500000`
-    )
-    .all(...params);
-  const sortedCosts = costRows.map((r) => Number(r.api_list_cost_usd || 0));
-
   const totalRequests = Number(kpiRow.total_requests || 0);
   const apiListCostUsd = roundNum(kpiRow.api_list_cost_usd || 0, 6);
   const billedCostUsd = roundNum(kpiRow.billed_cost_usd || 0, 6);
@@ -2132,11 +3761,22 @@ export function getOverview(db, filters = {}) {
   const compressionSavingsUsd = roundNum(kpiRow.compression_savings_usd || 0, 6);
   const totalSavingsUsd = roundNum(cacheSavingsUsd + compressionSavingsUsd, 6);
 
+  // Constant-memory SQL quantile lookups (avoids copying 500k rows into V8 heap)
+  let p50CostUsd = 0;
+  let p95CostUsd = 0;
+  if (totalRequests > 0) {
+    const qStmt = db.prepare(
+      `SELECT api_list_cost_usd FROM requests ${whereSql} ORDER BY api_list_cost_usd ASC LIMIT 1 OFFSET ?`
+    );
+    const p50Off = Math.floor((totalRequests - 1) * 0.5);
+    const p95Off = Math.floor((totalRequests - 1) * 0.95);
+    p50CostUsd = roundNum(qStmt.get(...params, p50Off)?.api_list_cost_usd || 0, 6);
+    p95CostUsd = roundNum(qStmt.get(...params, p95Off)?.api_list_cost_usd || 0, 6);
+  }
   const avgCostUsd = totalRequests > 0 ? roundNum(apiListCostUsd / totalRequests, 6) : 0;
-  const p50CostUsd = roundNum(quantile(sortedCosts, 0.5), 6);
-  const p95CostUsd = roundNum(quantile(sortedCosts, 0.95), 6);
-  const maxCostUsd = sortedCosts.length ? roundNum(sortedCosts[sortedCosts.length - 1], 6) : 0;
-  const minCostUsd = sortedCosts.length ? roundNum(sortedCosts[0], 6) : 0;
+  const maxCostUsd = totalRequests > 0 ? roundNum(kpiRow.max_cost_usd || 0, 6) : 0;
+  const minCostUsd = totalRequests > 0 ? roundNum(kpiRow.min_cost_usd || 0, 6) : 0;
+  const rolling5h = queryRolling5hStats(db, vis).global;
 
   const perRequestStats = {
     count: totalRequests,
@@ -2155,7 +3795,7 @@ export function getOverview(db, filters = {}) {
     max_try: roundNum(maxCostUsd * fxUsdTry, 4),
   };
 
-  const byAccount = listAccounts(db, { ...filters, privacyMask });
+  const byAccount = listAccounts(db, { ...effectiveFilters, privacyMask, maskAccountIdDirectly: maskIdDirectly });
 
   // Roll up subscription fees & effective paid ONLY across accounts with requests in current filter
   let subscriptionFeesUsd = 0;
@@ -2372,8 +4012,9 @@ export function getOverview(db, filters = {}) {
 
   // Top Expensive Requests
   const topExpensiveRequests = listRequests(db, {
-    ...filters,
+    ...effectiveFilters,
     privacyMask,
+    maskAccountIdDirectly: maskIdDirectly,
     sort: 'api_list_cost_usd',
     dir: 'DESC',
     limit: 15,
@@ -2459,13 +4100,14 @@ export function getOverview(db, filters = {}) {
   const liveCtx = getLiveContext(db, {
     ...filters,
     privacyMask,
+    maskAccountIdDirectly: maskIdDirectly,
     limit: 15,
   });
 
-  const swarmTrees = getSwarmTrees(db, { ...filters, privacyMask });
+  const swarmTrees = getSwarmTrees(db, { ...filters, privacyMask, maskAccountIdDirectly: maskIdDirectly });
 
   const quotas = queryLatestQuotaSnapshots(db, 100).map((q) =>
-    maybeMaskAccountFields(q, privacyMask)
+    maybeMaskAccountFields(q, privacyMask, maskIdDirectly)
   );
 
   const heatmap = timeseries.map((d) => ({
@@ -2483,6 +4125,7 @@ export function getOverview(db, filters = {}) {
   return {
     era: filters.era || 'all',
     kpis,
+    rolling5h,
     perRequestStats,
     byAccount,
     byModel,
@@ -2495,6 +4138,11 @@ export function getOverview(db, filters = {}) {
     activeContextSessions: liveCtx.activeSessions,
     swarmTrees,
     quotas,
+    collectionPaused: settings.collection_paused,
+    hideProbes: !vis.includeProbes,
+    mergeProxyHops: !vis.includeRawHops,
+    includeRawHops: vis.includeRawHops,
+    includeProbes: vis.includeProbes,
     fxUsdTry,
     fx_usd_try: fxUsdTry,
     milestoneAt,
@@ -2733,14 +4381,28 @@ export function listForensicCaptures(db, filters = {}) {
       debugLog('listForensicCaptures.analysis_json', err);
     }
 
+    if (privacyMask && analysis && typeof analysis === 'object') {
+      if (analysis.parsed && typeof analysis.parsed === 'object' && analysis.parsed.output_text) {
+        analysis = {
+          ...analysis,
+          parsed: { ...analysis.parsed, output_text: '[redacted]' },
+        };
+      }
+      if (analysis.output_text) {
+        analysis = { ...analysis, output_text: '[redacted]' };
+      }
+    }
+
     const item = {
       ...r,
+      raw_excerpt: privacyMask ? null : r.raw_excerpt,
+      analysis_json: privacyMask && analysis ? JSON.stringify(analysis) : r.analysis_json,
       has_signature: Boolean(r.has_signature),
       attribution,
       headers,
       analysis,
     };
-    return maybeMaskAccountFields(item, privacyMask);
+    return maybeMaskAccountFields(item, privacyMask, Boolean(filters.maskAccountIdDirectly));
   });
 
   return {
@@ -2752,7 +4414,11 @@ export function listForensicCaptures(db, filters = {}) {
 
 function escapeCsvCell(val) {
   if (val === null || val === undefined) return '';
-  const s = String(val);
+  let s = String(val);
+  // Guard spreadsheets against CSV formula injection on non-numeric strings
+  if (/^[=+\-@\t\r]/.test(s) && !/^-?\d+(?:\.\d+)?$/.test(s)) {
+    s = `'${s}`;
+  }
   if (/[",\r\n]/.test(s)) {
     return `"${s.replace(/"/g, '""')}"`;
   }
@@ -2760,14 +4426,29 @@ function escapeCsvCell(val) {
 }
 
 /**
- * Export filtered requests and overview summary as CSV or JSON string.
+ * Export filtered requests and overview summary as sanitized CSV or JSON string.
+ * Masks personal email account IDs directly whenever `privacyMask` is active.
  * @param {import('node:sqlite').DatabaseSync} db
  * @param {object} [filters]
  * @param {'csv'|'json'} [format='json']
  */
 export function exportData(db, filters = {}, format = 'json') {
   const fmt = String(format || filters.format || 'json').toLowerCase();
-  const { items } = listRequests(db, { ...filters, limit: 1000, offset: 0 });
+  const settings = getSettings(db);
+  const privacyMask =
+    filters.privacyMask !== undefined ? Boolean(filters.privacyMask) : settings.privacyMask;
+  const exportLimit = Math.min(50000, Math.max(1, Number(filters.limit) || 10000));
+  const safeFilters = {
+    ...filters,
+    privacyMask,
+    maskAccountIdDirectly: privacyMask,
+  };
+  const { items, total } = listRequests(db, {
+    ...safeFilters,
+    limit: exportLimit,
+    offset: 0,
+    _allowLargeExport: true,
+  });
 
   if (fmt === 'csv') {
     const columns = [
@@ -2786,6 +4467,7 @@ export function exportData(db, filters = {}, format = 'json') {
       'cache_write_tokens',
       'output_tokens',
       'reasoning_tokens',
+      'instructions_tokens',
       'compressed_tokens',
       'context_tokens',
       'context_window',
@@ -2794,10 +4476,13 @@ export function exportData(db, filters = {}, format = 'json') {
       'tpot_ms',
       'latency_ms',
       'tok_per_sec',
+      'speed_confidence',
       'api_list_cost_usd',
       'billed_cost_usd',
       'cache_savings_usd',
       'compression_savings_usd',
+      'is_probe',
+      'merged_into_id',
       'workspace',
       'title',
     ];
@@ -2806,12 +4491,24 @@ export function exportData(db, filters = {}, format = 'json') {
     return [headerLine, ...lines].join('\n');
   }
 
-  const overview = getOverview(db, filters);
+  const overview = getOverview(db, safeFilters);
   return JSON.stringify(
     {
       exported_at: new Date().toISOString(),
-      filters,
+      privacyMask,
+      total_matching_requests: total,
+      exported_requests: items.length,
+      filters: {
+        era: filters.era || 'all',
+        from: filters.from || null,
+        to: filters.to || null,
+        sourceTool: filters.sourceTool || filters.source || null,
+        modelId: filters.modelId || filters.model || null,
+        includeRawHops: overview.includeRawHops,
+        includeProbes: overview.includeProbes,
+      },
       kpis: overview.kpis,
+      rolling5h: overview.rolling5h,
       perRequestStats: overview.perRequestStats,
       byAccount: overview.byAccount,
       byModel: overview.byModel,

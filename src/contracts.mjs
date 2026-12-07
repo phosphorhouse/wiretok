@@ -7,11 +7,12 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const __contractsDir = path.dirname(fileURLToPath(import.meta.url));
-export const VERSION = '0.2.0';
+export const VERSION = '0.3.0';
 export const ROOT_DIR = path.resolve(__contractsDir, '..');
 export const DATA_DIR = process.env.WIRETOK_DATA_DIR
   ? path.resolve(process.env.WIRETOK_DATA_DIR)
   : path.join(os.homedir(), '.wiretok');
+export const BACKUPS_DIR = path.join(DATA_DIR, 'backups');
 export const DB_PATH = process.env.WIRETOK_DB_PATH
   ? path.resolve(process.env.WIRETOK_DB_PATH)
   : path.join(DATA_DIR, 'wiretok.sqlite');
@@ -42,9 +43,51 @@ export const SOURCE_TOOLS = /** @type {const} */ ([
   'claude-code',
   'codex',
   'opencode',
+  'cherry-studio',
+  'cursor',
+  'copilot-cli',
+  'sillytavern',
+  'hermes',
   'tee-proxy',
   'manual-ingest',
 ]);
+
+export const PROXY_SOURCE_TOOLS = Object.freeze(['omniroute', '9router', 'tee-proxy']);
+
+export const HARNESS_DEFAULT_CONTEXT_WINDOWS = Object.freeze({
+  antigravity: 524288,
+  'antigravity-ide': 524288,
+  'antigravity-cli': 524288,
+});
+
+export const MAX_SANE_TOK_PER_SEC = 1000;
+
+export const SPEED_CONFIDENCES = /** @type {const} */ ([
+  'high',
+  'medium',
+  'low',
+  'estimated',
+  'unknown',
+]);
+
+/**
+ * Detect physically implausible generation speeds caused by clock rounding or sub-50ms deltas.
+ * @param {number|null|undefined} tokPerSec
+ * @param {number|null|undefined} [latencyMs]
+ * @param {number|null|undefined} [generatedTokens]
+ * @returns {boolean}
+ */
+export function isWildSpeed(tokPerSec, latencyMs = null, generatedTokens = 0) {
+  if (tokPerSec === null || tokPerSec === undefined) return false;
+  const tps = Number(tokPerSec);
+  if (!Number.isFinite(tps) || tps <= 0 || tps > MAX_SANE_TOK_PER_SEC) return true;
+  if (latencyMs !== null && latencyMs !== undefined) {
+    const lat = Number(latencyMs);
+    const gen = Number(generatedTokens) || 0;
+    if (Number.isFinite(lat) && lat >= 0 && lat < 50 && gen > 20) return true;
+  }
+  return false;
+}
 
 export const ERAS = /** @type {const} */ (['live', 'pre_milestone']);
 export const PLAN_TYPES = /** @type {const} */ (['api', 'subscription', 'free']);
@@ -56,11 +99,32 @@ export const VERDICTS = /** @type {const} */ ([
   'UNVERIFIED',
 ]);
 
+function parseEnvDirList(raw) {
+  if (!raw || typeof raw !== 'string') return [];
+  return raw
+    .split(path.delimiter)
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .map((s) => path.resolve(s));
+}
+
+function mergeDirCandidates(envVarName, customVal, defaults) {
+  const fromEnv = parseEnvDirList(process.env[envVarName] || '');
+  const fromCustom = Array.isArray(customVal)
+    ? customVal.filter((s) => typeof s === 'string' && s.trim()).map((s) => path.resolve(s.trim()))
+    : typeof customVal === 'string' && customVal.trim()
+    ? parseEnvDirList(customVal)
+    : [];
+  return [...new Set([...fromEnv, ...fromCustom, ...defaults])];
+}
+
 /**
  * External read-only local data locations on Windows/Unix.
  * NEVER read oauth_creds.json, cookies, or secret tokens from these roots.
+ * @param {Record<string, string|string[]>} [customPaths]
  */
-export function getLocalSourcePaths() {
+export function getLocalSourcePaths(customPaths = {}) {
+  const cp = customPaths && typeof customPaths === 'object' ? customPaths : {};
   const home = os.homedir();
   const isMac = process.platform === 'darwin';
   const localAppData =
@@ -69,32 +133,81 @@ export function getLocalSourcePaths() {
   const appData =
     process.env.APPDATA ||
     (isMac ? path.join(home, 'Library', 'Application Support') : process.env.XDG_CONFIG_HOME || path.join(home, '.config'));
-  const extraOpencode = (process.env.WIRETOK_OPENCODE_DIRS || '')
-    .split(path.delimiter)
-    .map((s) => s.trim())
-    .filter(Boolean);
-  const opencodeDirs = [
+  const opencodeDirs = mergeDirCandidates('WIRETOK_OPENCODE_DIRS', cp.opencode || cp.opencodeDirs, [
     path.join(home, '.local', 'share', 'opencode'),
     path.join(localAppData, 'opencode'),
     path.join(appData, 'opencode'),
-    ...extraOpencode,
-  ];
+  ]);
+  const cherryStudioDirs = mergeDirCandidates('WIRETOK_CHERRY_DIR', cp['cherry-studio'] || cp.cherryStudioDir, [
+    path.join(appData, 'CherryStudio'),
+    path.join(localAppData, 'CherryStudio'),
+    path.join(home, '.config', 'CherryStudio'),
+  ]);
+  const cursorDirs = mergeDirCandidates('WIRETOK_CURSOR_DIR', cp.cursor || cp.cursorDir, [
+    path.join(appData, 'Cursor'),
+    path.join(home, '.cursor'),
+    path.join(home, '.config', 'Cursor'),
+  ]);
+  const copilotCliDirs = mergeDirCandidates('WIRETOK_COPILOT_DIR', cp['copilot-cli'] || cp.copilotCliDir, [
+    path.join(home, '.copilot'),
+    path.join(appData, 'github-copilot'),
+    path.join(home, '.config', 'github-copilot'),
+  ]);
+  const sillytavernDirs = mergeDirCandidates('WIRETOK_SILLYTAVERN_DIR', cp.sillytavern || cp.sillytavernDir, [
+    path.join(home, 'SillyTavern', 'data'),
+    path.join(appData, 'SillyTavern'),
+    path.join(home, '.local', 'share', 'SillyTavern'),
+  ]);
+  const hermesDirs = mergeDirCandidates('WIRETOK_HERMES_DIR', cp.hermes || cp.hermesDir, [
+    path.join(home, '.hermes'),
+    path.join(localAppData, 'hermes'),
+    path.join(appData, 'hermes'),
+    path.join(home, 'hermes-agent'),
+  ]);
   return {
     home,
     geminiDir: path.join(home, '.gemini'),
     googleAccountsJson: path.join(home, '.gemini', 'google_accounts.json'),
-    antigravityDir: path.join(home, '.gemini', 'antigravity'),
-    antigravityIdeDir: path.join(home, '.gemini', 'antigravity-ide'),
-    antigravityCliDir: path.join(home, '.gemini', 'antigravity-cli'),
-    omnirouteDb: path.join(home, '.omniroute', 'storage.sqlite'),
-    router9Dirs: [
+    antigravityDir:
+      typeof cp.antigravity === 'string' && cp.antigravity.trim()
+        ? path.resolve(cp.antigravity.trim())
+        : path.join(home, '.gemini', 'antigravity'),
+    antigravityIdeDir:
+      typeof cp['antigravity-ide'] === 'string' && cp['antigravity-ide'].trim()
+        ? path.resolve(cp['antigravity-ide'].trim())
+        : path.join(home, '.gemini', 'antigravity-ide'),
+    antigravityCliDir:
+      typeof cp['antigravity-cli'] === 'string' && cp['antigravity-cli'].trim()
+        ? path.resolve(cp['antigravity-cli'].trim())
+        : path.join(home, '.gemini', 'antigravity-cli'),
+    omnirouteDb:
+      typeof cp.omniroute === 'string' && cp.omniroute.trim()
+        ? path.resolve(cp.omniroute.trim())
+        : path.join(home, '.omniroute', 'storage.sqlite'),
+    router9Dirs: mergeDirCandidates('WIRETOK_9ROUTER_DIR', cp['9router'] || cp.router9Dirs, [
       path.join(home, '.9router'),
       path.join(appData, '9router'),
       path.join(localAppData, '9router'),
-    ],
-    claudeProjectsDir: path.join(home, '.claude', 'projects'),
-    codexSessionsDir: path.join(home, '.codex', 'sessions'),
-    opencodeDirs: [...new Set(opencodeDirs)],
+    ]),
+    claudeProjectsDir:
+      typeof cp['claude-code'] === 'string' && cp['claude-code'].trim()
+        ? path.resolve(cp['claude-code'].trim())
+        : path.join(home, '.claude', 'projects'),
+    codexSessionsDir:
+      typeof cp.codex === 'string' && cp.codex.trim()
+        ? path.resolve(cp.codex.trim())
+        : path.join(home, '.codex', 'sessions'),
+    opencodeDirs,
+    cherryStudioDir: cherryStudioDirs[0],
+    cherryStudioDirs,
+    cursorDir: cursorDirs[0],
+    cursorDirs,
+    copilotCliDir: copilotCliDirs[0],
+    copilotCliDirs,
+    sillytavernDir: sillytavernDirs[0],
+    sillytavernDirs,
+    hermesDir: hermesDirs[0],
+    hermesDirs,
   };
 }
 

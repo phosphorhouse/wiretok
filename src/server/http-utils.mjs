@@ -8,7 +8,7 @@ import { UI_DIR } from '../contracts.mjs';
 
 export const SECURITY_HEADERS = Object.freeze({
   'Content-Security-Policy':
-    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; font-src 'self' data:; object-src 'none'; base-uri 'self'; frame-ancestors 'self'",
+    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; img-src 'self' data: blob:; connect-src 'self'; font-src 'self' https://fonts.gstatic.com data:; object-src 'none'; base-uri 'self'; frame-ancestors 'self'",
   'X-Content-Type-Options': 'nosniff',
   'X-Frame-Options': 'SAMEORIGIN',
   'Referrer-Policy': 'no-referrer',
@@ -18,8 +18,8 @@ export const SECURITY_HEADERS = Object.freeze({
 const MIME_TYPES = new Map([
   ['.html', 'text/html; charset=utf-8'],
   ['.css', 'text/css; charset=utf-8'],
-  ['.js', 'application/javascript; charset=utf-8'],
-  ['.mjs', 'application/javascript; charset=utf-8'],
+  ['.js', 'text/javascript; charset=utf-8'],
+  ['.mjs', 'text/javascript; charset=utf-8'],
   ['.json', 'application/json; charset=utf-8'],
   ['.webmanifest', 'application/manifest+json; charset=utf-8'],
   ['.svg', 'image/svg+xml'],
@@ -168,24 +168,32 @@ export function serveStaticAsset(pathname, res, uiDir = UI_DIR, method = 'GET') 
     if (method === 'HEAD') {
       res.writeHead(200, {
         ...SECURITY_HEADERS,
-        'Content-Type': 'application/javascript; charset=utf-8',
+        'Content-Type': 'text/javascript; charset=utf-8',
         'Content-Length': Buffer.byteLength(js),
         'Cache-Control': 'no-store',
       });
       res.end();
       return true;
     }
-    sendText(res, 200, js, 'application/javascript; charset=utf-8');
+    sendText(res, 200, js, 'text/javascript; charset=utf-8');
     return true;
   }
 
-  let rel = pathname === '/' || pathname === '' ? 'index.html' : pathname.replace(/^\/+/, '');
+  let rel =
+    pathname === '/' || pathname === ''
+      ? 'index.html'
+      : pathname === '/hud' || pathname === '/hud/'
+      ? 'hud.html'
+      : pathname.startsWith('/ui/')
+      ? pathname.slice(4)
+      : pathname.replace(/^\/+/, '');
   try {
     rel = decodeURIComponent(rel);
   } catch (err) {
     debugLog('decodeURIComponent', err);
     return false;
   }
+  if (rel.includes('\0')) return false;
 
   const rootResolved = path.resolve(uiDir);
   const target = path.resolve(rootResolved, rel);
@@ -244,14 +252,19 @@ export function serveStaticAsset(pathname, res, uiDir = UI_DIR, method = 'GET') 
 }
 
 /**
- * SSE Broadcast Hub for live telemetry pushes on /api/events.
- * Enforces a hard upper bound on concurrent connected clients.
+ * SSE Broadcast Hub for live telemetry pushes on /api/stream and /api/events.
+ * Enforces a hard upper bound on concurrent connected clients and supports revoking LAN viewers.
+ * @param {number} [heartbeatMs]
+ * @param {number} [maxClients]
+ * @param {{ transformForLan?: (eventName: string, payload: object) => object | null | undefined }} [hubOpts]
  */
-export function createSseHub(heartbeatMs = 25000, maxClients = 32) {
-  const clients = new Set();
+export function createSseHub(heartbeatMs = 15000, maxClients = 16, hubOpts = {}) {
+  const clients = new Map(); // res -> { isLan: boolean }
+  const transformForLan =
+    typeof hubOpts?.transformForLan === 'function' ? hubOpts.transformForLan : null;
 
   const heartbeat = setInterval(() => {
-    for (const res of clients) {
+    for (const res of clients.keys()) {
       if (res.writableEnded || res.destroyed) {
         clients.delete(res);
         continue;
@@ -266,14 +279,18 @@ export function createSseHub(heartbeatMs = 25000, maxClients = 32) {
   }, heartbeatMs);
   if (typeof heartbeat.unref === 'function') heartbeat.unref();
 
-  function addClient(req, res, initialPayload = {}) {
-    for (const c of clients) {
+  function addClient(req, res, initialPayload = {}, opts = {}) {
+    for (const c of clients.keys()) {
       if (c.writableEnded || c.destroyed) clients.delete(c);
     }
     if (clients.size >= maxClients) {
       sendProblem(res, 503, 'Service Unavailable', `Too many concurrent SSE clients (max ${maxClients})`);
       return false;
     }
+
+    const isLan = Boolean(opts.isLan);
+    const connectPayload =
+      isLan && transformForLan ? transformForLan('connected', initialPayload) : initialPayload;
 
     req.socket?.setTimeout?.(0);
     res.writeHead(200, {
@@ -284,10 +301,12 @@ export function createSseHub(heartbeatMs = 25000, maxClients = 32) {
       'X-Accel-Buffering': 'no',
     });
     res.write(':ok\n\n');
+    const safeInitial =
+      connectPayload && typeof connectPayload === 'object' ? connectPayload : {};
     res.write(
-      `event: connected\ndata: ${JSON.stringify({ ts: new Date().toISOString(), ...initialPayload })}\n\n`
+      `event: connected\ndata: ${JSON.stringify({ ts: new Date().toISOString(), ...safeInitial })}\n\n`
     );
-    clients.add(res);
+    clients.set(res, { isLan });
 
     const cleanup = () => {
       clients.delete(res);
@@ -301,12 +320,32 @@ export function createSseHub(heartbeatMs = 25000, maxClients = 32) {
 
   function broadcast(eventName, payload = {}) {
     if (clients.size === 0) return 0;
-    const frame = `event: ${eventName}\ndata: ${JSON.stringify({ ts: new Date().toISOString(), ...payload })}\n\n`;
+    const ts = new Date().toISOString();
+    let localFrame = null;
+    let lanFrameResolved = false;
+    let lanFrame = null;
     let sent = 0;
-    for (const res of clients) {
+    for (const [res, meta] of clients.entries()) {
       if (res.writableEnded || res.destroyed) {
         clients.delete(res);
         continue;
+      }
+      let frame;
+      if (meta.isLan && transformForLan) {
+        if (!lanFrameResolved) {
+          lanFrameResolved = true;
+          const redacted = transformForLan(eventName, payload);
+          if (redacted !== null && redacted !== undefined && typeof redacted === 'object') {
+            lanFrame = `event: ${eventName}\ndata: ${JSON.stringify({ ts, ...redacted })}\n\n`;
+          }
+        }
+        if (lanFrame === null) continue;
+        frame = lanFrame;
+      } else {
+        if (localFrame === null) {
+          localFrame = `event: ${eventName}\ndata: ${JSON.stringify({ ts, ...payload })}\n\n`;
+        }
+        frame = localFrame;
       }
       try {
         res.write(frame);
@@ -319,9 +358,24 @@ export function createSseHub(heartbeatMs = 25000, maxClients = 32) {
     return sent;
   }
 
+  function closeLanClients() {
+    let closedCount = 0;
+    for (const [res, meta] of clients.entries()) {
+      if (!meta.isLan) continue;
+      clients.delete(res);
+      closedCount += 1;
+      try {
+        res.end();
+      } catch (err) {
+        debugLog('sseCloseLan', err);
+      }
+    }
+    return closedCount;
+  }
+
   function closeAll() {
     clearInterval(heartbeat);
-    for (const res of clients) {
+    for (const res of clients.keys()) {
       try {
         res.end();
       } catch (err) {
@@ -334,6 +388,7 @@ export function createSseHub(heartbeatMs = 25000, maxClients = 32) {
   return {
     addClient,
     broadcast,
+    closeLanClients,
     closeAll,
     get clientCount() {
       return clients.size;

@@ -20,3 +20,8 @@ data/qa-shots/
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# Rust build artifacts & compiled executables
+src-rust/target/
+*.exe
+graphify-out/

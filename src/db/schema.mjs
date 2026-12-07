@@ -9,7 +9,9 @@ import {
   DB_PATH,
   DEFAULT_FX_USD_TRY,
   SEED_MODELS,
+  VERSION,
 } from '../contracts.mjs';
+import { ensurePreV03Backup, runDedup } from './maintenance.mjs';
 
 const instances = new Map();
 
@@ -33,7 +35,7 @@ export function openDatabase(dbPath = DB_PATH, opts = {}) {
   }
 
   const db = new DatabaseSync(resolvedPath);
-  initSchema(db);
+  initSchema(db, { dbPath: resolvedPath, skipV03AutoDedup: Boolean(opts.skipV03AutoDedup) });
 
   if (resolvedPath !== ':memory:' && !opts.freshInstance) {
     instances.set(resolvedPath, db);
@@ -56,17 +58,29 @@ function debugLog(context, err) {
  * @param {DatabaseSync} [db]
  * @param {string} [dbPath=DB_PATH]
  */
-export function closeDatabase(db, dbPath = DB_PATH) {
-  const resolvedPath = dbPath === ':memory:' ? ':memory:' : path.resolve(dbPath);
-  const target = db || instances.get(resolvedPath);
+export function closeDatabase(db, dbPath) {
+  const hasExplicitPath = dbPath !== undefined && dbPath !== null && dbPath !== '';
+  const resolvedPath = hasExplicitPath
+    ? dbPath === ':memory:'
+      ? ':memory:'
+      : path.resolve(dbPath)
+    : db
+    ? null
+    : path.resolve(DB_PATH);
+  const target = db || (resolvedPath ? instances.get(resolvedPath) : null);
   if (target) {
     try {
       target.close();
     } catch (err) {
       debugLog('closeDatabase', err);
     }
+    for (const [k, v] of instances.entries()) {
+      if (v === target) instances.delete(k);
+    }
   }
-  instances.delete(resolvedPath);
+  if (resolvedPath) {
+    instances.delete(resolvedPath);
+  }
 }
 
 /**
@@ -211,11 +225,193 @@ function runV02Migrations(db, now) {
   }
 }
 
+const DEFAULT_ALERTS_JSON = JSON.stringify({
+  enabled: true,
+  compaction_warn: true,
+  compaction_crit: true,
+  daily_budget_usd: 0,
+  quota_low_pct: 15,
+});
+
+const DEFAULT_HUD_PREFS_JSON = JSON.stringify({
+  always_on_top: true,
+  opacity: 0.94,
+  compact: false,
+  show_speed: true,
+  show_eta: true,
+});
+
+const DEFAULT_AGY_COMPACT_HOOK_JSON = JSON.stringify({
+  mode: 'off',
+  cooldown_minutes: 10,
+  skip_subagents: true,
+});
+
+/**
+ * Run idempotent v0.3 schema column additions, indexes, meta defaults,
+ * and automatic one-time safe deduplication + wild-speed cleanup migration.
+ * @param {DatabaseSync} db
+ * @param {string} now
+ * @param {{ dbPath?: string, skipV03AutoDedup?: boolean }} [opts]
+ */
+export function runV03Migrations(db, now = new Date().toISOString(), opts = {}) {
+  const reqCols = new Set(db.prepare('PRAGMA table_info(requests)').all().map((c) => c.name));
+  if (!reqCols.has('merged_into_id')) {
+    db.exec('ALTER TABLE requests ADD COLUMN merged_into_id INTEGER');
+  }
+  if (!reqCols.has('is_probe')) {
+    db.exec('ALTER TABLE requests ADD COLUMN is_probe INTEGER NOT NULL DEFAULT 0');
+  }
+  if (!reqCols.has('dedup_sig')) {
+    db.exec('ALTER TABLE requests ADD COLUMN dedup_sig TEXT');
+  }
+  if (!reqCols.has('speed_confidence')) {
+    db.exec("ALTER TABLE requests ADD COLUMN speed_confidence TEXT NOT NULL DEFAULT 'unknown'");
+  }
+
+  const sessCols = new Set(db.prepare('PRAGMA table_info(sessions)').all().map((c) => c.name));
+  if (!sessCols.has('instructions_tokens')) {
+    db.exec('ALTER TABLE sessions ADD COLUMN instructions_tokens INTEGER NOT NULL DEFAULT 0');
+  }
+  if (!sessCols.has('compaction_count')) {
+    db.exec('ALTER TABLE sessions ADD COLUMN compaction_count INTEGER NOT NULL DEFAULT 0');
+  }
+  if (!sessCols.has('last_compaction_at')) {
+    db.exec('ALTER TABLE sessions ADD COLUMN last_compaction_at TEXT');
+  }
+  if (!sessCols.has('last_compaction_step')) {
+    db.exec('ALTER TABLE sessions ADD COLUMN last_compaction_step INTEGER');
+  }
+  if (!sessCols.has('last_compaction_summary_tokens')) {
+    db.exec('ALTER TABLE sessions ADD COLUMN last_compaction_summary_tokens INTEGER NOT NULL DEFAULT 0');
+  }
+  if (!sessCols.has('compacted_since_last_response')) {
+    db.exec('ALTER TABLE sessions ADD COLUMN compacted_since_last_response INTEGER NOT NULL DEFAULT 0');
+  }
+  if (!sessCols.has('observed_compaction_peak')) {
+    db.exec('ALTER TABLE sessions ADD COLUMN observed_compaction_peak INTEGER NOT NULL DEFAULT 0');
+  }
+  if (!sessCols.has('effort')) {
+    db.exec('ALTER TABLE sessions ADD COLUMN effort TEXT');
+  }
+  if (!sessCols.has('detected_plan')) {
+    db.exec("ALTER TABLE sessions ADD COLUMN detected_plan TEXT NOT NULL DEFAULT ''");
+  }
+  if (!sessCols.has('metadata_json')) {
+    db.exec('ALTER TABLE sessions ADD COLUMN metadata_json TEXT');
+  }
+
+  const accCols = new Set(db.prepare('PRAGMA table_info(accounts)').all().map((c) => c.name));
+  if (!accCols.has('detected_plan')) {
+    db.exec("ALTER TABLE accounts ADD COLUMN detected_plan TEXT NOT NULL DEFAULT ''");
+  }
+  if (!accCols.has('detected_tier_source')) {
+    db.exec("ALTER TABLE accounts ADD COLUMN detected_tier_source TEXT NOT NULL DEFAULT ''");
+  }
+  if (!accCols.has('detected_tier_confidence')) {
+    db.exec("ALTER TABLE accounts ADD COLUMN detected_tier_confidence TEXT NOT NULL DEFAULT ''");
+  }
+  if (!accCols.has('fast_tier')) {
+    db.exec('ALTER TABLE accounts ADD COLUMN fast_tier INTEGER NOT NULL DEFAULT 0');
+  }
+  if (!accCols.has('quota_5h_remaining_pct')) {
+    db.exec('ALTER TABLE accounts ADD COLUMN quota_5h_remaining_pct REAL');
+  }
+  if (!accCols.has('quota_5h_reset_at')) {
+    db.exec('ALTER TABLE accounts ADD COLUMN quota_5h_reset_at TEXT');
+  }
+  if (!accCols.has('quota_7d_remaining_pct')) {
+    db.exec('ALTER TABLE accounts ADD COLUMN quota_7d_remaining_pct REAL');
+  }
+  if (!accCols.has('quota_7d_reset_at')) {
+    db.exec('ALTER TABLE accounts ADD COLUMN quota_7d_reset_at TEXT');
+  }
+  if (!accCols.has('metadata_json')) {
+    db.exec('ALTER TABLE accounts ADD COLUMN metadata_json TEXT');
+  }
+
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_requests_merged_into_id ON requests(merged_into_id);
+    CREATE INDEX IF NOT EXISTS idx_requests_is_probe ON requests(is_probe);
+    CREATE INDEX IF NOT EXISTS idx_requests_dedup_sig ON requests(dedup_sig);
+    CREATE INDEX IF NOT EXISTS idx_requests_response_id ON requests(response_id);
+    CREATE INDEX IF NOT EXISTS idx_requests_source_created ON requests(source_tool, created_at);
+    CREATE INDEX IF NOT EXISTS idx_requests_visible_created ON requests(merged_into_id, is_probe, created_at);
+  `);
+
+  const insertMetaStmt = db.prepare(`
+    INSERT OR IGNORE INTO meta (key, value, updated_at)
+    VALUES (?, ?, ?)
+  `);
+  const v03Defaults = [
+    ['collection_paused', '0'],
+    ['disabled_sources', '[]'],
+    ['poll_interval_ms', '6000'],
+    ['context_window_overrides', '{}'],
+    ['compact_targets', '{}'],
+    ['agy_compact_hook', DEFAULT_AGY_COMPACT_HOOK_JSON],
+    ['compaction_warn_pct', '65'],
+    ['compaction_crit_pct', '80'],
+    ['hide_probes', '1'],
+    ['merge_proxy_hops', '1'],
+    ['currency', 'USD'],
+    ['alerts', DEFAULT_ALERTS_JSON],
+    ['hud_prefs', DEFAULT_HUD_PREFS_JSON],
+    ['custom_paths', '{}'],
+    ['recent_limit', '6'],
+    ['use_rust_scanner', '0'],
+    ['schema_version', VERSION],
+  ];
+  for (const [k, v] of v03Defaults) {
+    insertMetaStmt.run(k, v, now);
+  }
+
+  const getMetaStmt = db.prepare('SELECT value FROM meta WHERE key = ? LIMIT 1');
+  const upsertMetaStmt = db.prepare(`
+    INSERT INTO meta (key, value, updated_at)
+    VALUES (?, ?, ?)
+    ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+  `);
+
+  // One-time safe v0.3 dedup + wild-speed cleanup on pre-existing populated databases
+  const dedupDone = getMetaStmt.get('v03_dedup_done');
+  if (!dedupDone) {
+    const existingRow = db.prepare('SELECT COUNT(*) AS cnt FROM requests').get();
+    const hasRows = Number(existingRow?.cnt || 0) > 0;
+    if (hasRows && !opts.skipV03AutoDedup) {
+      if (opts.dbPath && opts.dbPath !== ':memory:') {
+        ensurePreV03Backup(db, opts.dbPath);
+      }
+      const res = runDedup(db, {
+        dryRun: false,
+        includeCrossSource: true,
+        cleanWildSpeed: true,
+        skipBackup: true,
+        dbPath: opts.dbPath,
+      });
+      upsertMetaStmt.run(
+        'v03_dedup_summary',
+        JSON.stringify({
+          at: now,
+          omniroute_dupes: res.omniroute_dupes,
+          opencode_dupes: res.opencode_dupes,
+          cross_source_dupes: res.cross_source_dupes,
+          wild_speed_rows: res.wild_speed_rows,
+          total_merged: res.total_merged,
+        }),
+        now
+      );
+    }
+    upsertMetaStmt.run('v03_dedup_done', '1', now);
+  }
+}
+
 /**
  * Initialize PRAGMAs, tables, indexes, and baseline seed rows.
  * @param {DatabaseSync} db
+ * @param {{ dbPath?: string, skipV03AutoDedup?: boolean }} [opts]
  */
-export function initSchema(db) {
+export function initSchema(db, opts = {}) {
   db.exec(`
     PRAGMA journal_mode = WAL;
     PRAGMA busy_timeout = 5000;
@@ -478,8 +674,9 @@ export function initSchema(db) {
   insertMetaStmt.run('fx_usd_try', String(DEFAULT_FX_USD_TRY), now);
   insertMetaStmt.run('privacy_mask', '1', now);
 
-  // Run idempotent v0.2 column & data migrations
+  // Run idempotent v0.2 and v0.3 column & data migrations
   runV02Migrations(db, now);
+  runV03Migrations(db, now, opts);
 
   // Seed baseline November 2026 models via INSERT OR IGNORE
   const insertModelStmt = db.prepare(`

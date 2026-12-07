@@ -124,8 +124,8 @@ export function retagLegacy(db, opts = {}) {
     sessClauses.push('account_id = ?');
     sessParams.push(String(oldAcc));
   } else if (opts.onlyUnattributed || opts.scope === 'unattributed') {
-    reqClauses.push(`(account_id IN ('unknown', 'legacy_unattributed', '') OR era = 'pre_milestone')`);
-    sessClauses.push(`(account_id IN ('unknown', 'legacy_unattributed', '') OR era = 'pre_milestone')`);
+    reqClauses.push(`account_id IN ('unknown', 'legacy_unattributed', '')`);
+    sessClauses.push(`account_id IN ('unknown', 'legacy_unattributed', '')`);
   } else if (opts.scope === 'pre_milestone') {
     reqClauses.push(`era = 'pre_milestone'`);
     sessClauses.push(`era = 'pre_milestone'`);

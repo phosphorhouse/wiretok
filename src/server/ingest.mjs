@@ -52,7 +52,8 @@ function toIso(v) {
  * Recursively strip sensitive credential keys from arbitrary metadata objects.
  */
 export function stripSecrets(value, depth = 0) {
-  if (depth > 6 || value === null || value === undefined) return value;
+  if (value === null || value === undefined) return value;
+  if (depth > 8) return typeof value === 'object' ? '[max-depth]' : value;
   if (Array.isArray(value)) return value.map((item) => stripSecrets(item, depth + 1));
   if (typeof value !== 'object') return value;
   const out = Object.create(null);
@@ -62,6 +63,26 @@ export function stripSecrets(value, depth = 0) {
     out[k] = stripSecrets(v, depth + 1);
   }
   return out;
+}
+
+function sanitizeMetaJson(rawMeta) {
+  if (rawMeta === null || rawMeta === undefined || rawMeta === '') return null;
+  if (typeof rawMeta === 'string') {
+    try {
+      const parsed = JSON.parse(rawMeta);
+      return JSON.stringify(stripSecrets(parsed));
+    } catch {
+      // Non-JSON string metadata: drop if it matches common secret patterns
+      if (/(?:bearer\s+\S{8,}|\bsk-[a-z0-9_-]{12,}|access_token|refresh_token|api_key)/i.test(rawMeta)) {
+        return null;
+      }
+      return rawMeta.slice(0, 4000);
+    }
+  }
+  if (typeof rawMeta === 'object') {
+    return JSON.stringify(stripSecrets(rawMeta));
+  }
+  return null;
 }
 
 /**
@@ -180,10 +201,27 @@ export function normalizeIngestEvent(raw, opts = {}) {
       )
     )
   );
-  const contextTokens = Math.max(
-    0,
-    Math.round(num(src.context_tokens, inputTokens + cacheReadTokens + cacheWriteTokens))
-  );
+  const inputIncludesCache =
+    src.input_includes_cache === true ||
+    Boolean(u.input_tokens_details || u.prompt_tokens_details || u.promptTokenCount !== undefined);
+  const reasoningIncludedInOutput =
+    src.reasoning_included_in_output !== undefined
+      ? Boolean(src.reasoning_included_in_output)
+      : Boolean(
+          outDetails.reasoning_tokens !== undefined &&
+            reasoningTokens > 0 &&
+            outputTokens >= reasoningTokens
+        );
+  const uncachedInputTokens =
+    src.uncached_input_tokens !== undefined
+      ? Math.max(0, Math.round(num(src.uncached_input_tokens)))
+      : inputIncludesCache
+      ? Math.max(0, inputTokens - cacheReadTokens)
+      : undefined;
+  const defaultContextTokens = inputIncludesCache
+    ? inputTokens + cacheWriteTokens
+    : inputTokens + cacheReadTokens + cacheWriteTokens;
+  const contextTokens = Math.max(0, Math.round(num(src.context_tokens, defaultContextTokens)));
 
   const sourceTool = String(src.source_tool || src.source || 'manual-ingest');
   const accountId = String(
@@ -209,6 +247,9 @@ export function normalizeIngestEvent(raw, opts = {}) {
 
   return {
     dedup_key: dedupKey,
+    dedup_sig: typeof src.dedup_sig === 'string' && src.dedup_sig.trim() ? src.dedup_sig.trim() : undefined,
+    is_probe: src.is_probe !== undefined ? (src.is_probe ? 1 : 0) : undefined,
+    speed_confidence: typeof src.speed_confidence === 'string' ? src.speed_confidence : undefined,
     created_at: createdAt,
     era,
     source_tool: sourceTool,
@@ -228,12 +269,9 @@ export function normalizeIngestEvent(raw, opts = {}) {
     provider: String(src.provider || ''),
     plan_type: typeof src.plan_type === 'string' ? src.plan_type : undefined,
     input_tokens: inputTokens,
-    uncached_input_tokens:
-      src.uncached_input_tokens !== undefined
-        ? Math.max(0, Math.round(num(src.uncached_input_tokens)))
-        : u.input_tokens_details || u.prompt_tokens_details || u.promptTokenCount !== undefined
-        ? Math.max(0, inputTokens - cacheReadTokens)
-        : undefined,
+    uncached_input_tokens: uncachedInputTokens,
+    input_includes_cache: inputIncludesCache,
+    reasoning_included_in_output: reasoningIncludedInOutput,
     output_tokens: outputTokens,
     cache_read_tokens: cacheReadTokens,
     cache_write_tokens: cacheWriteTokens,
@@ -249,7 +287,10 @@ export function normalizeIngestEvent(raw, opts = {}) {
     ttfa_ms: numOrNull(src.ttfa_ms),
     tpot_ms: numOrNull(src.tpot_ms),
     latency_ms: numOrNull(src.latency_ms ?? src.duration_ms ?? src.duration),
-    tok_per_sec: numOrNull(src.tok_per_sec ?? src.tokens_per_sec),
+    tok_per_sec:
+      src.tok_per_sec === null || src.tokens_per_sec === null
+        ? null
+        : numOrNull(src.tok_per_sec ?? src.tokens_per_sec) ?? undefined,
     provider_cost_usd: numOrNull(src.provider_cost_usd ?? src.cost_usd ?? src.cost),
     service_tier: src.service_tier || null,
     prompt_cache_retention: src.prompt_cache_retention || null,
@@ -260,11 +301,7 @@ export function normalizeIngestEvent(raw, opts = {}) {
     authenticity_score: numOrNull(src.authenticity_score),
     verdict: src.verdict || null,
     status_code: Math.round(num(src.status_code, 200)),
-    meta_json: src.meta_json
-      ? typeof src.meta_json === 'string'
-        ? src.meta_json
-        : JSON.stringify(stripSecrets(src.meta_json))
-      : null,
+    meta_json: sanitizeMetaJson(src.meta_json ?? src.metadata_json),
   };
 }
 

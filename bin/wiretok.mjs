@@ -32,12 +32,19 @@ const BOOLEAN_FLAGS = new Set([
   'all',
   'apply',
   'force',
+  'full',
   'save',
   'no-save',
   'oneliner',
   'dry-run',
   'reset-cursors',
   'no-sync',
+  'no-cross-source',
+  'no-wild-speed',
+  'include-raw-hops',
+  'include-probes',
+  'probes',
+  'confirm',
   'help',
   'lan',
   'list',
@@ -159,22 +166,27 @@ function readStdinSyncSafe() {
 }
 
 function printHelp() {
-  console.log(`Wiretok CLI v${VERSION} — Context, Token, Cache, Cost & SSE Forensics
+  console.log(`Wiretok CLI v${VERSION} - Context, Token, Cache, Cost & SSE Forensics
 
 Usage:
   wiretok <command> [options]
 
 Commands:
   init           One-shot auto-detect local tools, initial sync & setup summary (--apply optional)
-  status         Overview KPIs, costs, cache hit %, and active context (--oneliner supported)
+  status         Overview KPIs, costs, cache hit %, 5h burn rate & 3-segment context (--oneliner supported)
   today          Today's token usage and API list value
   accounts       Per-account tokens, cache %, API list value, subscription fee, multiplier, quotas
   models         Model pricing catalog ($/1M, $/req, credit multiplier) and usage
   requests       Request log with per-request cost, context %, TTFT, TPOT, tok/s
   sessions       Active & historical sessions + Swarm cost trees
-  live           Active context occupancy monitor (/compact warnings at >=65% and >=80%)
+  live           Active 3-segment context occupancy monitor with compaction risk ETA
   quota          List or upsert quota snapshots (--list | --set --account <id> ...)
-  sync           Incremental read-only sync across Antigravity, OmniRoute, Claude, Codex, OpenCode, 9Router
+  sync           Incremental read-only sync across all supported local harnesses (--full to reset cursors)
+  pause          Pause automatic telemetry collection (persisted in SQLite meta)
+  resume         Resume automatic telemetry collection
+  dedup          Soft-merge duplicate/proxy-hop rows & clean wild speed spikes (--dry-run supported)
+  backup         Create a safe timestamped snapshot under ~/.wiretok/backups/
+  purge          Delete rows or truncate logs (--probes | --scope <name> --confirm)
   sync-models    Fetch live model prices (OpenRouter, LMSpeed, TokenPricing) & USD/TRY FX
   retag          Assign historical/unattributed requests to an account
   inspect-sse    Analyze raw SSE capture file (or '-' for stdin)
@@ -192,6 +204,8 @@ Common Flags:
   --account <id>         Filter or target account ID
   --model <id>           Filter or probe model ID
   --source <tool>        Filter by source tool
+  --include-raw-hops     Include merged proxy-hop rows in totals/lists
+  --include-probes       Include synthetic/probe rows in totals/lists
   -v, --version          Print CLI version (${VERSION})
 `);
 }
@@ -206,10 +220,13 @@ function buildFilterOpts(flags) {
     sourceTool: flags.source || flags.sourceTool,
     workspace: flags.workspace,
     q: flags.q,
+    status: flags.status,
     limit: flags.limit ? Number(flags.limit) : undefined,
     offset: flags.offset ? Number(flags.offset) : undefined,
     sort: flags.sort,
     dir: flags.dir,
+    ...(flags['include-raw-hops'] ? { includeRawHops: true } : {}),
+    ...(flags['include-probes'] ? { includeProbes: true } : {}),
   };
 }
 
@@ -381,14 +398,30 @@ async function main() {
         );
         if (k.avgTtftMs !== null || k.avgTokPerSec !== null) {
           console.log(
-            `Speed:                 avg TTFT ${k.avgTtftMs ?? '—'} ms | avg ${k.avgTokPerSec ?? '—'} tok/s`
+            `Speed:                 avg TTFT ${k.avgTtftMs ?? '-'} ms | avg ${k.avgTokPerSec ?? '-'} tok/s`
           );
         }
+        if (ov.rolling5h) {
+          console.log(
+            `Rolling 5h Window:     ${fmtTok(ov.rolling5h.tokens)} tok (${fmtNum(ov.rolling5h.requests)} reqs, ${fmtUsd(ov.rolling5h.api_list_cost_usd)}, ${fmtTok(ov.rolling5h.burn_rate_tok_min)} tok/min)`
+          );
+        }
+        console.log(
+          `Collection:            ${ov.collectionPaused ? 'PAUSED' : 'ACTIVE'} | hide_probes=${ov.hideProbes ? 'on' : 'off'} | merge_hops=${ov.mergeProxyHops ? 'on' : 'off'}`
+        );
         const liveList = ov.activeSessions || ov.activeContextSessions || [];
         if (liveList.length) {
           const top = liveList[0];
+          const etaTxt =
+            top.turns_until_compaction_eta !== null && top.turns_until_compaction_eta !== undefined
+              ? ` | ETA ~${top.turns_until_compaction_eta} turns`
+              : '';
+          const compTxt = top.compaction_count > 0 ? ` | compactions=${top.compaction_count}` : '';
           console.log(
-            `Latest Active Context: ${top.source_tool} ${fmtTok(top.latest_context_tokens)}/${fmtTok(top.context_window)} (${top.utilization_pct}%) [${top.warning_level}]`
+            `Latest Active Context: ${top.source_tool} ${fmtTok(top.latest_context_tokens)}/${fmtTok(top.effective_context_window ?? top.context_window)} (${top.utilization_pct}%, ${top.window_source || 'model_seed'}) [${top.warning_level}]`
+          );
+          console.log(
+            `  3-Segment Breakdown: instr ${fmtTok(top.instructions_tokens)} (${top.instructions_pct ?? 0}%) | conv ${fmtTok(top.conversation_tokens)} (${top.conversation_pct ?? 0}%) | free ${fmtTok(top.free_tokens)} (${top.free_pct ?? 0}%)${etaTxt}${compTxt}`
           );
         }
         break;
@@ -555,13 +588,15 @@ async function main() {
         }
         printTable(
           [
-            { label: 'Session', get: (s) => String(s.title || s.session_id).slice(0, 30) },
+            { label: 'Session', get: (s) => String(s.title || s.session_id).slice(0, 28) },
             { label: 'Tool', get: (s) => s.source_tool },
-            { label: 'Model', get: (s) => s.primary_model_id || 'unknown' },
-            { label: 'Occupancy', right: true, get: (s) => `${fmtTok(s.latest_context_tokens)}/${fmtTok(s.context_window)}` },
+            { label: 'Model', get: (s) => s.model_id || s.primary_model_id || 'unknown' },
+            { label: 'Occupancy', right: true, get: (s) => `${fmtTok(s.latest_context_tokens)}/${fmtTok(s.effective_context_window ?? s.context_window)}` },
+            { label: 'Instr/Conv/Free', right: true, get: (s) => `${fmtTok(s.instructions_tokens)}/${fmtTok(s.conversation_tokens)}/${fmtTok(s.free_tokens)}` },
             { label: 'Ctx%', right: true, get: (s) => `${s.utilization_pct}%` },
+            { label: 'ETA', right: true, get: (s) => (s.turns_until_compaction_eta != null ? `~${s.turns_until_compaction_eta}t` : '-') },
             { label: 'Cache%', right: true, get: (s) => `${s.cache_hit_pct}%` },
-            { label: 'Alert', get: (s) => (s.utilization_pct >= 80 ? 'CRITICAL (/compact)' : s.utilization_pct >= 65 ? 'WARN (/compact)' : 'ok') },
+            { label: 'Alert', get: (s) => (s.warning_level === 'critical' ? 'CRITICAL (/compact)' : s.warning_level === 'warning' ? 'WARN (/compact)' : 'ok') },
           ],
           active
         );
@@ -633,8 +668,107 @@ async function main() {
         break;
       }
 
+      case 'pause': {
+        const updated = dbApi.updateSettings(db, { collection_paused: true });
+        if (jsonMode) {
+          console.log(JSON.stringify({ ok: true, collection_paused: updated.collection_paused }));
+        } else {
+          console.log('Wiretok collection paused (persisted in meta.collection_paused).');
+        }
+        break;
+      }
+
+      case 'resume': {
+        const updated = dbApi.updateSettings(db, { collection_paused: false });
+        if (jsonMode) {
+          console.log(JSON.stringify({ ok: true, collection_paused: updated.collection_paused }));
+        } else {
+          console.log('Wiretok collection resumed (meta.collection_paused = 0).');
+        }
+        break;
+      }
+
+      case 'backup': {
+        const settings = dbApi.getSettings(db);
+        const backup = dbApi.createBackup(db, {
+          dbPath: flags.db,
+          label: typeof flags.label === 'string' ? flags.label : '',
+          privacyMask: false,
+        });
+        if (jsonMode) {
+          console.log(JSON.stringify({ ok: true, backup, privacyMask: settings.privacyMask }, null, 2));
+        } else if (backup.skipped) {
+          console.log(`Backup skipped: ${backup.reason}`);
+        } else {
+          console.log(`Backup created: ${backup.name} (${fmtNum(backup.bytes)} bytes) -> ${backup.path}`);
+        }
+        break;
+      }
+
+      case 'dedup': {
+        const dryRun = Boolean(flags['dry-run']);
+        const result = dbApi.runDedup(db, {
+          dryRun,
+          includeCrossSource: !flags['no-cross-source'],
+          cleanWildSpeed: !flags['no-wild-speed'],
+          dbPath: flags.db,
+        });
+        if (jsonMode) {
+          console.log(JSON.stringify(result, null, 2));
+          break;
+        }
+        const tag = dryRun ? '[DRY-RUN]' : '[APPLIED]';
+        console.log(`=== Wiretok Dedup ${tag} ===`);
+        console.log(`OmniRoute dupes:    ${fmtNum(result.omniroute_dupes)}`);
+        console.log(`OpenCode dupes:     ${fmtNum(result.opencode_dupes)}`);
+        console.log(`Cross-source hops:  ${fmtNum(result.cross_source_dupes)}`);
+        console.log(`Probe rows found:   ${fmtNum(result.probe_rows)}${dryRun ? '' : ` (${fmtNum(result.probes_marked)} newly marked)`}`);
+        console.log(`Wild speed rows:    ${fmtNum(result.wild_speed_rows)}`);
+        console.log(`Total merged:       ${fmtNum(result.total_merged)}`);
+        if (!dryRun && result.backup?.name) {
+          console.log(`Auto-backup:        ${result.backup.name} (${fmtNum(result.backup.bytes)} bytes)`);
+        }
+        break;
+      }
+
+      case 'purge': {
+        const scope = flags.probes ? 'probes' : String(flags.scope || '').trim();
+        if (!scope) {
+          throw new Error('purge requires --probes or --scope <probes|older_than|source|logs|cursors|all_requests> --confirm');
+        }
+        if (flags['dry-run']) {
+          const stats = dbApi.getMaintenanceStats(db, { dbPath: flags.db });
+          const preview = { ok: true, dryRun: true, scope, probe_rows: stats.probe_rows, total_rows: stats.total_rows, logs: stats.logs };
+          console.log(jsonMode ? JSON.stringify(preview, null, 2) : `[DRY-RUN] scope=${scope} probe_rows=${stats.probe_rows} total_rows=${stats.total_rows}`);
+          break;
+        }
+        const confirmed = Boolean(flags.confirm) || scope === 'probes';
+        if (!confirmed) {
+          throw new Error(`Destructive purge scope "${scope}" requires --confirm`);
+        }
+        const result = dbApi.runPurge(db, {
+          scope,
+          days: flags.days !== undefined ? Number(flags.days) : undefined,
+          source_tool: flags.source || flags.sourceTool,
+          confirm: true,
+          dbPath: flags.db,
+        });
+        if (jsonMode) {
+          console.log(JSON.stringify(result, null, 2));
+          break;
+        }
+        console.log(
+          `Purged (${result.scope}): requests=${fmtNum(result.deleted_requests)} sessions=${fmtNum(result.deleted_sessions)} cursors=${fmtNum(result.deleted_cursors)}${result.truncated_logs?.length ? ` logs=[${result.truncated_logs.join(',')}]` : ''}`
+        );
+        if (result.backup?.name) {
+          console.log(`Auto-backup: ${result.backup.name} (${fmtNum(result.backup.bytes)} bytes)`);
+        }
+        break;
+      }
+
       case 'sync': {
-        if (flags['reset-cursors']) {
+        const isDryRun = Boolean(flags['dry-run']);
+        if ((flags['reset-cursors'] || flags.full) && !isDryRun) {
           db.prepare('DELETE FROM sync_cursors').run();
         }
         const sources = flags.sources
@@ -643,8 +777,12 @@ async function main() {
         const settings = dbApi.getSettings(db);
         const result = await runSyncAll(db, {
           sources,
+          disabledSources: sources ? [] : settings.disabled_sources,
           milestoneAt: settings.milestoneAt,
-          dryRun: Boolean(flags['dry-run']),
+          customPaths: settings.custom_paths,
+          useRustScanner: settings.use_rust_scanner,
+          force: true,
+          dryRun: isDryRun,
         });
         if (jsonMode) {
           console.log(JSON.stringify(result, null, 2));
@@ -925,11 +1063,11 @@ async function main() {
         process.exitCode = 1;
     }
   } finally {
-    dbApi.closeDatabase(db);
+    dbApi.closeDatabase(db, flags.db);
   }
 }
 
 main().catch((err) => {
-  console.error(`tp error: ${err.message}`);
+  console.error(`wiretok error: ${err.message}`);
   process.exit(1);
 });
