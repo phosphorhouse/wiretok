@@ -19,6 +19,7 @@ import { randomUUID } from 'node:crypto';
 import { DEFAULT_TEE_PORT, FORENSICS_LOG, isSafeObjectKey } from '../contracts.mjs';
 import { assertSafeUpstreamUrl } from './active-prober.mjs';
 import { analyzeForensics, toForensicRecord, toRequestEvent } from './fingerprint-engine.mjs';
+import { deepScrubSecrets, scrubSecretText } from './redaction.mjs';
 
 const COOKIE_HDR = ['set', 'cookie'].join('-');
 const HOP_BY_HOP = new Set(['connection', 'keep-alive', 'proxy-connection', 'transfer-encoding', 'te', 'trailer', 'upgrade', 'proxy-authorization', 'proxy-authenticate', 'host', 'content-length']);
@@ -74,6 +75,23 @@ function redactUrl(u) {
   c.username = '';
   c.password = '';
   return c.toString();
+}
+
+export function buildTeeRoutingSnippets(proxyUrl = `http://127.0.0.1:${DEFAULT_TEE_PORT}`) {
+  const url = new URL(proxyUrl);
+  if (!['http:', 'https:'].includes(url.protocol) || !['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname)
+    || url.username || url.password || url.search || url.hash || url.pathname !== '/') {
+    throw new TypeError('Tee proxy URL must be a loopback origin');
+  }
+  const origin = url.origin;
+  const v1 = `${origin}/v1`;
+  return [
+    { harness: 'codex', label: 'Codex', envVar: 'OPENAI_BASE_URL', command: `OPENAI_BASE_URL=${v1} codex` },
+    { harness: 'claude-code', label: 'Claude Code', envVar: 'ANTHROPIC_BASE_URL', command: `ANTHROPIC_BASE_URL=${origin} claude` },
+    { harness: 'opencode', label: 'OpenCode', envVar: null, command: JSON.stringify({ provider: { openai: { options: { baseURL: v1 } } } }, null, 2) },
+    { harness: 'cherry-studio', label: 'Cherry Studio', envVar: null, command: `OpenAI-compatible provider API host: ${v1}` },
+    { harness: 'sillytavern', label: 'SillyTavern', envVar: null, command: `Chat Completion > Custom (OpenAI-compatible) > API URL: ${v1}` },
+  ];
 }
 
 /** Default persistence: append JSONL to FORENSICS_LOG + best-effort DB insert via src/db facade. */
@@ -186,6 +204,11 @@ export function createTeeProxy(opts = {}) {
 
     const reqChunks = [];
     let reqBytes = 0;
+    let connectMs = null;
+    const secrets = [
+      ...Object.entries(req.headers).filter(([key]) => /authorization|api-key/i.test(key)).flatMap(([, value]) => value),
+      ...[...target.searchParams].filter(([key]) => /key|token|secret|sig/i.test(key)).map(([, value]) => value),
+    ];
     const lib = target.protocol === 'https:' ? https : http;
     const upstreamReq = lib.request(
       target,
@@ -205,13 +228,15 @@ export function createTeeProxy(opts = {}) {
         const chunks = [];
         let captured = 0;
         up.on('data', (buf) => {
-          res.write(buf); // forward immediately — zero added buffering
+          if (!res.write(buf)) up.pause();
           stats.bytesOut += buf.length;
           if (captured < MAX_CAPTURE_BYTES) {
-            chunks.push({ t: performance.now() - t0, text: buf });
-            captured += buf.length;
+            const text = buf.subarray(0, MAX_CAPTURE_BYTES - captured);
+            chunks.push({ t: performance.now() - t0, text });
+            captured += text.length;
           }
         });
+        res.on('drain', () => up.resume());
         up.on('end', () => {
           res.end();
           const tEnd = performance.now() - t0;
@@ -223,12 +248,18 @@ export function createTeeProxy(opts = {}) {
         });
       },
     );
+    upstreamReq.on('socket', (socket) => {
+      if (upstreamReq.reusedSocket) connectMs = 0;
+      else socket.once(target.protocol === 'https:' ? 'secureConnect' : 'connect', () => {
+        connectMs = performance.now() - t0;
+      });
+    });
     upstreamReq.on('timeout', () => upstreamReq.destroy(new Error('upstream timeout')));
     upstreamReq.on('error', (e) => {
       stats.errors++;
       if (!res.headersSent) {
         res.writeHead(502, { 'content-type': 'application/json' });
-        res.end(JSON.stringify({ error: { type: 'tee_upstream_error', message: String(e.message || e).slice(0, 300) } }));
+        res.end(JSON.stringify({ error: { type: 'tee_upstream_error', message: scrubSecretText(e.message || e, secrets).slice(0, 300) } }));
       } else res.destroy();
     });
     req.on('data', (b) => {
@@ -252,7 +283,7 @@ export function createTeeProxy(opts = {}) {
             requestModel = typeof reqJson.model === 'string' ? reqJson.model : null;
             streamRequested = reqJson.stream ?? null;
           } catch (err) {
-            debugLog('parseReqJson', err);
+            debugLog('parseReqJson', scrubSecretText(err?.message, secrets));
           }
         }
         const endpointMode = endpointModeFromPath(target.pathname);
@@ -281,17 +312,20 @@ export function createTeeProxy(opts = {}) {
           totalMs: Math.round(tEnd * 100) / 100,
         };
         if (parseable && chunks.length && up.statusCode && up.statusCode < 400) {
-          const analysis = analyzeForensics(chunks, { endpointMode: endpointMode === 'unknown' ? undefined : endpointMode, claimedModel: requestModel, headers: respHeaders, privacy, t0: 0, tEnd });
-          const record = toForensicRecord(analysis, {
+          const analysis = deepScrubSecrets(analyzeForensics(chunks, {
+            endpointMode: endpointMode === 'unknown' ? undefined : endpointMode, claimedModel: requestModel,
+            headers: respHeaders, privacy, t0: 0, tEnd, connectMs, headersMs: tHeaders, secrets,
+          }), secrets);
+          const record = deepScrubSecrets(toForensicRecord(analysis, {
             capture_id: captureId,
             created_at: createdAt,
             source_tool: 'tee-proxy',
             base_url: `${upstreamBase.origin}${upstreamBase.pathname}`,
             headers: respHeaders,
-            rawExcerpt: keepRawExcerpt ? Buffer.concat(chunks.map((c) => Buffer.from(c.text))).toString('utf8').slice(0, 4000) : null,
-          });
+            rawExcerpt: keepRawExcerpt ? scrubSecretText(Buffer.concat(chunks.map((c) => c.text)).toString('utf8'), secrets).slice(0, 4000) : null,
+          }), secrets);
           const requestEvent = analysis.parsed.frameCount && analysis.mode !== 'unknown'
-            ? toRequestEvent(analysis, { capture_id: captureId, created_at: createdAt, completed_at: new Date().toISOString(), source_tool: 'tee-proxy', endpoint: `${req.method} ${capture.path}`, status_code: up.statusCode })
+            ? deepScrubSecrets(toRequestEvent(analysis, { capture_id: captureId, created_at: createdAt, completed_at: new Date().toISOString(), source_tool: 'tee-proxy', endpoint: `${req.method} ${capture.path}`, status_code: up.statusCode }), secrets)
             : null;
           capture.analysis = analysis;
           capture.record = record;
@@ -299,12 +333,12 @@ export function createTeeProxy(opts = {}) {
           if (store) capture.persisted = await store.save(record, requestEvent);
         }
         stats.captures++;
-        if (typeof onCapture === 'function') await onCapture(capture);
+        if (typeof onCapture === 'function') await onCapture(deepScrubSecrets(capture, secrets));
       } catch (e) {
         stats.errors++;
         if (typeof onCapture === 'function') {
           try {
-            await onCapture({ capture_id: captureId, error: String(e?.message || e) });
+            await onCapture({ capture_id: captureId, error: scrubSecretText(e?.message || e, secrets) });
           } catch (cbErr) {
             debugLog('onCaptureError', cbErr);
           }

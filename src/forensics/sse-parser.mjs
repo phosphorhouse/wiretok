@@ -23,6 +23,7 @@
  *   meanChunkGapMs / jitterMs — mean and population std-dev of gaps between token-bearing frames
  */
 import { isSafeObjectKey, maskIdentifier, normalizeModelId } from '../contracts.mjs';
+import { createStreamScrubber, scrubSecretText } from './redaction.mjs';
 
 export const PARSE_MODES = /** @type {const} */ (['auto', 'responses', 'messages', 'chat_completions', 'gemini']);
 
@@ -40,6 +41,7 @@ export class SseStreamParser {
     this._data = [];
     this._id = null;
     this._hasField = false;
+    this._comment = false;
     this._decoder = new TextDecoder('utf-8');
     /** @type {Array<{event:string,data:string,id:string|null,t:number|null,index:number}>} */
     this.frames = [];
@@ -102,6 +104,7 @@ export class SseStreamParser {
     if (line === '') return this._dispatch(t);
     if (line.charCodeAt(0) === 58 /* : */) {
       this.comments++;
+      this._comment = true;
       return null;
     }
     const idx = line.indexOf(':');
@@ -123,9 +126,9 @@ export class SseStreamParser {
   }
 
   _dispatch(t) {
-    if (!this._hasField) return null;
+    if (!this._hasField && !this._comment) return null;
     const frame = {
-      event: this._event || 'message',
+      event: this._event || (this._hasField ? 'message' : 'keepalive'),
       data: this._data.join('\n'),
       id: this._id,
       t: typeof t === 'number' && Number.isFinite(t) ? t : null,
@@ -134,6 +137,7 @@ export class SseStreamParser {
     this._event = '';
     this._data = [];
     this._hasField = false;
+    this._comment = false;
     if (!frame.data && frame.event === 'message') return null;
     this.frames.push(frame);
     return frame;
@@ -352,10 +356,10 @@ function newState(mode, opts) {
     toolCalls: [],
     contentBlockTypes: [],
     sequenceNumbers: [],
-    eventTypes: {},
+    eventTypes: Object.create(null),
     errors: [],
     done: false,
-    times: { first: null, last: null, firstToken: null, firstReasoning: null, firstAnswer: null, tokenFrames: [] },
+    times: { first: null, last: null, firstToken: null, firstReasoning: null, lastReasoning: null, firstAnswer: null, tokenFrames: [] },
     privacy: opts.privacy !== false,
     extra: {},
   };
@@ -366,6 +370,7 @@ function markToken(st, t, kind) {
   const tm = st.times;
   if (tm.firstToken == null) tm.firstToken = t;
   if (kind === 'reasoning' && tm.firstReasoning == null) tm.firstReasoning = t;
+  if (kind === 'reasoning') tm.lastReasoning = t;
   if (kind === 'answer' && tm.firstAnswer == null) tm.firstAnswer = t;
   tm.tokenFrames.push(t);
 }
@@ -431,7 +436,13 @@ function absorbOutputItem(st, item, fromFinal = false) {
   } else if (item.type === 'function_call' || item.type === 'custom_tool_call') {
     rec.name = item.name;
     rec.callId = item.call_id;
-    if (!st.toolCalls.some((t) => t.id === (item.call_id || item.id))) st.toolCalls.push({ id: item.call_id || item.id, name: item.name, argsChars: (item.arguments || item.input || '').length });
+    let tool = st.toolCalls.find((t) => t.id === (item.call_id || item.id));
+    if (!tool) st.toolCalls.push((tool = { id: item.call_id || item.id, itemId: item.id, name: item.name, argsChars: 0 }));
+    const args = item.arguments ?? item.input;
+    if (typeof args === 'string' && args) {
+      tool.argsChars = args.length;
+      tool.arguments = args;
+    }
   } else if (/_call$/.test(item.type || '')) {
     rec.name = item.type;
   }
@@ -441,9 +452,13 @@ function absorbOutputItem(st, item, fromFinal = false) {
 function stepResponses(st, f) {
   const j = f.json;
   if (!j) return;
-  const type = j.type || f.event;
+  const type = j.type || (j.object === 'response' ? 'response' : f.event);
   if (num(j.sequence_number) != null) st.sequenceNumbers.push(j.sequence_number);
   switch (type) {
+    case 'response': // non-streaming body
+      absorbResponseObject(st, j);
+      st.done = j.status === 'completed';
+      break;
     case 'response.created':
     case 'response.in_progress':
     case 'response.completed':
@@ -479,9 +494,15 @@ function stepResponses(st, f) {
       st.reasoningSummaryParts++;
       break;
     case 'response.function_call_arguments.delta':
-    case 'response.custom_tool_call_input.delta':
+    case 'response.custom_tool_call_input.delta': {
+      const tc = st.toolCalls.find((tool) => tool.itemId != null && j.item_id === tool.itemId);
+      if (tc && typeof j.delta === 'string') {
+        tc.arguments = (tc.arguments || '') + j.delta;
+        tc.argsChars = tc.arguments.length;
+      }
       markToken(st, f.t, 'tool');
       break;
+    }
     case 'error':
     case 'response.error':
       st.errors.push(j.error || j);
@@ -517,7 +538,8 @@ function stepMessages(st, f) {
         st.redactedThinking++;
         st.thinkingBlocks[j.index] = { index: j.index, type: 'redacted_thinking', text: '', signature: '', dataChars: (b.data || '').length };
       } else if (b.type === 'tool_use' || b.type === 'server_tool_use') {
-        st.toolCalls.push({ index: j.index, id: b.id, name: b.name, type: b.type, argsChars: 0 });
+        const args = b.input && Object.keys(b.input).length ? JSON.stringify(b.input) : '';
+        st.toolCalls.push({ index: j.index, id: b.id, name: b.name, type: b.type, argsChars: args.length, arguments: args });
       } else if (b.type === 'text' && b.text) {
         st.outputText += b.text;
         markToken(st, f.t, 'answer');
@@ -539,7 +561,10 @@ function stepMessages(st, f) {
         markToken(st, f.t, 'answer');
       } else if (d.type === 'input_json_delta') {
         const tc = st.toolCalls.find((x) => x.index === j.index);
-        if (tc) tc.argsChars += (d.partial_json || '').length;
+        if (tc && typeof d.partial_json === 'string') {
+          tc.arguments += d.partial_json;
+          tc.argsChars = tc.arguments.length;
+        }
         markToken(st, f.t, 'tool');
       } else if (d.type === 'citations_delta') {
         st.extra.citations = (st.extra.citations || 0) + 1;
@@ -589,7 +614,10 @@ function stepMessages(st, f) {
         } else if (b.type === 'redacted_thinking') {
           st.redactedThinking++;
           st.thinkingBlocks[i] = { index: i, type: 'redacted_thinking', text: '', signature: '', dataChars: (b.data || '').length };
-        } else if (b.type === 'tool_use') st.toolCalls.push({ index: i, id: b.id, name: b.name, type: b.type, argsChars: JSON.stringify(b.input || {}).length });
+        } else if (b.type === 'tool_use') {
+          const args = JSON.stringify(b.input || {});
+          st.toolCalls.push({ index: i, id: b.id, name: b.name, type: b.type, argsChars: args.length, arguments: args });
+        }
       }
       st.done = true;
       break;
@@ -634,7 +662,10 @@ function stepChat(st, f) {
         if (!rec) st.toolCalls.push((rec = { index: tc.index, id: tc.id || null, name: tc.function?.name || null, argsChars: 0 }));
         if (tc.id) rec.id = tc.id;
         if (tc.function?.name) rec.name = tc.function.name;
-        rec.argsChars += (tc.function?.arguments || '').length;
+        if (typeof tc.function?.arguments === 'string') {
+          rec.arguments = (rec.arguments || '') + tc.function.arguments;
+          rec.argsChars = rec.arguments.length;
+        }
       }
       markToken(st, f.t, 'tool');
     }
@@ -668,7 +699,8 @@ function stepGemini(st, f) {
         st.thinkingBlocks.push({ index: st.thinkingBlocks.length, type: 'thought_signature', text: '', signature: p.thoughtSignature });
       }
       if (p.functionCall) {
-        st.toolCalls.push({ id: p.functionCall.id || null, name: p.functionCall.name, argsChars: JSON.stringify(p.functionCall.args || {}).length });
+        const args = JSON.stringify(p.functionCall.args || {});
+        st.toolCalls.push({ id: p.functionCall.id || null, name: p.functionCall.name, argsChars: args.length, arguments: args });
         markToken(st, f.t, 'tool');
       }
     }
@@ -826,7 +858,7 @@ function computeTiming(st, opts, outputTokens) {
       const variance = gaps.reduce((s, g) => s + (g - mean) ** 2, 0) / gaps.length;
       timing.meanChunkGapMs = r(mean);
       timing.jitterMs = r(Math.sqrt(variance));
-      timing.maxChunkGapMs = r(Math.max(...gaps));
+      timing.maxChunkGapMs = r(gaps.reduce((max, gap) => Math.max(max, gap), 0));
     }
     if (timing.ttftMs != null) {
       timing.generationMs = r(timing.totalMs - timing.ttftMs);
@@ -846,6 +878,138 @@ function computeTiming(st, opts, outputTokens) {
     }
   }
   return timing;
+}
+
+/** Classify wire frames without exposing raw JSON, signatures or metadata. */
+export function describeStreamFrame(frame) {
+  const j = frame.json ?? safeJson(frame.data) ?? {};
+  const type = typeof j.type === 'string' ? j.type : frame.event || 'message';
+  const parts = j.candidates?.[0]?.content?.parts ?? [];
+  const choices = Array.isArray(j.choices) ? j.choices : [];
+  const ds = choices.map((choice) => choice?.delta ?? choice?.message ?? {});
+  const block = j.content_block ?? {};
+  const delta = j.delta ?? {};
+  const partList = Array.isArray(parts) ? parts : [];
+  const join = (values) => values.filter((value) => typeof value === 'string').join('');
+  const answer = join([
+    /^response\.(output_text|refusal)\.delta$/.test(type) ? delta : null,
+    delta.type === 'text_delta' ? delta.text : block.type === 'text' ? block.text : null,
+    ...ds.map((d) => d.content),
+    ...partList.filter((p) => p && p.thought !== true).map((p) => p.text),
+  ]);
+  const reasoning = join([
+    /^response\.reasoning(?:_summary_text|_text)?\.delta$/.test(type) ? delta : null,
+    delta.type === 'thinking_delta' ? delta.thinking : block.type === 'thinking' ? block.thinking : null,
+    ...ds.map((d) => d.reasoning_content ?? d.reasoning),
+    ...partList.filter((p) => p?.thought === true).map((p) => p.text),
+  ]);
+  const tool = /^response\.(function_call_arguments|custom_tool_call_input)\.delta$/.test(type)
+    || delta.type === 'input_json_delta' || ['tool_use', 'server_tool_use'].includes(block.type)
+    || (type === 'response.output_item.added' && ['function_call', 'custom_tool_call'].includes(j.item?.type))
+    || ds.some((d) => d.tool_calls?.length) || partList.some((p) => p?.functionCall);
+  if (answer) return { type, kind: 'answer', text: answer, outputChars: answer.length + reasoning.length };
+  if (reasoning) return { type, kind: 'reasoning', text: reasoning, outputChars: reasoning.length };
+  if (tool) return { type, kind: 'tool', text: '', outputChars: 0 };
+  if (type === 'ping' || type === 'keepalive') return { type, kind: 'keepalive' };
+  if (String(frame.data).trim() === '[DONE]' || /^(response\.(completed|failed|incomplete)|message_stop)$/.test(type)) return { type, kind: 'done' };
+  return { type, kind: j.usage || j.usageMetadata || type === 'message_delta' ? 'usage' : 'meta' };
+}
+
+const round = (value) => Math.round(value * 100) / 100;
+
+function streamTelemetry(st, frames, format, timing, tokens, opts) {
+  const timed = timing.source === 'chunk_timestamps';
+  const total = timing.totalMs ?? (num(opts.t0) != null && num(opts.tEnd) != null
+    ? round(Math.max(0, opts.tEnd - opts.t0)) : null);
+  const t0 = num(opts.t0) ?? st.times.first;
+  const connect = num(opts.connectMs);
+  const firstByte = num(opts.headersMs) ?? timing.ttfbMs;
+  const waterfall = {
+    connect_ms: connect == null ? null : round(connect),
+    wait_ms: connect == null || firstByte == null ? null : round(Math.max(0, firstByte - connect)),
+    ttfr_ms: timing.ttfrMs,
+    reasoning_ms: st.times.firstReasoning == null ? null : round(Math.max(0,
+      (st.times.firstAnswer != null && st.times.firstAnswer >= st.times.firstReasoning
+        ? st.times.firstAnswer : st.times.lastReasoning) - st.times.firstReasoning)),
+    ttfa_ms: timing.ttfaMs,
+    decode_ms: total == null || timing.ttfaMs == null ? null : round(Math.max(0, total - timing.ttfaMs)),
+    total_ms: total,
+  };
+  const timeline = [];
+  const gaps = [];
+  const stalls = [];
+  const preview = new Map(['answer', 'reasoning'].map((kind) => [kind, createStreamScrubber(opts.secrets)]));
+  let prevFrame = 0;
+  let prevDelta = null;
+  let deltaCount = 0;
+  let outputChars = 0;
+  let tailChars = 0;
+  let tailCount = 0;
+  for (const f of frames) {
+    const { type, kind, text, outputChars: chars } = describeStreamFrame(f);
+    const elapsed = num(f.t) == null ? null : Math.max(0, f.t - t0);
+    if (timeline.length < 400) {
+      timeline.push({
+        i: f.index, t_ms: round(elapsed ?? 0), dt_ms: elapsed == null ? 0 : round(Math.max(0, elapsed - prevFrame)),
+        bytes: Buffer.byteLength(String(f.data ?? '')), event: scrubSecretText(type, opts.secrets).slice(0, 96), kind,
+        preview: opts.hidePreview ? '' : (preview.get(kind)?.(text ?? '') ?? '').slice(0, 100),
+      });
+    }
+    if (elapsed != null) prevFrame = elapsed;
+    if (chars == null) continue;
+    deltaCount++;
+    outputChars += chars;
+    if (elapsed == null) continue;
+    if (prevDelta != null) {
+      const gap = Math.max(0, elapsed - prevDelta);
+      gaps.push(gap);
+      if (gap >= 2000 && stalls.length < 120) stalls.push({ at_ms: round(elapsed), gap_ms: round(gap) });
+    }
+    prevDelta = elapsed;
+    if (total != null && elapsed * 100 >= total * 85) {
+      tailCount++;
+      tailChars += chars;
+    }
+  }
+  const sorted = [...gaps].sort((a, b) => a - b);
+  const count = gaps.length;
+  const mean = count ? gaps.reduce((sum, gap) => sum + gap, 0) / count : null;
+  const std = count ? Math.sqrt(gaps.reduce((sum, gap) => sum + (gap - mean) ** 2, 0) / count) : null;
+  const cv = mean > 0 ? std / mean : null;
+  const itl = {
+    count, p50_ms: count ? round(sorted[Math.ceil(count * 0.5) - 1]) : null,
+    p95_ms: count ? round(sorted[Math.ceil(count * 0.95) - 1]) : null,
+    max_ms: count ? round(sorted[count - 1]) : null,
+    mean_ms: mean == null ? null : round(mean), std_ms: std == null ? null : round(std),
+    cv: cv == null ? null : round(cv),
+    samples_ms: Array.from({ length: Math.min(count, 120) }, (_, i) =>
+      round(gaps[Math.floor(i * (count - 1) / (Math.min(count, 120) - 1 || 1))])),
+    stalls,
+  };
+  const ratio = timed && total > 0 && deltaCount
+    ? Math.max(tailCount / deltaCount, outputChars ? tailChars / outputChars : 0) : null;
+  let verdict = 'UNKNOWN';
+  let score = 0;
+  let note = 'No timed output sequence is available.';
+  if (frames.length && (format === 'json' || (frames.length === 1 && (!timed || tokens < 25)))) {
+    [verdict, score, note] = ['SINGLE_SHOT', 0, 'The response arrived as a single frame or non-streaming JSON body.'];
+  } else if (timed && deltaCount && ((total >= 400 && ratio >= 0.7) || (deltaCount <= 2 && tokens >= 25))) {
+    [verdict, score, note] = ['BUFFERED_FAKE_STREAM', 15, total >= 400 && ratio >= 0.7
+      ? 'At least 70% of output arrived in the final 15% of the capture.'
+      : 'At least 25 output tokens were delivered in at most two delta frames.'];
+  } else if (timed && count && (cv > 1.8 || stalls.length)) {
+    [verdict, score, note] = ['BURSTY_STREAM', 55, stalls.length
+      ? 'The stream stalled for at least two seconds between output deltas.'
+      : 'The variation in time between deltas exceeded 1.8 times the mean.'];
+  } else if (timed && count && mean > 0) {
+    [verdict, score, note] = ['REAL_STREAM', Math.max(60, Math.round(100 - 20 * (cv ?? 0))),
+      'Output arrived across multiple timed deltas without a detected tail dump or stall.'];
+  } else if (timed && deltaCount === 1) {
+    [verdict, score, note] = ['SINGLE_SHOT', 0, 'Only one output delta was observed.'];
+  }
+  return { waterfall, itl, timeline, streaming_integrity: {
+    verdict, score, tail_dump_ratio: ratio == null ? null : round(ratio), chunk_count: deltaCount, note,
+  } };
 }
 
 function sequenceAnalysis(seqs) {
@@ -891,7 +1055,7 @@ export function parseSse(input, opts = {}) {
   let doneMarker = false;
   for (const f of frames) {
     const type = (f.json && f.json.type) || f.event || 'message';
-    st.eventTypes[type] = (st.eventTypes[type] || 0) + 1;
+    if (typeof type === 'string' && isSafeObjectKey(type)) st.eventTypes[type] = (st.eventTypes[type] || 0) + 1;
     if (f.t != null) {
       if (st.times.first == null) st.times.first = f.t;
       st.times.last = f.t;
@@ -914,6 +1078,10 @@ export function parseSse(input, opts = {}) {
   }
   if (!st.reasoningText && st.outputItems.length) {
     st.reasoningText = st.outputItems.filter((o) => o.type === 'reasoning').map((o) => o.text || '').join('\n');
+  }
+  if (format === 'json' && st.times.last != null) {
+    if (st.reasoningText && st.times.firstReasoning == null) markToken(st, st.times.last, 'reasoning');
+    if (outputText && st.times.firstAnswer == null) markToken(st, st.times.last, 'answer');
   }
 
   const tokens = normalizeUsage(mode, st.usage);
@@ -996,6 +1164,7 @@ export function parseSse(input, opts = {}) {
     sequence: sequenceAnalysis(st.sequenceNumbers),
     id_lineage: idLineage,
     timing,
+    ...streamTelemetry(st, frames, format, timing, tokens.output_tokens, opts),
     errors: st.errors,
     extra: st.extra,
   };

@@ -13,8 +13,19 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { VERDICTS, isSafeObjectKey, normalizeModelId } from '../contracts.mjs';
 import { parseSse } from './sse-parser.mjs';
+import { deepScrubSecrets, scrubSecretText } from './redaction.mjs';
 
 export const ENGINE_VERSION = '1.0.0';
+const emptyStream = parseSse('');
+
+export function pickStreamTelemetry(analysis) {
+  return {
+    waterfall: analysis?.waterfall ?? emptyStream.waterfall,
+    itl: analysis?.itl ?? emptyStream.itl,
+    timeline: analysis?.timeline ?? emptyStream.timeline,
+    streaming_integrity: analysis?.streaming_integrity ?? emptyStream.streaming_integrity,
+  };
+}
 
 /** Provider family for a model slug. */
 export function modelFamily(model) {
@@ -170,7 +181,7 @@ export function analyzeForensics(rawTextOrParsed, opts = {}) {
   // Only a concrete protocol counts as a declared endpoint ('auto', 'unknown', '' etc. are ignored).
   const endpointMode = CONCRETE.includes(opts.endpointMode) ? opts.endpointMode : null; // the endpoint the client actually called
   const parseMode = CONCRETE.includes(opts.mode) ? opts.mode : 'auto';
-  const parsed = isParsed ? rawTextOrParsed : parseSse(rawTextOrParsed, { mode: parseMode, privacy: opts.privacy, t0: opts.t0, tEnd: opts.tEnd });
+  const parsed = isParsed ? rawTextOrParsed : parseSse(rawTextOrParsed, { ...opts, mode: parseMode });
   const mode = parsed.mode;
   const wireModel = parsed.model || null;
   const claimedModel = opts.claimedModel || null;
@@ -486,24 +497,42 @@ export function analyzeForensics(rawTextOrParsed, opts = {}) {
     selfReportVsWire,
     headers: headerInfo,
     timing: parsed.timing,
+    ...pickStreamTelemetry(parsed),
     tokens: parsed.tokens,
     usageAttribution: parsed.attribution,
     parsed,
   };
 }
 
-function scrubSecrets(text) {
-  return String(text ?? '')
-    .replace(/(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, '$1***')
-    .replace(/("?(?:authorization|x-api-key|api[-_]?key|x-goog-api-key)"?\s*[:=]\s*"?)[^"\s,}]+/gi, '$1***')
-    .replace(/\b(sk|rk|sess|AIza)[-_A-Za-z0-9]{16,}/g, '***');
-}
-
 /** Compact, secret-free analysis JSON (drops raw frames). */
 export function compactAnalysis(analysis) {
-  const { parsed, ...rest } = analysis;
-  const { frames, usage, ...p } = parsed || {};
-  return { ...rest, parsed: p };
+  const { parsed, timeline, itl, ...rest } = analysis;
+  const { frames, usage, timeline: parsedTimeline, waterfall, itl: parsedItl, streaming_integrity, ...p } = parsed || {};
+  function bound(value, depth = 0) {
+    if (typeof value === 'string') return value.slice(0, 2048);
+    if (!value || typeof value !== 'object') return value;
+    if (depth >= 6) return null;
+    if (Array.isArray(value)) return value.slice(0, 64).map((item) => bound(item, depth + 1));
+    return Object.fromEntries(Object.entries(value).slice(0, 80)
+      .map(([key, item]) => [key.slice(0, 160), bound(item, depth + 1)]));
+  }
+  const toolCalls = p.tool_calls?.map(({ arguments: args, ...tool }) => tool);
+  const compact = {
+    ...bound(deepScrubSecrets(rest)), parsed: bound(deepScrubSecrets({ ...p, tool_calls: toolCalls })),
+    timeline: deepScrubSecrets((timeline ?? []).slice(0, 400)), itl,
+  };
+  if (Buffer.byteLength(JSON.stringify(compact)) <= 256 * 1024) return compact;
+  return {
+    ...bound({
+      engineVersion: rest.engineVersion, mode: rest.mode, endpointMode: rest.endpointMode,
+      wireModel: rest.wireModel, claimedModel: rest.claimedModel, verdict: rest.verdict,
+      authenticityScore: rest.authenticityScore, timing: rest.timing, tokens: rest.tokens,
+      summary: rest.summary, proofCount: rest.proofCount,
+    }),
+    ...pickStreamTelemetry(compact),
+    parsed: { output_text: compact.parsed.output_text, thinking: compact.parsed.thinking?.slice(0, 8) },
+    truncated: true,
+  };
 }
 
 /**
@@ -558,7 +587,7 @@ export function toForensicRecord(analysis, extra = {}) {
     attribution_json: p.attribution ? JSON.stringify(p.attribution) : null,
     headers_json: extra.headers ? JSON.stringify(analyzeHeaders(extra.headers).notable) : analysis.headers?.present ? JSON.stringify(analysis.headers.notable) : null,
     analysis_json: JSON.stringify(compactAnalysis(analysis)),
-    raw_excerpt: extra.rawExcerpt ? scrubSecrets(String(extra.rawExcerpt).slice(0, 4000)) : null,
+    raw_excerpt: extra.rawExcerpt ? scrubSecretText(extra.rawExcerpt).slice(0, 4000) : null,
   };
 }
 

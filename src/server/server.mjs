@@ -13,12 +13,15 @@ import { pathToFileURL } from 'node:url';
 import {
   DEFAULT_TEE_PORT,
   DEFAULT_WEB_PORT,
+  HOOK_EVENTS_LOG,
   INGEST_EVENTS_LOG,
   UI_DIR,
   VERSION,
+  getLocalSourcePaths,
   maskWorkspacePath,
 } from '../contracts.mjs';
 import * as dbApi from '../db/index.mjs';
+import { deleteForensicsMeta, getForensicCaptureById, listForensicsMeta, upsertForensicsMeta } from '../db/queries.mjs';
 import {
   COLLECTORS,
   detectInstalledHarnesses,
@@ -27,11 +30,19 @@ import {
 import {
   analyzeForensics,
   assertSafeUpstreamUrl,
+  buildForensicExport,
+  buildTeeRoutingSnippets,
+  BUILTIN_MODEL_TESTS,
+  compileModelTestRegex,
   compactAnalysis,
   createTeeProxy,
   deepScrubSecrets,
+  formatForensicMarkdown,
+  MODEL_TEST_MODES,
   probeEndpoint,
   runProbePreset,
+  runEndpointDuel,
+  runModelTestSuite,
   scrubSecretText,
   toForensicRecord,
 } from '../forensics/index.mjs';
@@ -57,8 +68,8 @@ import {
   isLoopbackIp,
   isNonLoopbackForbiddenRoute,
 } from './lan-auth.mjs';
+import { createSyncScheduler } from './watcher.mjs';
 
-const SYNC_INTERVAL_MS = 6000;
 const SSE_HEARTBEAT_MS = 15000;
 const SSE_MAX_CLIENTS = 16;
 const ALLOWED_METHODS_HEADER = 'GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS';
@@ -134,7 +145,7 @@ export function redactSettingsForLan(settings) {
 }
 
 function transformSseForLan(eventName, payload) {
-  if (eventName === 'maintenance') return null;
+  if (['maintenance', 'forensics_chunk', 'tee_capture'].includes(eventName)) return null;
   if (eventName === 'settings') return redactSettingsForLan(payload);
   if (eventName === 'connected') {
     return { ...stripLanPaths(payload), privacyMask: true };
@@ -144,7 +155,13 @@ function transformSseForLan(eventName, payload) {
   }
   if (eventName === 'sync') {
     const kind = payload?.kind;
-    if (kind === 'dedup' || kind === 'purge' || kind === 'backup' || kind === 'vacuum') {
+    if (
+      kind === 'dedup' ||
+      kind === 'purge' ||
+      kind === 'backup' ||
+      kind === 'vacuum' ||
+      kind === 'backfill_timing'
+    ) {
       return { kind };
     }
     const clean = stripLanPaths(payload);
@@ -159,6 +176,40 @@ function transformSseForLan(eventName, payload) {
     };
   }
   return stripLanPaths(payload);
+}
+
+const LAB_PROTOCOLS = new Set(['responses', 'messages', 'chat_completions', 'gemini']);
+const LAB_ID = /^[A-Za-z0-9_-]{1,80}$/;
+const labString = (value, limit) => typeof value === 'string' && value.length <= limit ? value.trim() : '';
+const labObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
+
+function labEndpoint(value, defaultProtocol = 'responses') {
+  if (!labObject(value)) return null;
+  const baseUrl = labString(value.baseUrl, 2048);
+  const model = labString(value.model, 200);
+  const protocol = value.protocol ?? value.endpointMode ?? defaultProtocol;
+  const label = labString(value.label, 120);
+  if (!baseUrl || !model || !LAB_PROTOCOLS.has(protocol)) return null;
+  if (value.apiKey != null && (typeof value.apiKey !== 'string' || value.apiKey.length > 4096)) return null;
+  try {
+    const url = assertSafeUpstreamUrl(baseUrl);
+    if (url.username || url.password || url.hash) return null;
+  } catch {
+    return null;
+  }
+  return { baseUrl, model, protocol, label, apiKey: value.apiKey?.trim() || '', timeoutMs: 30000 };
+}
+
+function firstPartyLabWrite(req) {
+  const site = String(req.headers['sec-fetch-site'] || '').toLowerCase();
+  if (site && site !== 'same-origin' && site !== 'none') return false;
+  if (!req.headers.origin) return true;
+  try {
+    const origin = new URL(req.headers.origin);
+    return origin.host === req.headers.host?.toLowerCase() && origin.protocol === 'http:';
+  } catch {
+    return false;
+  }
 }
 
 function redactUpstreamUrl(rawUrl) {
@@ -358,8 +409,18 @@ export async function startServer(opts = {}) {
       : INGEST_EVENTS_LOG);
   const db = dbApi.openDatabase(opts.dbPath);
   const resolvedDbPath = dbApi.resolveDbFilePath(db, opts.dbPath);
+  const hookEventsLogPath =
+    opts.dbPath && opts.dbPath !== ':memory:'
+      ? path.join(path.dirname(path.resolve(opts.dbPath)), 'hook_events.jsonl')
+      : opts.dbPath === ':memory:'
+      ? null
+      : HOOK_EVENTS_LOG;
+  let syncScheduler = null;
   const sseHub = createSseHub(SSE_HEARTBEAT_MS, SSE_MAX_CLIENTS, {
     transformForLan: transformSseForLan,
+    onClientChange: () => {
+      syncScheduler?.notifyClientsChanged();
+    },
   });
   const defaultLanPort =
     opts.lanPort !== undefined && Number.isInteger(Number(opts.lanPort))
@@ -370,8 +431,9 @@ export async function startServer(opts = {}) {
   const initialSettings = dbApi.getSettings(db);
   let syncInProgress = false;
   let syncPending = false;
+  let syncPendingAll = false;
+  const syncPendingSources = new Set();
   let syncPaused = Boolean(initialSettings.collection_paused);
-  let activePollIntervalMs = Number(opts.syncIntervalMs) || initialSettings.poll_interval_ms || SYNC_INTERVAL_MS;
   let lastSyncAt = null;
   const lastSourceSyncAt = new Map();
   const lastSourceErrors = new Map();
@@ -379,13 +441,90 @@ export async function startServer(opts = {}) {
   let activeTee = null;
   let teeLock = Promise.resolve();
   let syncDebounceTimer = null;
-  let syncInterval = null;
   let closed = false;
+
+  function buildWatchTargets(settings) {
+    const disabled = new Set((settings?.disabled_sources || []).map((s) => String(s).toLowerCase()));
+    const customPaths = settings?.custom_paths || {};
+    const localPaths = getLocalSourcePaths(customPaths);
+    const detected =
+      typeof detectInstalledHarnesses === 'function' ? detectInstalledHarnesses(customPaths) : {};
+    const targets = [];
+
+    if (!disabled.has('antigravity')) {
+      if (hookEventsLogPath) {
+        targets.push({ source: 'antigravity', filePath: hookEventsLogPath });
+      }
+      if (localPaths.antigravityDir) {
+        targets.push({
+          source: 'antigravity',
+          filePath: path.join(localPaths.antigravityDir, 'conversation_summaries.db'),
+        });
+      }
+      if (!disabled.has('antigravity-ide') && localPaths.antigravityIdeDir) {
+        targets.push({
+          source: 'antigravity',
+          filePath: path.join(localPaths.antigravityIdeDir, 'conversation_summaries.db'),
+        });
+      }
+      if (!disabled.has('antigravity-cli') && localPaths.antigravityCliDir) {
+        targets.push({
+          source: 'antigravity',
+          filePath: path.join(localPaths.antigravityCliDir, 'conversation_summaries.db'),
+        });
+      }
+    }
+    if (!disabled.has('omniroute') && localPaths.omnirouteDb) {
+      targets.push({ source: 'omniroute', filePath: localPaths.omnirouteDb });
+    }
+    if (!disabled.has('opencode') && detected.opencode?.path) {
+      targets.push({ source: 'opencode', filePath: detected.opencode.path });
+    }
+    if (!disabled.has('cherry-studio') && detected['cherry-studio']?.path) {
+      targets.push({ source: 'cherry-studio', filePath: detected['cherry-studio'].path });
+    }
+    if (!disabled.has('ingest') && ingestLogPath) {
+      targets.push({ source: 'ingest', filePath: ingestLogPath });
+    }
+    return targets;
+  }
+
+  syncScheduler = createSyncScheduler({
+    getWatchTargets: buildWatchTargets,
+    getSseClientCount: () => sseHub.clientCount,
+    getSettings: () => dbApi.getSettings(db),
+    overridePollMs: opts.syncIntervalMs ? Number(opts.syncIntervalMs) : null,
+    onTrigger: ({ reason, sources }) => {
+      if (syncPaused || closed) return;
+      const targeted =
+        reason === 'watch' && Array.isArray(sources) && sources.length > 0 ? sources : undefined;
+      return executeSync({ sources: targeted });
+    },
+    log: (ctx, err) => debugLog(ctx, err),
+  });
 
   function withTeeLock(fn) {
     const next = teeLock.then(fn, fn);
     teeLock = next.then(() => undefined, () => undefined);
     return next;
+  }
+
+  function labStreamListener(streamId, apiKey) {
+    if (typeof streamId !== 'string' || !LAB_ID.test(streamId) || scrubSecretText(streamId, apiKey) !== streamId) return undefined;
+    return (event) => sseHub.broadcast('forensics_chunk', { streamId, ...event });
+  }
+
+  function saveLabProbe(probe, source) {
+    if (closed || !probe?.forensics) return null;
+    const record = toForensicRecord(probe.forensics, {
+      source_tool: source,
+      base_url: probe.url,
+      headers: probe.headers,
+    });
+    const saved = dbApi.saveForensicCapture(db, record);
+    const captureId = saved?.capture_id ?? record.capture_id;
+    sseHub.broadcast('forensic', { captureId, verdict: record.verdict });
+    return captureId;
   }
 
   function teeStatus({ includeUpstream = true } = {}) {
@@ -475,19 +614,10 @@ export async function startServer(opts = {}) {
       syncInProgress,
       disabledSources: settings.disabled_sources || [],
       pollIntervalMs: settings.poll_interval_ms,
+      watchMode: settings.watch_mode || 'auto',
+      watcher: syncScheduler.getStatus(),
       lastSyncAt,
     });
-  }
-
-  function resetSyncInterval(nextMs) {
-    if (opts.enableSyncLoop === false || closed) return;
-    const clamped = Math.min(300_000, Math.max(2000, Math.round(Number(nextMs) || SYNC_INTERVAL_MS)));
-    activePollIntervalMs = clamped;
-    if (syncInterval) clearInterval(syncInterval);
-    syncInterval = setInterval(() => {
-      if (!syncPaused) executeSync().catch((err) => debugLog('intervalSync', err));
-    }, activePollIntervalMs);
-    if (typeof syncInterval.unref === 'function') syncInterval.unref();
   }
 
   function buildSyncStatus(settings = dbApi.getSettings(db)) {
@@ -547,6 +677,8 @@ export async function startServer(opts = {}) {
       syncPaused,
       syncInProgress,
       poll_interval_ms: settings.poll_interval_ms,
+      watch_mode: settings.watch_mode || 'auto',
+      watcher: syncScheduler.getStatus(),
       disabled_sources: settings.disabled_sources || [],
       lastSyncAt,
       sources,
@@ -557,6 +689,12 @@ export async function startServer(opts = {}) {
     if (closed) return { ok: false, skipped: true };
     if (syncInProgress) {
       syncPending = true;
+      if (Array.isArray(sources) && sources.length > 0 && !syncPendingAll) {
+        for (const s of sources) syncPendingSources.add(s);
+      } else {
+        syncPendingAll = true;
+        syncPendingSources.clear();
+      }
       return { ok: true, queued: true };
     }
     const settings = dbApi.getSettings(db);
@@ -625,6 +763,9 @@ export async function startServer(opts = {}) {
         (sum, n) => sum + (Number(n) || 0),
         0
       );
+      if (totalInserted > 0) {
+        syncScheduler.notifyActivity();
+      }
       if (
         totalInserted > 0 ||
         (result.quotaRows || 0) > 0 ||
@@ -648,10 +789,14 @@ export async function startServer(opts = {}) {
     } finally {
       syncInProgress = false;
       if (syncPending && !closed) {
+        const queuedSources =
+          !syncPendingAll && syncPendingSources.size > 0 ? [...syncPendingSources] : undefined;
         syncPending = false;
+        syncPendingAll = false;
+        syncPendingSources.clear();
         clearTimeout(syncDebounceTimer);
         syncDebounceTimer = setTimeout(() => {
-          executeSync().catch((err) => debugLog('syncRetry', err));
+          executeSync({ sources: queuedSources }).catch((err) => debugLog('syncRetry', err));
         }, 250);
         if (typeof syncDebounceTimer.unref === 'function') syncDebounceTimer.unref();
       }
@@ -764,6 +909,12 @@ export async function startServer(opts = {}) {
 
       // 2. Non-loopback enforcement (read-only + PIN session auth + forced privacy mask)
       const loopback = isLoopbackIp(req.socket?.remoteAddress);
+      const labRoute = pathname.startsWith('/api/forensics/') && pathname !== '/api/forensics/history';
+      if ((labRoute || pathname === '/api/tee/snippets') && (!loopback
+        || (method !== 'GET' && method !== 'HEAD' && !firstPartyLabWrite(req)))) {
+        sendProblem(res, 403, 'Forbidden', 'SSE Lab requires a first-party loopback connection');
+        return;
+      }
       if (!loopback) {
         if (!lanAuth.isEnabled()) {
           sendProblem(res, 403, 'Forbidden', 'LAN mode is disabled');
@@ -825,6 +976,7 @@ export async function startServer(opts = {}) {
           disabledSources: loopback ? settings.disabled_sources : [],
           teeProxy: teeStatus({ includeUpstream: loopback }),
           sseClients: sseHub.clientCount,
+          watcher: syncScheduler.getStatus(),
           lanEnabled: lanAuth.isEnabled(),
           ports,
           uptimeSec: Math.round(process.uptime()),
@@ -1218,9 +1370,10 @@ export async function startServer(opts = {}) {
         }
         const updated = dbApi.updateSettings(db, { collection_paused: true });
         syncPaused = true;
+        syncScheduler.reschedule();
         sseHub.broadcast('settings', { syncPaused: true, collection_paused: true });
         broadcastStatus(updated);
-        sendJson(res, 200, { ok: true, collection_paused: true, syncPaused: true });
+        sendJson(res, 200, { ok: true, collection_paused: true, syncPaused: true, watcher: syncScheduler.getStatus() });
         return;
       }
 
@@ -1232,12 +1385,13 @@ export async function startServer(opts = {}) {
         const body = await readJsonBody(req);
         const updated = dbApi.updateSettings(db, { collection_paused: false });
         syncPaused = false;
+        syncScheduler.reschedule();
         sseHub.broadcast('settings', { syncPaused: false, collection_paused: false });
         broadcastStatus(updated);
         if (body?.syncNow !== false && opts.enableSyncLoop !== false) {
           scheduleSync(100);
         }
-        sendJson(res, 200, { ok: true, collection_paused: false, syncPaused: false });
+        sendJson(res, 200, { ok: true, collection_paused: false, syncPaused: false, watcher: syncScheduler.getStatus() });
         return;
       }
 
@@ -1262,6 +1416,7 @@ export async function startServer(opts = {}) {
         if (body.enabled) disabled.delete(source);
         else disabled.add(source);
         const updated = dbApi.updateSettings(db, { disabled_sources: [...disabled] });
+        syncScheduler.reschedule();
         sseHub.broadcast('settings', { disabled_sources: updated.disabled_sources });
         broadcastStatus(updated);
         sendJson(res, 200, {
@@ -1282,6 +1437,7 @@ export async function startServer(opts = {}) {
         const body = await readJsonBody(req);
         syncPaused = typeof body.paused === 'boolean' ? body.paused : !syncPaused;
         const updated = dbApi.updateSettings(db, { collection_paused: syncPaused });
+        syncScheduler.reschedule();
         sseHub.broadcast('settings', { syncPaused, collection_paused: syncPaused });
         broadcastStatus(updated);
         sendJson(res, 200, { ok: true, syncPaused, collection_paused: syncPaused });
@@ -1375,7 +1531,63 @@ export async function startServer(opts = {}) {
         return;
       }
 
+      if (method === 'POST' && pathname === '/api/maintenance/backfill-timing') {
+        if (!loopback || !firstPartyLabWrite(req)) {
+          sendProblem(res, 403, 'Forbidden', 'Maintenance backfill requires a first-party loopback connection');
+          return;
+        }
+        const body = await readJsonBody(req);
+        if (!body || typeof body !== 'object' || Array.isArray(body)) {
+          sendProblem(res, 400, 'Bad Request', 'Body must be a JSON object');
+          return;
+        }
+        const allowedSources = new Set([
+          ...COLLECTORS.map((c) => c.id).filter((id) => id !== 'passive-intel'),
+          'antigravity-ide',
+          'antigravity-cli',
+        ]);
+        let sources;
+        if (body.sources !== undefined) {
+          if (!Array.isArray(body.sources)) {
+            sendProblem(res, 400, 'Bad Request', 'sources must be an array of source tool names');
+            return;
+          }
+          sources = body.sources.map((s) => String(s || '').trim().toLowerCase()).filter(Boolean);
+          const bad = sources.find((s) => !allowedSources.has(s));
+          if (bad) {
+            sendProblem(res, 400, 'Bad Request', `Unknown collector source "${bad}"`);
+            return;
+          }
+        }
+        const settings = dbApi.getSettings(db);
+        const dryRun = Boolean(body.dryRun);
+        const result = await dbApi.backfillTiming(db, {
+          dryRun,
+          sources,
+          customPaths: settings.custom_paths,
+          dbPath: resolvedDbPath,
+          privacyMask: settings.privacyMask,
+        });
+        if (!dryRun) {
+          sseHub.broadcast('sync', {
+            kind: 'backfill_timing',
+            updated: result.updated,
+            ttftOutliersCleaned: result.ttftOutliersCleaned,
+            sillytavernDupesMerged: result.sillytavernDupesMerged,
+            crossSourceLinked: result.crossSourceLinked,
+          });
+        }
+        sendJson(res, 200, result);
+        return;
+      }
+
       // Local Tee Proxy (:19841) 1-click controls (serialized against concurrent races)
+      if (method === 'GET' && pathname === '/api/tee/snippets') {
+        const proxyUrl = teeStatus().url || `http://127.0.0.1:${DEFAULT_TEE_PORT}`;
+        sendJson(res, 200, { ok: true, proxyUrl, snippets: buildTeeRoutingSnippets(proxyUrl) });
+        return;
+      }
+
       if (method === 'GET' && pathname === '/api/tee/status') {
         sendJson(res, 200, { ok: true, ...teeStatus({ includeUpstream: loopback }) });
         return;
@@ -1416,6 +1628,15 @@ export async function startServer(opts = {}) {
             onCapture: (cap) => {
               if (closed) return;
               if (cap?.record) {
+                const record = cap.record;
+                sseHub.broadcast('tee_capture', {
+                  id: record.capture_id, created_at: record.created_at,
+                  model: record.wire_model || record.requested_model, endpoint_mode: record.endpoint_mode,
+                  ttft_ms: record.ttft_ms, tok_per_sec: record.tok_per_sec, latency_ms: record.total_ms,
+                  verdict: record.verdict, authenticity_score: record.authenticity_score,
+                  streaming_verdict: cap.analysis?.streaming_integrity?.verdict ?? 'UNKNOWN',
+                  total_tokens: cap.analysis?.tokens?.total_tokens ?? 0,
+                });
                 sseHub.broadcast('forensic', {
                   captureId: cap.record.capture_id,
                   verdict: cap.analysis?.verdict,
@@ -1600,12 +1821,9 @@ export async function startServer(opts = {}) {
           sendProblem(res, 400, 'Bad Request', 'Settings body must be a JSON object');
           return;
         }
-        const prevInterval = activePollIntervalMs;
         const updated = dbApi.updateSettings(db, body);
         syncPaused = Boolean(updated.collection_paused);
-        if (updated.poll_interval_ms !== prevInterval && !opts.syncIntervalMs) {
-          resetSyncInterval(updated.poll_interval_ms);
-        }
+        syncScheduler.reschedule();
         sseHub.broadcast('settings', { ...updated, syncPaused });
         broadcastStatus(updated);
         sendJson(res, 200, { ok: true, ...updated, syncPaused });
@@ -1634,6 +1852,148 @@ export async function startServer(opts = {}) {
         return;
       }
 
+      const profilesKey = 'forensics_profiles';
+      const testsKey = 'forensics_custom_tests';
+      const profileRoute = pathname === '/api/forensics/profiles';
+      const testRoute = pathname === '/api/forensics/tests';
+      if ((profileRoute || testRoute) && method === 'GET') {
+        if (profileRoute) {
+          const profiles = listForensicsMeta(db, profilesKey);
+          const integrations = await getIntegrationStatusLive();
+          if (integrations.some((item) => item.tool === 'omniroute' && item.listening)) {
+            profiles.unshift({
+              id: 'builtin-omniroute', name: 'OmniRoute', protocol: 'chat_completions', model: '',
+              baseUrl: 'http://127.0.0.1:20128/v1', builtin: true, detected: true,
+            });
+          }
+          sendJson(res, 200, { ok: true, profiles });
+        } else {
+          const custom = listForensicsMeta(db, testsKey);
+          sendJson(res, 200, { ok: true, builtin: BUILTIN_MODEL_TESTS, custom, all: [...BUILTIN_MODEL_TESTS, ...custom] });
+        }
+        return;
+      }
+
+      if ((profileRoute || testRoute) && method === 'POST') {
+        const body = await readJsonBody(req, 64 * 1024);
+        if (!labObject(body) || !labString(body.name, 120) || (body.id != null && (typeof body.id !== 'string' || !LAB_ID.test(body.id)))
+          || body.id === 'builtin-omniroute' || BUILTIN_MODEL_TESTS.some(({ id }) => id === body.id)) {
+          sendProblem(res, 400, 'Bad Request', 'A valid name and non-reserved ID are required');
+          return;
+        }
+        const id = body.id || globalThis.crypto.randomUUID();
+        const name = body.name.trim();
+        if (profileRoute) {
+          // Secrets on profiles are discarded, never forwarded to probe validation.
+          const endpoint = labEndpoint({ baseUrl: body.baseUrl, protocol: body.protocol, model: body.model });
+          const saved = endpoint && upsertForensicsMeta(db, profilesKey, {
+            ...body, id, name, baseUrl: endpoint.baseUrl, model: endpoint.model, protocol: endpoint.protocol,
+          });
+          if (!saved) {
+            sendProblem(res, 400, 'Bad Request', 'Use a credential-free HTTP(S) base URL and valid model and protocol; at most 100 profiles can be saved');
+            return;
+          }
+          sendJson(res, 200, { ok: true, profile: saved.item, profiles: saved.items });
+        } else {
+          const { match_mode, max_tokens = 256 } = body;
+          const prompt = labString(body.prompt, 16000);
+          const expected = labString(body.expected, 4000);
+          if (!prompt || typeof body.expected !== 'string' || body.expected.length > 4000 || !MODEL_TEST_MODES.includes(match_mode)
+            || !Number.isInteger(max_tokens) || max_tokens < 1 || max_tokens > 4096
+            || (match_mode === 'regex' && !compileModelTestRegex(expected))) {
+            sendProblem(res, 400, 'Bad Request', 'Invalid prompt, expected value, match mode, regex or token limit');
+            return;
+          }
+          const saved = upsertForensicsMeta(db, testsKey, {
+            ...body, id, name, prompt, expected, match_mode, max_tokens,
+            category: labString(body.category, 80) || 'custom',
+            model_pattern: labString(body.model_pattern, 200) || '*',
+            description: labString(body.description, 800) || undefined,
+          });
+          if (!saved) {
+            sendProblem(res, 409, 'Conflict', 'At most 100 custom tests can be saved');
+            return;
+          }
+          sendJson(res, 200, { ok: true, test: saved.item, custom: saved.items });
+        }
+        return;
+      }
+
+      const labItem = /^\/api\/forensics\/(profiles|tests|capture|export)\/([\w-]{1,80})$/.exec(pathname);
+      if (labItem && method === 'DELETE' && ['profiles', 'tests'].includes(labItem[1])) {
+        const [, kind, id] = labItem;
+        if (id === 'builtin-omniroute' || BUILTIN_MODEL_TESTS.some((entry) => entry.id === id)) {
+          sendProblem(res, 403, 'Forbidden', 'Built-in entries cannot be deleted');
+          return;
+        }
+        const items = deleteForensicsMeta(db, kind === 'profiles' ? profilesKey : testsKey, id);
+        sendJson(res, 200, { ok: true, [kind === 'profiles' ? 'profiles' : 'custom']: items });
+        return;
+      }
+      if (labItem && method === 'GET' && ['capture', 'export'].includes(labItem[1])) {
+        const [, kind, id] = labItem;
+        const capture = getForensicCaptureById(db, id, parseFilters(reqUrl.searchParams));
+        if (!capture) {
+          sendProblem(res, 404, 'Not Found', 'Forensic capture not found');
+          return;
+        }
+        if (kind === 'capture') {
+          sendJson(res, 200, { ok: true, capture });
+          return;
+        }
+        const format = reqUrl.searchParams.get('format') ?? 'json';
+        if (format !== 'json' && format !== 'md') {
+          sendProblem(res, 400, 'Bad Request', 'Export format must be json or md');
+          return;
+        }
+        const headers = reqUrl.searchParams.get('download') === '1'
+          ? { 'Content-Disposition': `attachment; filename="wiretok-forensic.${format}"` } : {};
+        if (format === 'md') sendText(res, 200, formatForensicMarkdown(capture), 'text/markdown; charset=utf-8', headers);
+        else sendJson(res, 200, buildForensicExport(capture), headers);
+        return;
+      }
+
+      if (method === 'POST' && ['/api/forensics/run-test', '/api/forensics/duel'].includes(pathname)) {
+        const body = await readJsonBody(req, 64 * 1024);
+        if (!labObject(body) || (body.save != null && typeof body.save !== 'boolean')) {
+          sendProblem(res, 400, 'Bad Request', 'A JSON object and optional boolean save value are required');
+          return;
+        }
+        const all = [...BUILTIN_MODEL_TESTS, ...listForensicsMeta(db, testsKey)];
+        const findTest = (id) => all.find((test) => test.id === id);
+        if (pathname.endsWith('/run-test')) {
+          const endpoint = labEndpoint(body);
+          if (!endpoint || !Array.isArray(body.testIds) || body.testIds.length < 1 || body.testIds.length > 16
+            || body.testIds.some((id) => typeof id !== 'string' || !findTest(id))
+            || (body.streamId != null && (typeof body.streamId !== 'string' || !LAB_ID.test(body.streamId)))) {
+            sendProblem(res, 400, 'Bad Request', 'A valid endpoint and 1 to 16 available test IDs are required');
+            return;
+          }
+          const result = await runModelTestSuite({
+            ...endpoint, testCases: [...new Set(body.testIds)].map(findTest),
+            onChunk: labStreamListener(body.streamId, endpoint.apiKey),
+            onResult: body.save ? (probe) => saveLabProbe(probe, 'model-test') : undefined,
+          });
+          sendJson(res, 200, result);
+        } else {
+          const left = labEndpoint(body.left);
+          const right = labEndpoint(body.right);
+          const testCase = findTest(body.testId);
+          const prompt = labString(body.prompt, 16000);
+          if (!left || !right || (body.testId != null && !testCase) || (body.prompt != null && !prompt)
+            || (body.runs != null && (!Number.isInteger(body.runs) || body.runs < 1 || body.runs > 5))) {
+            sendProblem(res, 400, 'Bad Request', 'Two valid endpoints, a valid optional test or prompt, and 1 to 5 runs are required');
+            return;
+          }
+          const result = await runEndpointDuel({
+            left, right, testCase, prompt, runs: body.runs,
+            onResult: body.save ? (probe) => saveLabProbe(probe, 'endpoint-duel') : undefined,
+          });
+          sendJson(res, 200, result);
+        }
+        return;
+      }
+
       // Forensics: Raw SSE inspect
       if (method === 'POST' && pathname === '/api/forensics/inspect') {
         const body = await readJsonBody(req);
@@ -1648,19 +2008,19 @@ export async function startServer(opts = {}) {
         const endpointMode = ['responses', 'messages', 'chat_completions', 'gemini'].includes(rawEp)
           ? rawEp
           : undefined;
-        const analysis = analyzeForensics(rawInput, {
+        const analysis = deepScrubSecrets(analyzeForensics(rawInput, {
           mode,
           endpointMode,
           claimedModel: body.claimedModel || '',
           headers: body.headers || {},
           privacy: settings.privacyMask,
-        });
+        }));
         let savedId = null;
         if (body.save) {
           const rec = toForensicRecord(analysis, {
             source_tool: body.source_tool || 'manual-ingest',
             base_url: body.label || '',
-            rawExcerpt: typeof rawInput === 'string' ? rawInput.slice(0, 4000) : '',
+            rawExcerpt: typeof rawInput === 'string' ? scrubSecretText(rawInput).slice(0, 4000) : '',
           });
           const saved = dbApi.saveForensicCapture(db, rec);
           savedId = saved?.capture_id || rec.capture_id;
@@ -1706,7 +2066,7 @@ export async function startServer(opts = {}) {
           Object.assign(commonOpts, {
             baseUrl,
             apiKey: transientKey,
-            endpointMode: body.endpointMode || 'responses',
+            endpointMode: body.endpointMode || body.protocol || 'responses',
             model: String(body.model).trim(),
             prompt: body.prompt,
             timeoutMs: Math.min(60000, Math.max(2000, Number(body.timeoutMs) || 30000)),
@@ -1714,6 +2074,7 @@ export async function startServer(opts = {}) {
             reasoningEffort: body.reasoningEffort,
             authStyle: body.authStyle,
             privacy: settings.privacyMask,
+            onChunk: labStreamListener(body.streamId, transientKey),
           });
 
           const persistProbeCapture = (p, presetName = null) => {
@@ -1999,6 +2360,9 @@ export async function startServer(opts = {}) {
           appendIngestJsonl(normalized, ingestLogPath);
         }
         const batchRes = dbApi.insertRequestBatch(db, normalized);
+        if (batchRes.inserted > 0) {
+          syncScheduler.notifyActivity('ingest');
+        }
         sseHub.broadcast('ingest', {
           inserted: batchRes.inserted,
           updated: batchRes.updated,
@@ -2125,18 +2489,18 @@ export async function startServer(opts = {}) {
     }
   }
 
-  // Non-blocking startup sync + FX refresh + configurable polling loop
+  // Non-blocking startup sync + FX refresh + event-driven watcher / adaptive idle scheduler
   if (opts.enableSyncLoop !== false) {
     if (!syncPaused) scheduleSync(50);
     dbApi.syncUsdTry(db).catch((err) => debugLog('syncUsdTry', err));
-    resetSyncInterval(activePollIntervalMs);
+    syncScheduler.start();
   }
 
   async function close() {
     if (closed) return;
     closed = true;
     clearTimeout(syncDebounceTimer);
-    clearInterval(syncInterval);
+    syncScheduler.close();
     await stopTee();
     sseHub.closeLanClients();
     await lanAuth.disable();
@@ -2176,6 +2540,7 @@ export async function startServer(opts = {}) {
     ports: boundResults.filter((b) => b.bound).map((b) => b.port),
     sseHub,
     lanAuth,
+    syncScheduler,
     enableLan: enableLanMode,
     disableLan: () => lanAuth.disable(),
     syncNow: executeSync,

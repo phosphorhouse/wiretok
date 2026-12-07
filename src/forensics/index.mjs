@@ -24,6 +24,7 @@ export {
   toForensicRecord,
   toRequestEvent,
   compactAnalysis,
+  pickStreamTelemetry,
 } from './fingerprint-engine.mjs';
 
 export {
@@ -40,7 +41,9 @@ export {
   runProbePreset,
 } from './active-prober.mjs';
 
-export { createTeeProxy, createDefaultStore, sanitizeHeaders, endpointModeFromPath, joinUpstream } from './tee-proxy.mjs';
+export { createTeeProxy, createDefaultStore, sanitizeHeaders, endpointModeFromPath, joinUpstream, buildTeeRoutingSnippets } from './tee-proxy.mjs';
+export { BUILTIN_MODEL_TESTS, MODEL_TEST_MODES, compileModelTestRegex, evaluateModelTest,
+  runModelTestSuite, runEndpointDuel, buildForensicExport, formatForensicMarkdown } from './model-tests.mjs';
 
 import { analyzeForensics as _analyze } from './fingerprint-engine.mjs';
 

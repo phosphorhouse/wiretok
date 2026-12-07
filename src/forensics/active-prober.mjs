@@ -15,6 +15,11 @@ import net from 'node:net';
 import { performance } from 'node:perf_hooks';
 import { isSafeObjectKey } from '../contracts.mjs';
 import { analyzeForensics } from './fingerprint-engine.mjs';
+import { describeStreamFrame, SseStreamParser } from './sse-parser.mjs';
+import { createStreamScrubber, deepScrubSecrets, scrubSecretText } from './redaction.mjs';
+
+export { deepScrubSecrets, scrubSecretText } from './redaction.mjs';
+const MAX_CAPTURE_BYTES = 16 * 1024 * 1024;
 
 const SSRF_BLOCKLIST = new net.BlockList();
 SSRF_BLOCKLIST.addSubnet('169.254.0.0', 16, 'ipv4');
@@ -191,7 +196,7 @@ export async function resolveAndPinHost(hostname, lookupImpl = dns.promises.look
  * Prevents DNS rebinding between validation and TCP connect, preserves TLS SNI hostname verification,
  * and hard-blocks all 3xx redirects.
  */
-function pinnedHttpStreamRequest(url, { headers, bodyStr, signal, pinnedRecords, apiKey, t0 }) {
+function pinnedHttpStreamRequest(url, { headers, bodyStr, signal, pinnedRecords, apiKey, t0, captureChunk }) {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
       const reason = signal.reason instanceof Error ? signal.reason : new Error(String(signal.reason || 'probe aborted'));
@@ -246,8 +251,8 @@ function pinnedHttpStreamRequest(url, { headers, bodyStr, signal, pinnedRecords,
     }
 
     let settled = false;
-    const chunks = [];
     let rawBytes = 0;
+    let connectMs = null;
 
     const cleanup = () => {
       if (signal) signal.removeEventListener('abort', onAbort);
@@ -289,25 +294,32 @@ function pinnedHttpStreamRequest(url, { headers, bodyStr, signal, pinnedRecords,
       const dec = new TextDecoder('utf-8');
 
       res.on('data', (buf) => {
+        if (settled) return;
         const t = performance.now();
         rawBytes += buf.byteLength;
+        if (rawBytes > MAX_CAPTURE_BYTES) {
+          const error = new Error('Upstream response exceeds capture limit');
+          fail(error);
+          req.destroy(error);
+          return;
+        }
         const text = dec.decode(buf, { stream: true });
-        if (text) chunks.push({ t: t - t0, text: scrubSecretText(text, apiKey) });
+        if (text) captureChunk(text, t - t0, status);
       });
 
       res.on('end', () => {
         if (settled) return;
         const t = performance.now();
         const tail = dec.decode();
-        if (tail) chunks.push({ t: t - t0, text: scrubSecretText(tail, apiKey) });
+        if (tail) captureChunk(tail, t - t0, status);
         settled = true;
         cleanup();
         resolve({
           status,
           statusText,
           respHeaders,
-          chunks,
           rawBytes,
+          connectMs,
           tHeaders,
           tEnd: t,
         });
@@ -334,6 +346,11 @@ function pinnedHttpStreamRequest(url, { headers, bodyStr, signal, pinnedRecords,
       signal.addEventListener('abort', onAbort, { once: true });
     }
 
+    req.on('socket', (socket) => {
+      socket.once(url.protocol === 'https:' ? 'secureConnect' : 'connect', () => {
+        connectMs = performance.now() - t0;
+      });
+    });
     req.on('error', fail);
     req.end(bodyBuf);
   });
@@ -598,15 +615,24 @@ export function buildProbeUrl(baseUrl, endpointMode, model) {
 }
 
 /** Build a minimal streaming request body for each protocol. */
-export function buildProbeBody(endpointMode, { model, prompt, maxOutputTokens = 256, thinking = false, reasoningEffort } = {}) {
+export function buildProbeBody(endpointMode, { model, prompt, maxOutputTokens = 256, thinking = false, reasoningEffort, diagnosticTool, cachePrefix } = {}) {
   const text = prompt || DEFAULT_PROBE_PROMPT;
   if (endpointMode === 'responses') {
     const body = { model, input: text, stream: true, max_output_tokens: maxOutputTokens, store: false };
     if (reasoningEffort) body.reasoning = { effort: reasoningEffort, summary: 'auto' };
+    if (diagnosticTool) body.tools = [{ type: 'function', ...diagnosticTool }];
     return body;
   }
   if (endpointMode === 'messages') {
     const body = { model, max_tokens: maxOutputTokens, stream: true, messages: [{ role: 'user', content: text }] };
+    if (diagnosticTool) {
+      const { name, description, parameters } = diagnosticTool;
+      body.tools = [{ name, description, input_schema: parameters }];
+    }
+    if (cachePrefix) body.messages[0].content = [
+      { type: 'text', text: cachePrefix, cache_control: { type: 'ephemeral' } },
+      { type: 'text', text: text.slice(cachePrefix.length).trimStart() },
+    ];
     if (thinking) {
       const budget = typeof thinking === 'number' ? thinking : 1024;
       body.thinking = { type: 'enabled', budget_tokens: budget };
@@ -617,11 +643,15 @@ export function buildProbeBody(endpointMode, { model, prompt, maxOutputTokens = 
   if (endpointMode === 'chat_completions') {
     const body = { model, stream: true, stream_options: { include_usage: true }, max_tokens: maxOutputTokens, messages: [{ role: 'user', content: text }] };
     if (reasoningEffort) body.reasoning_effort = reasoningEffort;
+    if (diagnosticTool) body.tools = [{ type: 'function', function: diagnosticTool }];
     return body;
   }
   if (endpointMode === 'gemini') {
     const body = { contents: [{ role: 'user', parts: [{ text }] }], generationConfig: { maxOutputTokens } };
     if (thinking) body.generationConfig.thinkingConfig = { includeThoughts: true, ...(typeof thinking === 'number' ? { thinkingBudget: thinking } : {}) };
+    if (diagnosticTool) body.tools = [{ functionDeclarations: [{
+      name: diagnosticTool.name, description: diagnosticTool.description, parametersJsonSchema: diagnosticTool.parameters,
+    }] }];
     return body;
   }
   throw new Error(`Unsupported endpointMode "${endpointMode}"`);
@@ -667,79 +697,6 @@ function pickHeaders(headers, apiKey) {
   return Object.assign({}, out);
 }
 
-function collectSecretNeedles(apiKey) {
-  if (typeof apiKey !== 'string' || apiKey.length === 0) return [];
-  const needles = new Set();
-  const addVariant = (val) => {
-    if (!val || val.length < 4) return;
-    needles.add(val);
-    needles.add(`Bearer ${val}`);
-    needles.add(`bearer ${val}`);
-    needles.add(`BEARER ${val}`);
-    const enc = encodeURIComponent(val);
-    if (enc.length >= 4) needles.add(enc);
-    if (val.length >= 8) {
-      const b64 = Buffer.from(val, 'utf8').toString('base64');
-      needles.add(b64);
-      const unpadded = b64.replace(/=+$/, '');
-      if (unpadded.length >= 8) needles.add(unpadded);
-      const b64url = unpadded.replace(/\+/g, '-').replace(/\//g, '_');
-      if (b64url.length >= 8) needles.add(b64url);
-    }
-  };
-  addVariant(apiKey);
-  const trimmed = apiKey.trim();
-  if (trimmed !== apiKey) addVariant(trimmed);
-  return [...needles].sort((a, b) => b.length - a.length);
-}
-
-/**
- * Scrub all representations of a transient API key (raw, trimmed, Bearer-prefixed, URL-encoded,
- * base64 / base64url when length >= 8) plus generic provider token patterns, replacing with `[REDACTED]`.
- * @param {unknown} text
- * @param {string} [apiKey]
- * @returns {string}
- */
-export function scrubSecretText(text, apiKey) {
-  let s = String(text ?? '');
-  const needles = collectSecretNeedles(apiKey);
-  for (const needle of needles) {
-    if (s.includes(needle)) {
-      s = s.split(needle).join('[REDACTED]');
-    }
-  }
-  return s
-    .replace(/(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, '$1[REDACTED]')
-    .replace(/\b(sk|rk|pk|sess|key|AIza)[-_A-Za-z0-9]{12,}/g, '[REDACTED]');
-}
-
-/**
- * Recursively scrub secret strings and strip secret header keys from arbitrary objects/arrays.
- * @template T
- * @param {T} value
- * @param {string} [apiKey]
- * @param {number} [depth]
- * @returns {T}
- */
-export function deepScrubSecrets(value, apiKey, depth = 0) {
-  if (typeof value === 'string') return scrubSecretText(value, apiKey);
-  if (value === null || value === undefined || typeof value !== 'object') return value;
-  if (depth > 20) return null;
-  if (value instanceof Date) return value.toISOString();
-  if (Array.isArray(value)) {
-    return value.map((item) => deepScrubSecrets(item, apiKey, depth + 1));
-  }
-  const out = Object.create(null);
-  for (const [k, v] of Object.entries(value)) {
-    if (!isSafeObjectKey(k) || k === '__proto__' || k === 'constructor' || k === 'prototype') {
-      continue;
-    }
-    if (SECRET_HEADER_RE.test(k)) continue;
-    out[k] = deepScrubSecrets(v, apiKey, depth + 1);
-  }
-  return Object.assign({}, out);
-}
-
 function safeUrl(u, apiKey) {
   const c = new URL(u.toString());
   for (const k of [...c.searchParams.keys()]) {
@@ -776,9 +733,21 @@ export async function probeEndpoint(opts = {}) {
     privacy = true,
     fetchImpl = globalThis.fetch,
     lookupImpl = dns.promises.lookup,
+    onChunk,
   } = opts;
   const usePinnedTransport = fetchImpl === globalThis.fetch;
   const startedAt = new Date().toISOString();
+  const t0 = performance.now();
+  const secrets = [apiKey, ...(opts.redactKeys ?? [])];
+  const notify = (event) => {
+    if (typeof onChunk !== 'function') return;
+    try {
+      onChunk(event);
+    } catch (err) {
+      if (process.env.WIRETOK_DEBUG) console.error('[wiretok:probe:listener]', scrubSecretText(err?.message, secrets));
+    }
+  };
+  notify({ phase: 'start', t_ms: 0 });
   const base = { ok: false, startedAt, endpointMode, model: model || null, keyProvided: !!apiKey };
   let url;
   let pinnedRecords = null;
@@ -791,26 +760,49 @@ export async function probeEndpoint(opts = {}) {
       pinnedRecords = await resolveAndPinHost(url.hostname, lookupImpl);
     }
   } catch (e) {
+    notify({ phase: 'error', t_ms: performance.now() - t0 });
     return deepScrubSecrets(
       {
         ...base,
         ...(e?.ssrfBlocked || e?.statusCode === 403 ? { blocked: true } : {}),
         error: scrubSecretText(e?.message || String(e), apiKey),
       },
-      apiKey
+      secrets
     );
   }
-  const body = buildProbeBody(endpointMode, { model, prompt, maxOutputTokens, thinking, reasoningEffort });
+  const body = buildProbeBody(endpointMode, { model, prompt, maxOutputTokens, thinking, reasoningEffort, diagnosticTool: opts.diagnosticTool, cachePrefix: opts.cachePrefix });
   const bodyStr = JSON.stringify(body);
   const headers = buildHeaders(endpointMode, apiKey, authStyle, extraHeaders);
   const ac = new AbortController();
   const timeoutSignal = AbortSignal.timeout(timeoutMs);
   const signal = typeof AbortSignal.any === 'function' ? AbortSignal.any([ac.signal, timeoutSignal]) : ac.signal;
   const timer = setTimeout(() => ac.abort(new Error(`probe timed out after ${timeoutMs} ms`)), timeoutMs);
-  let chunks = [];
-  const t0 = performance.now();
+  const chunks = [];
+  const incremental = typeof onChunk === 'function' ? new SseStreamParser() : null;
+  const scrubbers = new Map(['answer', 'reasoning'].map((kind) => [kind, createStreamScrubber(secrets)]));
+  let ttft = null;
+  let chars = 0;
+  const liveFrames = (frames, t) => {
+    for (const frame of frames) {
+      const { kind, text = '', outputChars } = describeStreamFrame(frame);
+      if (outputChars == null) continue;
+      ttft ??= t;
+      chars += outputChars;
+      const tokens = Math.ceil(chars / 4);
+      notify({
+        phase: 'delta', kind, text: (scrubbers.get(kind)?.(text) ?? '').slice(0, 400), t_ms: t, ttft_ms: ttft,
+        tokens_est: tokens, tok_per_sec: t > ttft ? (tokens * 1000) / (t - ttft) : null,
+      });
+    }
+    incremental.frames.length = 0;
+  };
+  const captureChunk = (text, t, statusCode) => {
+    chunks.push({ t, text });
+    if (incremental && statusCode >= 200 && statusCode < 300) liveFrames(incremental.push(text, t), t);
+  };
   let tHeaders = null;
   let tEnd = null;
+  let connectMs = null;
   let status = null;
   let statusText = '';
   let respHeaders = {};
@@ -825,18 +817,19 @@ export async function probeEndpoint(opts = {}) {
         bodyStr,
         signal,
         pinnedRecords,
-        apiKey,
+        apiKey: secrets,
         t0,
+        captureChunk,
       });
       status = pinnedRes.status;
       statusText = pinnedRes.statusText;
       respHeaders = pinnedRes.respHeaders;
-      chunks = pinnedRes.chunks;
       rawBytes = pinnedRes.rawBytes;
+      connectMs = pinnedRes.connectMs;
       tHeaders = pinnedRes.tHeaders;
       tEnd = pinnedRes.tEnd;
       if (status < 200 || status >= 300) {
-        errorText = scrubSecretText(chunks.map((c) => c.text).join('').slice(0, 2000), apiKey);
+        errorText = scrubSecretText(chunks.map((c) => c.text).join(''), secrets).slice(0, 2000);
       }
     } else {
       const res = await fetchImpl(url, {
@@ -865,17 +858,21 @@ export async function probeEndpoint(opts = {}) {
           const t = performance.now();
           if (done) {
             const tail = dec.decode();
-            if (tail) chunks.push({ t: t - t0, text: scrubSecretText(tail, apiKey) });
+            if (tail) captureChunk(tail, t - t0, status);
             break;
           }
           rawBytes += value.byteLength;
+          if (rawBytes > MAX_CAPTURE_BYTES) {
+            await reader.cancel();
+            throw new Error('Upstream response exceeds capture limit');
+          }
           const text = dec.decode(value, { stream: true });
-          if (text) chunks.push({ t: t - t0, text: scrubSecretText(text, apiKey) });
+          if (text) captureChunk(text, t - t0, status);
         }
       }
       tEnd = performance.now();
       if (!res.ok) {
-        errorText = scrubSecretText(chunks.map((c) => c.text).join('').slice(0, 2000), apiKey);
+        errorText = scrubSecretText(chunks.map((c) => c.text).join(''), secrets).slice(0, 2000);
       }
     }
   } catch (e) {
@@ -884,7 +881,7 @@ export async function probeEndpoint(opts = {}) {
     aborted = ac.signal.aborted || timeoutSignal.aborted || e?.name === 'TimeoutError';
     errorText = scrubSecretText(
       aborted ? `timeout/abort: ${e?.message || e}` : e?.message || String(e),
-      apiKey
+      secrets
     );
   } finally {
     clearTimeout(timer);
@@ -893,7 +890,7 @@ export async function probeEndpoint(opts = {}) {
   const result = {
     ...base,
     ...(ssrfBlocked ? { blocked: true } : {}),
-    url: safeUrl(url, apiKey),
+    url: safeUrl(url, secrets),
     status,
     statusText,
     aborted,
@@ -904,23 +901,35 @@ export async function probeEndpoint(opts = {}) {
       bytes: rawBytes,
       headersMs: tHeaders != null ? Math.round((tHeaders - t0) * 100) / 100 : null,
       totalMs: tEnd != null ? Math.round((tEnd - t0) * 100) / 100 : null,
-      chunkDeltasMs: chunks.map((c, i) => Math.round((i ? c.t - chunks[i - 1].t : c.t) * 100) / 100),
+      chunkDeltasMs: chunks.slice(0, 400).map((c, i) => Math.round((i ? c.t - chunks[i - 1].t : c.t) * 100) / 100),
     },
     finishedAt: new Date().toISOString(),
   };
 
-  if (!ssrfBlocked && status != null && status >= 200 && status < 300 && chunks.length) {
-    const analysis = analyzeForensics(chunks, { endpointMode, mode: 'auto', claimedModel: model, headers: respHeaders, privacy, t0: 0, tEnd: tEnd - t0 });
-    result.ok = true;
-    result.forensics = analysis;
-    if (tHeaders != null) result.forensics.timing = { ...analysis.timing, headersMs: result.capture.headersMs };
-  } else {
-    result.error = scrubSecretText(errorText || `HTTP ${status} ${statusText}`.trim(), apiKey);
+  if (!errorText && status != null && status >= 200 && status < 300 && chunks.length) {
+    try {
+      const elapsed = tEnd - t0;
+      if (incremental) liveFrames(incremental.end(chunks.at(-1).t), chunks.at(-1).t);
+      const analysis = analyzeForensics(chunks, {
+        endpointMode, mode: 'auto', claimedModel: model, headers: respHeaders, privacy,
+        t0: 0, tEnd: elapsed, connectMs, headersMs: result.capture.headersMs, secrets,
+      });
+      result.ok = true;
+      result.forensics = analysis;
+      if (tHeaders != null) result.forensics.timing = { ...analysis.timing, headersMs: result.capture.headersMs };
+      notify({ phase: 'done', t_ms: elapsed, verdict: analysis.verdict, ttft_ms: analysis.timing.ttftMs, tok_per_sec: analysis.timing.tokPerSec });
+    } catch (err) {
+      errorText = `Invalid upstream capture: ${err?.message || 'could not parse response'}`;
+    }
+  }
+  if (!result.ok) {
+    result.error = scrubSecretText(errorText || `HTTP ${status} ${statusText}`.trim(), secrets);
+    notify({ phase: 'error', t_ms: (tEnd ?? performance.now()) - t0 });
   }
   if (opts.keepFrames && chunks.length) {
-    result.rawCapture = scrubSecretText(chunks.map((c) => c.text).join(''), apiKey);
+    result.rawCapture = scrubSecretText(chunks.map((c) => c.text).join(''), secrets);
   }
-  return deepScrubSecrets(result, apiKey);
+  return deepScrubSecrets(result, secrets);
 }
 
 export default probeEndpoint;
