@@ -1,77 +1,101 @@
 <div align="center">
 
-![Wiretok v0.2](./docs/assets/og-banner.webp)
+![Wiretok v0.3](./docs/assets/og-banner.webp)
 
 # Wiretok
 
-**Know where every token, cache hit, and dollar goes — locally, across every AI coding tool you run, without risking your account.**
+**Local token, 512K context window, cache hit, cost, and SSE wire telemetry across your AI coding tools, running on 127.0.0.1 with zero credential reads.**
 
 [![Node.js >= 22](https://img.shields.io/badge/node-%3E%3D22-2ea043?style=flat-square)](https://nodejs.org/)
 [![Zero Dependencies](https://img.shields.io/badge/runtime%20deps-0-1f6feb?style=flat-square)](#why-zero-dependencies)
+[![Desktop Tauri v2](https://img.shields.io/badge/desktop-4.64%20MB-00c896?style=flat-square)](#windows-desktop-app--rust-scanner)
 [![100% Local](https://img.shields.io/badge/telemetry-100%25%20local-00c896?style=flat-square)](#zero-tos--local-first-security)
 [![License: MIT](https://img.shields.io/badge/license-MIT-8b949e?style=flat-square)](./LICENSE)
 
-[Quickstart](#60-second-quickstart) · [Supported Tools](#supported-tools) · [Privacy & Zero-ToS](#zero-tos--local-first-security) · [Known Limitations & Roadmap](#known-limitations--roadmap)
+[Quickstart](#60-second-quickstart) · [Supported Tools](#supported-tools) · [Auto-Compact Budgets](#cross-harness-auto-compact-budgets) · [Privacy & Zero-ToS](#zero-tos--local-first-security) · [Roadmap](#known-limitations--roadmap)
 
 </div>
 
 ---
 
-If you bounce between **Antigravity 2.0**, **OpenCode**, **Claude Code**, **Codex CLI**, **OmniRoute**, and **9Router**, your usage is scattered across six different log formats, SQLite files, and billing models. You rarely notice a silent cache miss burning `$0.40` on a single turn, or a session creeping past compaction range — until the reply slows down or your quota resets.
+If you switch between **Antigravity 2.0**, **OpenCode**, **Claude Code**, **Codex CLI**, **Cursor**, **Cherry Studio**, and local routers like **OmniRoute**, your usage is split across incompatible SQLite files and JSONL logs. You rarely spot a silent cache miss burning `$0.40` on one turn, or a session crossing compaction range until throughput drops or a quota window locks.
 
-**Wiretok** sits quietly on `127.0.0.1`, reads your local telemetry read-only, and gives you one honest view of context pressure, input cache efficiency, API list value vs. what you actually paid, per-request outliers, and live SSE wire behavior.
+**Wiretok** runs locally on `127.0.0.1`, reads those logs and databases read-only, and tracks context occupancy, cache efficiency, API list value versus actual spend, per-request outliers, quota windows, and wire-level SSE behavior in one place.
 
 No cloud sync. No binary patches. Zero npm runtime packages.
 
 <p align="center">
-  <img src="./docs/assets/dashboard-preview.webp" alt="Wiretok live overview dashboard showing active context pressure, dual-layer cost KPIs, daily token breakdown, and 1-year activity heatmap" width="100%" />
+  <img src="./docs/assets/wiretok-demo.gif" alt="Wiretok v0.3 walkthrough showing 512K context bar, dark and light themes, floating HUD, and local telemetry features" width="100%" />
+  <br />
+  <sub>Walkthrough: 512K 3-segment context bar, dark and light themes, and floating HUD (<a href="./docs/assets/wiretok-demo.mp4">MP4 with audio</a>).</sub>
 </p>
 
 <p align="center">
-  <img src="./docs/assets/mini-hud-preview.webp" alt="Wiretok floating 340x112 Mini-HUD capsule with context occupancy, /compact copy button, throughput, and cost" width="360" />
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/dashboard-preview-dark.webp" />
+    <source media="(prefers-color-scheme: light)" srcset="./docs/assets/dashboard-preview-light.webp" />
+    <img src="./docs/assets/dashboard-preview.webp" alt="Wiretok v0.3 overview dashboard showing 512K 3-segment context window, auto-compact target marker, 6-column KPIs, 10 live harnesses, and 371-day activity heatmap" width="100%" />
+  </picture>
   <br />
-  <sub>Floating always-on-top Mini-HUD (<code>Document Picture-in-Picture</code> / <code>/?view=hud</code>) with live <code>Ctx %</code>, <code>/compact</code> headroom, and 1-click copy.</sub>
+  <sub>Adaptive overview (<a href="./docs/assets/dashboard-preview-dark.webp">Dark theme</a> · <a href="./docs/assets/dashboard-preview-light.webp">Light theme</a>): 512K context breakdown, compaction ETA, rolling 5h burn, and 371-day heatmap.</sub>
 </p>
 
 <p align="center">
-  <img src="./docs/assets/wiretok-demo.gif" alt="Wiretok walkthrough showing context headroom, spend history, and wire-level SSE model check" width="100%" />
+  <img src="./docs/assets/mini-hud-preview.webp" alt="Wiretok Floating HUD showing Micro Pill (236x36) and Expanded Card (332x289) modes with 512K context bar and /compact shortcut" width="640" />
   <br />
-  <sub>Walkthrough: context headroom, spend &amp; cache history, and SSE wire check (<a href="./docs/assets/wiretok-demo.mp4">MP4 with audio</a>).</sub>
+  <sub>Floating HUD (<code>/hud.html</code> or Tauri always-on-top window): Micro Pill (<code>236x36</code>), Compact Strip (<code>340x52</code>), and Expanded Card (<code>332x289</code>).</sub>
 </p>
 
 ---
 
-## What It Does
+## What Changed in v0.3
 
-- **Live Context Pressure & Session Tracking:** Watch active sessions fill up with `65%` / `80%` headroom markers, click any recent session to pin and follow its metrics, filter the request log to that exact session in one click, and configure how many recent sessions stay visible (`3 | 6 | 12 | 24`).
-- **Honest Dual-Layer Cost Accounting:** Separates **API List Value** from **Actual Paid** (`subscription fees + metered API spend`) and computes your **List Value Multiplier** (`API list value ÷ actual paid`) — never labeling estimated subscription usage as "profit". Auto-discovered CLI accounts start at `API ($0/mo)` with a 1-click `API | Sub | Free` switch per row.
-- **GitHub-Style Activity Heatmap (`15W | 6M | 1Y`):** Switch live between `Tokens`, `Cost`, `Requests`, and `Cache %` across 371 days, hover for daily breakdowns, and click any cell to jump straight to that day's requests.
-- **Display Scaling & Bilingual UI (`EN | TR`):** English by default with instant switching to Turkish. Viewport scale supports both **`Auto`** detection (crisp `Compact` density on `1920×1200` / `1080p` screens, spacious `Normal` on `2560×1600+`) and manual override.
-- **Multi-Protocol SSE Lab & Local Pass-Through Proxy (`:19841`):** Inspect `/v1/responses` (`usage.attribution`, `instructions` vs. items waterfall), `/v1/messages` (thinking signatures), `/v1/chat/completions`, and Gemini streams — separating text self-reports from wire-level telemetry.
-- **Antigravity 2.0 Native Sidecar + Opt-In Mobile LAN QR:** Docks directly inside Antigravity's aux pane (`sidecar://wiretok/panel/`), and optionally opens a 6-digit PIN-protected, read-only mobile view over local Wi-Fi.
-
-*(Plus swarm/subagent cost trees, bulk history retagging, CSV/JSON export, live pricing sync, and a full CLI — explore them once it's running.)*
+- **512K 3-Segment Context & Compaction ETA:** Breaks context into `Instructions & tools`, `Conversation`, and `Free` headroom, defaults `antigravity*` to `512K` (`524,288` tokens) to match the native UI, parses `CHECKPOINT` compactions, and estimates remaining turns until compaction.
+- **Cross-Harness Auto-Compact Budgets:** Configure token limits per harness or wildcard (`*`, `antigravity:gemini-*`, `codex:*`), test draft rules with a live dry-run tester, apply native config snippets with `.bak-wiretok` backups, or enable the opt-in Antigravity `PreInvocation`/`PostInvocation` plugin hook (`Off` by default).
+- **10+ Passive Harnesses & Zero-OAuth Tier Signals:** Added read-only collectors for Cherry Studio, Cursor, GitHub Copilot CLI, SillyTavern (numeric/model metadata only, zero message prose), and Hermes Agent, plus non-secret local plan and `5h`/`7d` quota extraction.
+- **Exact Deduplication & Speed Guards:** Correlates OmniRoute `call_logs` and `usage_history`, tags `connection-test` probes (`is_probe = 1`), deduplicates forked OpenCode sessions, merges cross-source proxy hops cleanly, and fixes Codex turn-start `tok/s` timing spikes.
+- **Dual Themes, Three Locales & Maintenance:** `Dark`, `Light`, and `System` themes, `EN | TR | 中文` interface (`666` keys), `Ctrl+K` command palette, live `/api/stream` SSE updates, side-by-side account comparison, one-click SSE forensics presets, pause/resume controls, and backup-first database cleanup.
+- **Optional Desktop App & Rust Scanner:** Lightweight Windows Tauri v2 desktop wrapper (`Wiretok.exe`, `4.64 MB`) with system tray and transparent HUD, plus an optional parallel Rust JSONL scanner (`wiretok-scan.exe`, `0.32 MB`).
 
 ---
 
 ## Supported Tools
 
-| Tool / Harness | Collection Method | What's Tracked Today |
+| Tool / Harness | Collection Method | What Is Tracked |
 | :--- | :--- | :--- |
-| **Antigravity 2.0 / IDE / CLI** | Official plugin lifecycle hooks (`SessionStart`, `PreInvocation`, `PostInvocation`, `Stop`) + local metadata | Active vs. idle/killed sessions, subagent/swarm trees, context occupancy, tokens, cache reads |
-| **OpenCode** | Local SQLite (`opencode.db`, dual v1 + v2 schema + compaction turns) | Per-message tokens, cache hits, compaction turns, part-level `TTFT` & tool-pause-excluded `tok/s` |
-| **Claude Code** | Passive local session logs (read-only) | Input/output tokens, ephemeral cache read/write, session history |
-| **OpenAI Codex CLI** | Passive local session files (read-only) | Token counters, reasoning tokens, context occupancy |
-| **OmniRoute** | Local SQLite (strict non-secret column allowlist) | Per-connection token totals, provider costs, routing history |
-| **9Router** | Local `/api/ingest` event receiver | Usage telemetry & per-request cost attribution |
-| **Any OpenAI / Anthropic Client** | Optional local pass-through Tee Proxy (`http://127.0.0.1:19841/v1`) | Live streaming `TTFT`, `TPOT`, `tok/s`, and wire-level SSE fingerprints |
+| **Antigravity 2.0 / IDE / CLI** | Official plugin lifecycle hooks (`SessionStart`, `PreInvocation`, `PostInvocation`, `Stop`) + local logs | Active vs. idle/killed sessions, `PLANNER_RESPONSE` model IDs, `CHECKPOINT` compactions, `512K` context occupancy, swarm trees |
+| **OpenCode** | Local SQLite (`opencode.db`, dual v1 + v2 schema) | Per-message tokens, cache hits, compaction turns, forked session dedup, part-level `TTFT` and tool-pause-excluded `tok/s` |
+| **Claude Code** | Passive local session logs (read-only) | Input/output tokens, `5m`/`1h` cache write tiers, non-secret settings signals |
+| **OpenAI Codex CLI** | Passive local session files (read-only) | Turn-anchored `tok/s`, reasoning tokens, context occupancy, stream `5h`/`7d` rate-limit snapshots |
+| **OmniRoute** | Local SQLite (strict non-secret column allowlist) + optional loopback usage | Correlated `call_logs`, probe tagging, provider costs, routing slots, `5h`/`7d` quotas |
+| **9Router** | Local `/api/ingest` event receiver | Usage telemetry and per-request cost attribution |
+| **Cherry Studio** | Local SQLite (`cherrystudio.sqlite`, read-only) | Usage records and session titles (zero provider keys read) |
+| **Cursor** | Local `state.vscdb` (`cursorDiskKV`, read-only) | Composer and bubble numeric token metadata (zero auth tokens read) |
+| **GitHub Copilot CLI** | Local `~/.copilot/session-state/*/events.jsonl` | Session metadata, model usage, and turn counts |
+| **SillyTavern** | Local `chats/**/*.jsonl` metadata only | `extra.token_count`, `gen_started`/`gen_finished`, model/API fields (never reads message prose `mes` or `secrets.json`) |
+| **Hermes Agent** | Local `~/.hermes/state.db` and `sessions/*.jsonl` | Per-session token deltas and model cost tracking (never reads `.env` or keys) |
+| **Any OpenAI / Anthropic Client** | Optional local Tee Proxy (`http://127.0.0.1:19841/v1`) | Live streaming `TTFT`, `TPOT`, `tok/s`, and wire-level SSE fingerprints |
+
+---
+
+## Cross-Harness Auto-Compact Budgets
+
+Under **Settings -> Context & Alerts**, you can define target token budgets (such as `400K` for `antigravity:gemini-*` or `750K` global) and preview how rules match before changing anything:
+
+- **Dry-Run Rule Tester:** Simulate any harness, model, token count, and subagent flag against unsaved rules to see the matched rule, percentage, and action (`POST /api/settings/compact-preview`).
+- **Native Config Snippets:** Generate official compaction settings for Codex (`~/.codex/config.toml`), Claude Code (`~/.claude/settings.json`), OpenCode (`opencode.json`), and Antigravity SDK, with confirmation-gated `Apply (.bak)` writes that back up existing files to `.bak-wiretok`.
+- **Antigravity Plugin Hook Policy (Opt-In, Default `Off`):** When explicitly enabled, `plugins/wiretok/hooks/capture.mjs` checks `compact-policy.json` in under 1ms on `PreInvocation` / `PostInvocation`, skipping nested subagents and cooldown windows:
+  - `Off` (default): passes through untouched.
+  - `Inline Notice (0-tok)`: shows a zero-token banner inside chat when over budget.
+  - `Budget Gate (Pause)`: pauses execution before crossing the target while letting `/compact` through.
+  - `Auto /compact (Exp.)`: injects `/compact` once per checkpoint after cooldown.
 
 ---
 
 ## 60-Second Quickstart
 
 ### Prerequisites
-- **Node.js `>= 22.0.0`** (uses Node's built-in `node:sqlite` — no `node-gyp`, no native compilation, zero `npm install` needed).
+- **Node.js `>= 22.0.0`** (uses built-in `node:sqlite`, zero `node-gyp`, zero `npm install` needed).
 
 ### Run from Source
 
@@ -89,7 +113,14 @@ node --no-warnings bin/wiretok.mjs init
 node --no-warnings bin/wiretok.mjs web --port 19840
 ```
 
-**Windows 1-Click Launch:** Double-click `Wiretok Baslat.cmd` (starts detached in the background and opens your browser; stop anytime with `Wiretok Durdur.cmd`).
+### Windows 1-Click Launchers
+Double-click **`Wiretok Baslat.cmd`** to start Wiretok. If `Wiretok.exe` is present in the root folder or `bin/`, it launches the desktop app directly; otherwise it falls back to `bin/launch.mjs` with Node.js 22+ (or Antigravity's bundled `agy-node.cmd`). Stop standalone servers and the desktop wrapper anytime with **`Wiretok Durdur.cmd`**.
+
+### Windows Desktop App & Rust Scanner
+Optional Rust source lives under [`src-rust/`](./src-rust/Cargo.toml) (`build-windows.ps1` compiles release binaries with MSVC x64):
+
+- **`Wiretok.exe` (`4.64 MB`):** Tauri v2 desktop window + system tray (`Open Dashboard`, `Toggle Floating HUD`, `Micro Pill` / `Compact Strip` / `Expanded Card`, `Pause / Resume Sync`, `Sync Now`, `Quit`) with Windows Job Object server cleanup and single-instance focus.
+- **`wiretok-scan.exe` (`0.32 MB`):** Multi-threaded cold JSONL scanner used automatically when present under `bin/`, falling back transparently to pure Node.js otherwise.
 
 ### Antigravity 2.0 Global Plugin (Update-Proof)
 
@@ -103,42 +134,36 @@ Register `plugins/` in `~/.gemini/config/plugins.json`:
 }
 ```
 
-Antigravity automatically picks up the hooks, agent skill, and the **Wiretok** sidecar panel — without modifying a single IDE file or breaking on Antigravity updates.
+Antigravity loads the lifecycle hooks, agent skill, and **Wiretok** aux-pane sidecar automatically without touching any IDE installation file.
 
 ---
 
 ## Zero-ToS & Local-First Security
 
-Wiretok is engineered so you can run it alongside commercial subscriptions and API keys with zero ban risk and zero credential leakage:
+Wiretok is built to monitor commercial subscriptions and API accounts with zero ban risk and zero credential reads:
 
-- **Zero binary or `.asar` patching:** Never modifies Antigravity binaries, `builtin/` assets, or internal app bundles.
-- **Zero credential reads:** Explicitly blocks reading `oauth_creds.json`, `.credentials.json`, `auth.json`, browser cookies, or router secret columns (`access_token`, `refresh_token`, `api_key`, `id_token`).
-- **No traffic MITM on official desktop apps:** Never intercepts Google or Anthropic internal IDE traffic.
-- **Privacy mask ON by default:** Emails (`a***e@example.com`) and OS user paths (`C:\Users\<user>\...`) are masked in the UI and forced ON for LAN viewers.
-- **Loopback-only by default:** Binds strictly to `127.0.0.1`. Opt-in Mobile LAN mode requires a 6-digit CSPRNG PIN (`timingSafeEqual`, 5-attempt lockout -> `429`), signed `HttpOnly; SameSite=Strict` cookies, and permanently locks write/proxy/integration endpoints to loopback.
-- **Isolated data directory:** Runtime SQLite and JSONL files live in `~/.wiretok/`, completely outside the repo.
+- **Zero binary or `.asar` patching:** Never modifies IDE binaries, `builtin/` assets, or app bundles.
+- **Zero credential reads:** Explicitly blocks reading `oauth_creds.json`, `.credentials.json`, `auth.json`, `secrets.json`, `.env*`, browser cookies, or router secret columns (`access_token`, `refresh_token`, `api_key`, `id_token`).
+- **No traffic MITM on official desktop apps:** Never intercepts internal IDE traffic.
+- **Privacy mask ON by default:** Blurs session titles, OS user paths (`C:\Users\<user>\...`), and account identifiers (`a***e@example.com`), and strips secrets from sanitized exports.
+- **Loopback-only by default:** Binds strictly to `127.0.0.1` with Host/Origin checks on mutating routes. Opt-in Mobile LAN mode requires a 6-digit CSPRNG PIN (`timingSafeEqual`, 5-attempt `429` lockout), `HttpOnly; SameSite=Strict` cookies, and permanently locks write/proxy/config endpoints to loopback.
+- **Isolated data directory:** Runtime SQLite, backups, and JSONL logs live under `~/.wiretok/`, outside the repository.
 
-See [SECURITY.md](./SECURITY.md) for full details on SSRF `net.BlockList` rules, prototype-pollution guards, and header scrubbing.
+See [SECURITY.md](./SECURITY.md) for SSRF `net.BlockList` rules, path canonicalization (`realpathSync`), and header scrubbing details.
 
 ---
 
 ## Why Zero Dependencies?
 
-Everything runs on native Node 22+ standard library APIs (`node:sqlite`, `node:http`, `node:crypto`, `node:net`) and vanilla ES2022 DOM APIs with zero `.innerHTML` sinks. Nothing to compile, minimal supply-chain risk, and cold starts under a second.
+The core runtime uses native Node 22+ APIs (`node:sqlite`, `node:http`, `node:crypto`, `node:net`) and modular ES2022 browser code (`ui/modules/*`) with zero `.innerHTML` sinks. Nothing to compile for the core tracker, small attack surface, and sub-second startup.
 
 ---
 
 ## Known Limitations & Roadmap
 
-Wiretok is at **v0.2** — useful every day, with clear rough edges we are actively working on:
-
-- **`tok/s` and `TTFT` accuracy on passive logs:** Many harnesses only persist aggregate turn timestamps rather than first-token / per-chunk timestamps. As a result, `tok/s` can read artificially high or low and `TTFT` can be missing (`—`) on passively imported logs. Live capture (`:19841` Tee Proxy), the Speed Benchmark, and OpenCode part-level timings are more accurate today; better passive estimation and cleaner telemetry hooks are planned.
-- **Simpler SSE Forensics Lab:** Streamlining the lab workflow with faster test API entry plus built-in one-click probes for knowledge cutoff verification, model token-accounting behavior, and thinking-signature validation.
-- **Configurable compaction thresholds:** The context bar currently uses static `65%` / `80%` marks against the model's nominal window. Real harnesses often compact earlier — for example, Antigravity appears to trigger compaction around **~507K–512K tokens** on Gemini models. Per-harness and per-model compaction threshold settings are next.
-- **More languages & themes:** Currently supports **English** (default) and **Turkish** (`EN | TR`) in a single dark telemetry theme. Adding Simplified Chinese (`zh-CN`), additional locales via [`ui/i18n.js`](./ui/i18n.js), and light/custom themes is on the roadmap.
-- **Broader harness coverage:** Adding passive collectors for additional desktop/CLI AI clients (Cherry Studio, Cline / Roo Code, Cursor, Aider, etc.).
-
-PRs and collector contributions are welcome — see [CONTRIBUTING.md](./CONTRIBUTING.md).
+- **Passive `tok/s` and `TTFT` boundaries:** Harnesses that only persist aggregate turn timestamps (instead of per-chunk or first-token timestamps) cannot yield true `TTFT`, and Wiretok marks uncertain speeds as unavailable rather than guessing. Live captures through `:19841` Tee Proxy, SSE Lab probes, and OpenCode part-level streams provide measured timings.
+- **Desktop wrapper platform scope:** The Node.js CLI and web dashboard work across Windows, macOS, and Linux, while the optional Tauri v2 tray/HUD binary (`src-rust/`) currently targets Windows x64 (`WebView2`). macOS and Linux desktop packaging is planned.
+- **Additional locales and collectors:** PRs for new harness collectors and translations in [`ui/i18n.js`](./ui/i18n.js) are welcome; see [CONTRIBUTING.md](./CONTRIBUTING.md) and [CHANGELOG.md](./CHANGELOG.md).
 
 ---
 
@@ -146,11 +171,13 @@ PRs and collector contributions are welcome — see [CONTRIBUTING.md](./CONTRIBU
 
 ```bash
 node --no-warnings bin/wiretok.mjs status --era live     # Summary tokens, cache hit %, list vs. paid cost
-node --no-warnings bin/wiretok.mjs today                 # Today's spend & throughput
-node --no-warnings bin/wiretok.mjs live                  # Active sessions, context % & /compact headroom
-node --no-warnings bin/wiretok.mjs accounts --era all    # Per-account usage & plan breakdown
-node --no-warnings bin/wiretok.mjs sync --all            # Run incremental sync across all local tools
-node --no-warnings bin/wiretok.mjs sync-models           # Refresh model pricing & context catalog
+node --no-warnings bin/wiretok.mjs live                  # Active 3-segment context, 512K headroom & compaction ETA
+node --no-warnings bin/wiretok.mjs accounts --era all    # Per-account usage, quotas & plan comparison
+node --no-warnings bin/wiretok.mjs sync --all            # Incremental sync across all local harnesses
+node --no-warnings bin/wiretok.mjs pause                 # Pause background collection (resume with `resume`)
+node --no-warnings bin/wiretok.mjs dedup --dry-run       # Preview duplicate/probe/speed cleanup
+node --no-warnings bin/wiretok.mjs backup                # Write a consistent SQLite snapshot to ~/.wiretok/backups/
+node --no-warnings bin/wiretok.mjs purge --probes        # Remove connection-test / 0-token probe noise
 node --no-warnings bin/wiretok.mjs web --port 19840      # Launch local dashboard (add --lan for PIN QR)
 ```
 
@@ -159,10 +186,12 @@ node --no-warnings bin/wiretok.mjs web --port 19840      # Launch local dashboar
 <details>
 <summary><b>Türkçe Özet</b></summary>
 
-**Wiretok**, Antigravity 2.0, OpenCode, Claude Code, Codex CLI, OmniRoute ve 9Router kullanımlarınızı tamamen yerel olarak (`127.0.0.1`) takip eden sıfır bağımlılıklı bağlam baskısı, token, input cache, hız ve maliyet konsoludur. Hiçbir OAuth/API anahtarını okumaz, IDE ikililerine dokunmaz ve ToS/ban riski oluşturmaz. Üst çubuktaki **Lang (`EN | TR`)** düğmesiyle arayüzü anında Türkçeye, **Scale (`Auto | Compact | Normal`)** düğmesiyle `1920×1200` ve `2560×1600` ekranlara göre ölçeklemeye geçirebilirsiniz.
+**Wiretok**, Antigravity 2.0, OpenCode, Claude Code, Codex CLI, OmniRoute, 9Router, Cherry Studio, Cursor, GitHub Copilot CLI, SillyTavern ve Hermes Agent kullanımlarınızı tamamen yerel olarak (`127.0.0.1`) izleyen sıfır bağımlılıklı bağlam penceresi, token, önbellek, hız ve maliyet konsoludur. Hiçbir OAuth/API anahtarını okumaz, uygulama ikililerine dokunmaz ve yasaklanma riski oluşturmaz.
+
+`v0.3` sürümüyle birlikte Antigravity için `512K` varsayılan 3 parçalı bağlam çubuğu (`Talimatlar ve araçlar`, `Konuşma`, `Boş`), `CHECKPOINT` sıkıştırma tespiti ve kalan tur tahmini, isteğe bağlı açılan çapraz araç otomatik sıkıştırma bütçeleri, koyu/açık tema, `EN | TR | 中文` arayüz desteği, yerel yedekli veritabanı bakım araçları ve Windows için isteğe bağlı `4.64 MB` Tauri v2 masaüstü + yüzen HUD uygulaması eklendi.
 
 </details>
 
 ---
 
-MIT Licensed — see [LICENSE](./LICENSE).
+MIT Licensed. See [LICENSE](./LICENSE).

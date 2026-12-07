@@ -1,6 +1,23 @@
 @echo off
 setlocal enabledelayedexpansion
 chcp 65001 >nul
+
+set "WIRETOK_EXE="
+if exist "%~dp0Wiretok.exe" (
+  set "WIRETOK_EXE=%~dp0Wiretok.exe"
+) else if exist "%~dp0bin\Wiretok.exe" (
+  set "WIRETOK_EXE=%~dp0bin\Wiretok.exe"
+)
+
+if defined WIRETOK_EXE (
+  if /i "%~1"=="--node" goto :node_fallback
+  if /i "%~1"=="--web" goto :node_fallback
+  echo [Wiretok] Masaustu uygulamasi baslatiliyor...
+  start "" /D "%~dp0" "!WIRETOK_EXE!" %*
+  exit /b 0
+)
+
+:node_fallback
 if not exist "%~dp0src\server\server.mjs" (
   echo [Wiretok] Dosyalar eksik gorunuyor.
   echo Lutfen ZIP arsivini once bir klasore cikarin, sonra tekrar calistirin.
