@@ -6,6 +6,7 @@
  */
 import { parseJson, realUserProfile, sandbox, uiCraftCli as UI_CRAFT_CLI } from './isolated-home.mjs';
 import { runV03RegressionSuite } from './v03-regression.test.mjs';
+import { runV04TimingSseSuite } from './v04-timing-sse.test.mjs';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -134,6 +135,27 @@ console.log('===================================================================
 /* SUITE 1: Zero-ToS, Zero-Secret & Forbidden Terminology Audit               */
 /* ========================================================================== */
 console.log('\n[Suite 1] Zero-ToS, Zero-Secret & Terminology Audit');
+
+await runCheck('security', 'Tracked source and JSON use valid UTF-8 without BOM', () => {
+  const git = spawnSync('git', ['ls-files', '-z'], { cwd: ROOT_DIR, encoding: 'utf8' });
+  assert.equal(git.status, 0, git.error?.message || git.stderr);
+  const decoder = new TextDecoder('utf-8', { fatal: true });
+  const files = [...new Set(git.stdout.split('\0'))].filter((file) =>
+    /\.(?:[cm]?[jt]sx?|css|html|svg|jsonc?|jsonl|webmanifest|rs|toml|ya?ml|ps1|cmd|sh|py|sql|sse)$/i.test(file));
+  assert.ok(files.length > 0, 'Expected tracked source files');
+  const violations = [];
+  for (const file of files) {
+    const bytes = fs.readFileSync(path.join(ROOT_DIR, file));
+    if (bytes.subarray(0, 3).equals(Buffer.from([0xef, 0xbb, 0xbf]))) violations.push(`${file}: UTF-8 BOM`);
+    try {
+      decoder.decode(bytes);
+    } catch {
+      violations.push(`${file}: invalid UTF-8`);
+    }
+  }
+  assert.deepEqual(violations, []);
+  return `Checked ${files.length} tracked paths`;
+});
 
 await runCheck('security', 'Blocked credential basenames & OmniRoute column allowlist', () => {
   for (const f of [
@@ -583,7 +605,7 @@ try {
       // 1. /api/health
       const health = await (await localFetch(`${base}/api/health`)).json();
       assert.equal(health.ok, true);
-      assert.equal(health.version, '0.3.0');
+      assert.equal(health.version, '0.4.0');
 
       // 2. /api/overview (era=all & era=live)
       const ovAll = await (await localFetch(`${base}/api/overview?era=all`)).json();
@@ -980,6 +1002,44 @@ try {
   /* ======================================================================== */
   console.log('\n[Suite 5] Static UI Audit & Multi-Viewport DOM Verification');
 
+  await runCheck('ui', 'UI i18n parity (en/tr/zh-CN) & Lucide icon definitions', async () => {
+    const prevWindow = globalThis.window;
+    globalThis.window = {};
+    let dict;
+    try {
+      await import(`${pathToFileURL(path.join(UI_DIR, 'i18n.js')).href}?check=${Date.now()}`);
+      dict = globalThis.window.WT_I18N;
+    } finally {
+      if (prevWindow === undefined) delete globalThis.window;
+      else globalThis.window = prevWindow;
+    }
+    assert.ok(dict && dict.en && dict.tr && dict['zh-CN'], 'Expected en, tr, zh-CN locale tables');
+    const baseKeys = Object.keys(dict.en).sort();
+    assert.ok(baseKeys.length >= 800, `Unexpectedly small i18n table: ${baseKeys.length}`);
+    for (const requiredKey of ['lab4.tests', 'lab4.duel', 'lab4.profiles', 'timing4.watcher', 'timing4.backfillTitle', 'wire4.waterfall', 'cmp4.tests']) {
+      assert.ok(typeof dict.en[requiredKey] === 'string' && dict.en[requiredKey].length > 0, `Missing required key ${requiredKey}`);
+    }
+    for (const lang of ['tr', 'zh-CN']) {
+      const missing = baseKeys.filter((k) => !Object.hasOwn(dict[lang], k));
+      const extra = Object.keys(dict[lang]).filter((k) => !Object.hasOwn(dict.en, k));
+      assert.deepEqual(missing, [], `Missing ${lang} i18n keys: ${missing.slice(0, 10).join(', ')}`);
+      assert.deepEqual(extra, [], `Extra ${lang} i18n keys: ${extra.slice(0, 10).join(', ')}`);
+      const emptyVals = baseKeys.filter((k) => typeof dict[lang][k] !== 'string' || dict[lang][k].trim().length === 0);
+      assert.deepEqual(emptyVals, [], `Empty ${lang} i18n values: ${emptyVals.slice(0, 10).join(', ')}`);
+      const badPh = baseKeys.filter((k) => {
+        const a = (String(dict.en[k]).match(/\{[a-zA-Z0-9_]+\}/g) || []).sort().join(',');
+        const b = (String(dict[lang][k]).match(/\{[a-zA-Z0-9_]+\}/g) || []).sort().join(',');
+        return a !== b;
+      });
+      assert.deepEqual(badPh, [], `Placeholder mismatch in ${lang}: ${badPh.slice(0, 10).join(', ')}`);
+    }
+    const { ICONS } = await import(pathToFileURL(path.join(UI_DIR, 'icons.js')).href);
+    for (const iconName of ['flask-conical', 'list', 'scale', 'radio', 'scan-line', 'save', 'download', 'copy']) {
+      assert.ok(Array.isArray(ICONS[iconName]) && ICONS[iconName].length > 0, `Missing icon spec: ${iconName}`);
+    }
+    return `${baseKeys.length} keys x 3 locales, ${Object.keys(ICONS).length} icons, 0 missing`;
+  });
+
   if (fs.existsSync(UI_CRAFT_CLI)) {
     await runCheck('ui-craft', 'Phase 4: ui-craft audit ui --strict --json', () => {
       const r = spawnSync(process.execPath, [UI_CRAFT_CLI, 'audit', UI_DIR, '--strict', '--json'], {
@@ -1114,6 +1174,40 @@ try {
           assert.equal(await html.getAttribute('data-density'), 'compact');
           await page.setViewportSize({ width: 2560, height: 1600 });
           await page.waitForFunction(() => document.documentElement.dataset.density === 'normal');
+          await page.setViewportSize({ width: 1440, height: 900 });
+          const assertNoRawKeys = async (label) => {
+            const rawKeys = await page.evaluate(() => {
+              const text = document.body.innerText || '';
+              return [...new Set(text.match(/\b(?:lab4|timing4|wire4|cmp4)\.[a-zA-Z0-9_.-]+\b/g) || [])];
+            });
+            assert.deepEqual(rawKeys, [], `Unresolved i18n keys on ${label}: ${rawKeys.join(', ')}`);
+          };
+          await page.goto(`${base}/#/settings?tab=collection`, { waitUntil: 'domcontentloaded' });
+          await page.getByTestId('seg-watch-mode').waitFor();
+          await assertNoRawKeys('settings:collection');
+          await page.goto(`${base}/#/settings?tab=maintenance`, { waitUntil: 'domcontentloaded' });
+          await page.locator('.maint-actions').waitFor();
+          await assertNoRawKeys('settings:maintenance');
+          await page.goto(`${base}/#/forensics`, { waitUntil: 'domcontentloaded' });
+          const labModes = page.getByTestId('seg-lab-mode').getByRole('button');
+          await labModes.first().waitFor();
+          const modeCount = await labModes.count();
+          assert.equal(modeCount, 4, 'Expected 4 SSE Lab mode buttons');
+          const iconCounts = await labModes.evaluateAll((btns) => btns.map((b) => b.querySelectorAll('svg *').length));
+          assert.ok(iconCounts.every((c) => c > 0), `Expected non-empty SVG icons on all lab tabs, got ${JSON.stringify(iconCounts)}`);
+          for (let i = 0; i < modeCount; i += 1) {
+            await labModes.nth(i).click();
+            if (i === 3) {
+              await page.evaluate(() => {
+                const det = document.querySelector('details.lab-details');
+                if (det && !det.open) det.querySelector('summary')?.click();
+              });
+              await page.waitForTimeout(250);
+              const ov = await page.evaluate(() => ({ s: document.documentElement.scrollWidth, c: document.documentElement.clientWidth }));
+              assert.ok(ov.s <= ov.c + 1, `Passive Tee Proxy overflowed: ${ov.s} > ${ov.c}`);
+            }
+            await assertNoRawKeys(`forensics:tab-${i}`);
+          }
           await page.close();
         } finally {
           await browser.close();
@@ -1130,6 +1224,9 @@ try {
 
   console.log('\n[Suite 6] v0.3 regressions');
   await runV03RegressionSuite((name, fn) => runCheck('v0.3', name, fn));
+
+  console.log('\n[Suite 7] v0.4 timing and SSE Lab');
+  await runV04TimingSseSuite((name, fn) => runCheck('v0.4', name, fn));
 
 } finally {
   fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5 });

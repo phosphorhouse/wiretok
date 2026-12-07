@@ -188,7 +188,7 @@ export async function apiCases({ check, withServer }) {
         data += Buffer.from(value).toString('utf8');
       }
       const payload = parseJson(data.match(/event: connected\ndata: ([^\n]+)/)[1], 'connected SSE payload');
-      assert.equal(payload.version, '0.3.0');
+      assert.equal(payload.version, '0.4.0');
       assert.equal((await request(url, '/api/health')).sseClients, 1);
     } finally {
       await reader.cancel();
