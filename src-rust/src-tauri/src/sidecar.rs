@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 pub const DEFAULT_PORT: u16 = 19840;
 const HEALTH_POLL_INTERVAL: Duration = Duration::from_millis(150);
-const STARTUP_WAIT_TIMEOUT: Duration = Duration::from_secs(8);
+const STARTUP_WAIT_TIMEOUT: Duration = Duration::from_secs(15);
 const HTTP_TIMEOUT: Duration = Duration::from_millis(1500);
 const HEALTH_TIMEOUT: Duration = Duration::from_millis(600);
 const MIN_NODE_MAJOR: u32 = 22;
@@ -255,6 +255,23 @@ pub fn resolve_data_dir() -> PathBuf {
     env::temp_dir().join("wiretok")
 }
 
+/// Strip the Windows verbatim `\\?\` prefix returned by `fs::canonicalize` so Node.js `realpathSync`
+/// never fails with `EISDIR: lstat 'C:'` when launching `src/server/server.mjs`.
+pub fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(s) = path.to_str() {
+            if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+                return PathBuf::from(format!(r"\\{unc}"));
+            }
+            if let Some(stripped) = s.strip_prefix(r"\\?\") {
+                return PathBuf::from(stripped);
+            }
+        }
+    }
+    path
+}
+
 fn has_server_entry(dir: &Path) -> bool {
     dir.join("src").join("server").join("server.mjs").is_file()
 }
@@ -290,7 +307,7 @@ pub fn resolve_wiretok_root(resource_dir: Option<&Path>) -> Option<PathBuf> {
 
     for candidate in candidates {
         if has_server_entry(&candidate) {
-            return Some(fs::canonicalize(&candidate).unwrap_or(candidate));
+            return Some(strip_verbatim_prefix(fs::canonicalize(&candidate).unwrap_or(candidate)));
         }
     }
     None
@@ -765,5 +782,22 @@ mod tests {
         let valid = parse_wiretok_health(r#"{"ok":true,"service":"wiretok","version":"0.3.0"}"#);
         assert!(valid.is_some());
         assert_eq!(valid.unwrap().service.as_deref(), Some("wiretok"));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn strips_windows_verbatim_prefix() {
+        assert_eq!(
+            strip_verbatim_prefix(PathBuf::from(r"\\?\C:\wiretok")),
+            PathBuf::from(r"C:\wiretok")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(PathBuf::from(r"\\?\UNC\server\share\wiretok")),
+            PathBuf::from(r"\\server\share\wiretok")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(PathBuf::from(r"C:\wiretok")),
+            PathBuf::from(r"C:\wiretok")
+        );
     }
 }
