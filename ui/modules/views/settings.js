@@ -4,7 +4,7 @@ import { icon } from '../../icons.js';
 import { get, post, patch, downloadUrl } from '../api.js';
 import { state, setPrefs, setData, t } from '../store.js';
 import {
-  segmented, toggleSwitch, badge, button, iconButton, card, emptyState, skeletonLines,
+  segmented, toggleSwitch, badge, button, iconButton, card, emptyState, skeletonLines, kvList,
 } from '../ui.js';
 import { toast, confirmDialog } from '../toasts.js';
 import {
@@ -76,6 +76,7 @@ function mount(root, ctx, params = {}) {
   let settingsLoading = !state.data.settings;
   let settingsError = null;
   let syncStatus = null;
+  let syncSeq = 0;
   let syncLoading = true;
   let syncError = null;
   let maintStats = null;
@@ -124,18 +125,20 @@ function mount(root, ctx, params = {}) {
   }
 
   async function loadSyncStatus() {
+    const seq = ++syncSeq;
     syncLoading = !syncStatus;
     syncError = null;
     renderHarnesses();
     try {
       const data = await get('/api/sync/status');
-      if (destroyed) return;
+      if (destroyed || seq !== syncSeq) return;
       syncStatus = data;
       syncLoading = false;
       syncError = null;
+      renderWatcher();
       renderHarnesses();
     } catch (err) {
-      if (destroyed) return;
+      if (destroyed || seq !== syncSeq) return;
       syncLoading = false;
       syncError = err.message || 'failed';
       renderHarnesses();
@@ -489,7 +492,39 @@ function mount(root, ctx, params = {}) {
     harnessesBody.appendChild(grid);
   }
 
-  const panelCollection = el('div', { class: 'stack', 'data-panel': 'collection' }, collectionCard, harnessesCard);
+  const watchMode = segmented({
+    id: 'seg-watch-mode', label: t('timing4.watcher'), value: currentSettings().watch_mode || 'auto',
+    options: [
+      { value: 'auto', label: t('timing4.auto') },
+      { value: 'poll', label: t('timing4.poll') },
+    ],
+    onChange: async (value) => {
+      const options = watchMode.querySelectorAll('button');
+      options.forEach((option) => { option.disabled = true; });
+      try {
+        if (await saveSettings({ watch_mode: value })) await loadSyncStatus();
+      } finally {
+        options.forEach((option) => { option.disabled = false; });
+      }
+    },
+  });
+  const watcherStats = el('div');
+  const watcherCard = card({
+    title: t('timing4.watcher'), sub: t('timing4.watcherDesc'), actions: watchMode,
+    body: watcherStats, testId: 'settings-watcher-card',
+  });
+  function renderWatcher() {
+    const watcher = syncStatus?.watcher ?? state.data.health?.watcher ?? {};
+    const mode = ['watch', 'poll', 'paused'].includes(watcher.mode) ? t('timing4.mode.' + watcher.mode) : '--';
+    watcherStats.replaceChildren(kvList([
+      [t('timing4.activeMode'), mode],
+      [t('timing4.interval'), watcher.activeTierMs != null ? t('settings.collection.pollSec', { n: watcher.activeTierMs / 1000 }) : '--'],
+      [t('timing4.targets'), fmtInt(watcher.watchedCount)],
+      [t('timing4.events'), fmtInt(watcher.watchEventsTotal)],
+      [t('timing4.lastHarness'), harnessName(watcher.lastWatchSource, { knownOnly: true })],
+    ]));
+  }
+  const panelCollection = el('div', { class: 'stack', 'data-panel': 'collection' }, collectionCard, watcherCard, harnessesCard);
 
   /* ====================================================== TAB 2: CONTEXT */
   const overrideKeyInput = el('input', {
@@ -1232,6 +1267,42 @@ function mount(root, ctx, params = {}) {
     );
   }
 
+  const backfillStatus = el('output', { class: 'fs-xs t-2', 'aria-live': 'polite' });
+  const previewTiming = button(t('timing4.preview'), {
+    size: 'sm', iconName: 'eye', onClick: () => runBackfill(true),
+  });
+  const applyTiming = button(t('timing4.backfill'), {
+    size: 'sm', iconName: 'clock', onClick: () => runBackfill(false),
+  });
+  async function runBackfill(dryRun) {
+    if (applyTiming.disabled) return;
+    previewTiming.disabled = applyTiming.disabled = true;
+    try {
+      if (!dryRun) {
+        const confirmed = await confirmDialog({
+          title: t('timing4.backfillTitle'), message: t('timing4.confirmBackfill'),
+          confirmLabel: t('timing4.backfill'), note: t('maint.backupNote'),
+        });
+        if (!confirmed || destroyed) return;
+      }
+      setText(backfillStatus, t('timing4.scanning'));
+      const result = await post('/api/maintenance/backfill-timing', { dryRun }, { timeoutMs: 180000 });
+      if (destroyed) return;
+      setText(backfillStatus, t(dryRun ? 'timing4.previewResult' : 'timing4.backfillResult', {
+        scanned: fmtInt(result.scanned), updated: fmtInt(result.updated), ids: fmtInt(result.newResponseIds),
+      }));
+      if (!dryRun) {
+        await loadMaintenanceStats();
+        if (!destroyed) ctx?.refresh?.();
+      }
+    } catch (err) {
+      if (!destroyed) setText(backfillStatus, t('error.generic', { e: err.message }));
+    } finally {
+      previewTiming.disabled = applyTiming.disabled = false;
+    }
+  }
+  const backfillAction = maintActionRow(t('timing4.backfillTitle'), t('timing4.backfillDesc'), previewTiming, applyTiming);
+  backfillAction.appendChild(backfillStatus);
   const actionsGrid = el(
     'div',
     { class: 'maint-actions' },
@@ -1378,6 +1449,7 @@ function mount(root, ctx, params = {}) {
         },
       })
     ),
+    backfillAction,
     maintActionRow(t('maint.exportTitle'), t('maint.exportDesc'), exportJsonLink, exportCsvLink)
   );
 
@@ -1577,6 +1649,8 @@ function mount(root, ctx, params = {}) {
 
   function syncControlsFromSettings() {
     const s = currentSettings();
+    watchMode.set(s.watch_mode === 'poll' ? 'poll' : 'auto');
+    renderWatcher();
     populatePollSelect(s.poll_interval_ms);
     rustSwitch.set(Boolean(s.use_rust_scanner));
 

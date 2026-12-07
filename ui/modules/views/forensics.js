@@ -1,4 +1,8 @@
 /* SSE Lab: guided endpoint verification probes, passive stream capture, local Tee proxy, and capture history. */
+import { endpointProfiles } from './forensics-profiles.js';
+import { createComparisons } from './forensics-compare.js';
+import { wireInspector } from './forensics-wire.js';
+import { labLive } from './forensics-live.js';
 import { el, clear, setText, safeJson } from '../dom.js';
 import { icon } from '../../icons.js';
 import { get, post } from '../api.js';
@@ -198,11 +202,12 @@ function buildVerdictView(payload, rawRow = null) {
         const itemAnalysis = item.analysis || (item.probe && item.probe.forensics) || null;
         if (!itemAnalysis) return null;
         const ev = collectEvidence(itemAnalysis);
-        if (!ev.length) return null;
+        if (!ev.length && !itemAnalysis.waterfall && !item.savedId) return null;
         return el(
           'section',
           { class: 'kv-section' },
           el('h4', null, `${presetLabel(item.preset)} · ${t('lab.evidence')}`),
+          wireInspector(item),
           el(
             'div',
             { class: 'check-list' },
@@ -377,12 +382,13 @@ function buildVerdictView(payload, rawRow = null) {
       )
     : null;
 
-  return el('div', { class: 'stack' }, banner, errNotice, checkSection, telemetryGrid, headersSec, excerptSec);
+  return el('div', { class: 'stack' }, banner, errNotice, wireInspector({ ...rawRow, ...payload }), checkSection, telemetryGrid, headersSec, excerptSec);
 }
 
 function mount(root, ctx, initialParams = {}) {
   let destroyed = false;
-  let activeMode = initialParams.mode === 'passive' ? 'passive' : 'probe';
+  const modes = ['probe', 'tests', 'duel', 'passive'];
+  let activeMode = modes.includes(initialParams.mode) ? initialParams.mode : 'probe';
   let selectedPreset = 'cutoff';
   let probeRunning = false;
   let inspectRunning = false;
@@ -394,7 +400,14 @@ function mount(root, ctx, initialParams = {}) {
   let historySeq = 0;
   let activeDrawer = null;
   let lastResult = null;
-  let keyVisible = false;
+  const profiles = endpointProfiles();
+  const guided = profiles.makeEndpointForm(t('lab4.endpoint'), true);
+  const live = labLive({ copyText, openCapture: id => openCaptureDrawer({ capture_id: id }, true) });
+  const comparisons = createComparisons({
+    getEndpoint: guided.read, endpointNode: guided.node, makeEndpointForm: profiles.makeEndpointForm,
+    inspectWire: result => showDrawer(t('lab4.openCapture'), wireInspector(result)),
+    onSaved: () => loadHistory({ silent: true }),
+  });
 
   /* ---------------- mode switcher */
   const modeSeg = segmented({
@@ -403,6 +416,8 @@ function mount(root, ctx, initialParams = {}) {
     value: activeMode,
     options: [
       { value: 'probe', label: t('lab.mode.probe'), icon: 'flask-conical' },
+      { value: 'tests', label: t('lab4.tests'), icon: 'list' },
+      { value: 'duel', label: t('lab4.duel'), icon: 'scale' },
       { value: 'passive', label: t('lab.mode.passive'), icon: 'radio' },
     ],
     onChange: (next) => {
@@ -419,62 +434,8 @@ function mount(root, ctx, initialParams = {}) {
   );
 
   /* ---------------- Guided Probe panel */
-  const baseUrlInput = el('input', {
-    type: 'url',
-    class: 'input',
-    placeholder: 'https://api.example.com/v1',
-    autocomplete: 'url',
-    'data-testid': 'lab-base-url',
-  });
-  const modelInput = el('input', {
-    type: 'text',
-    class: 'input',
-    placeholder: t('lab.modelPlaceholder'),
-    autocomplete: 'off',
-    'data-testid': 'lab-model',
-  });
-  const endpointSelect = el(
-    'select',
-    { class: 'select', 'data-testid': 'lab-endpoint' },
-    el('option', { value: 'responses' }, t('lab.ep.responses')),
-    el('option', { value: 'chat_completions' }, t('lab.ep.chat')),
-    el('option', { value: 'messages' }, t('lab.ep.messages'))
-  );
-  const apiKeyInput = el('input', {
-    type: 'password',
-    class: 'input',
-    placeholder: t('lab.apiKeyPlaceholder'),
-    autocomplete: 'off',
-    spellcheck: 'false',
-    'data-testid': 'lab-api-key',
-  });
-  const keyRevealBtn = iconButton('eye', t('lab.toggleKeyVisibility'), {
-    size: 14,
-    onClick: () => {
-      keyVisible = !keyVisible;
-      apiKeyInput.type = keyVisible ? 'text' : 'password';
-      keyRevealBtn.replaceChildren(icon(keyVisible ? 'eye-off' : 'eye', { size: 14 }));
-      keyRevealBtn.setAttribute('aria-pressed', keyVisible ? 'true' : 'false');
-    },
-  });
-  const apiKeyField = el(
-    'label',
-    { class: 'field span-8' },
-    el('span', null, t('lab.apiKeyLabel')),
-    el('div', { class: 'row', style: { flexWrap: 'nowrap' } }, el('div', { class: 'grow' }, apiKeyInput), keyRevealBtn),
-    el('span', { class: 't-3 fs-xs' }, t('lab.apiKeyNote'))
-  );
-  apiKeyInput.style.width = '100%';
-
-  const probeFormGrid = el(
-    'div',
-    { class: 'grid' },
-    el('label', { class: 'field span-6' }, el('span', null, t('lab.baseUrlLabel')), baseUrlInput),
-    el('label', { class: 'field span-6' }, el('span', null, t('lab.modelLabel')), modelInput),
-    el('label', { class: 'field span-4' }, el('span', null, t('lab.endpointLabel')), endpointSelect),
-    apiKeyField
-  );
-
+  const endpointCard = card({ title: t('lab4.endpoint'), body: guided.node, testId: 'lab-endpoint-card' });
+  const prompt = el('textarea', { class: 'input', rows: 2, maxLength: 32000, placeholder: t('lab4.promptHint') });
   const presetButtons = new Map();
   const presetGrid = el(
     'div',
@@ -523,9 +484,9 @@ function mount(root, ctx, initialParams = {}) {
     body: el(
       'div',
       { class: 'stack' },
-      probeFormGrid,
       el('div', { class: 'field' }, el('span', null, t('lab.presetsLabel')), presetGrid),
-      el('div', { class: 'row' }, runProbeBtn, probeSaveToggle, probeStatus)
+      el('label', { class: 'field' }, el('span', null, t('lab4.prompt')), prompt),
+      el('div', { class: 'row' }, runProbeBtn, probeSaveToggle, probeStatus), live.preview
     ),
     testId: 'lab-probe-card',
   });
@@ -704,7 +665,7 @@ function mount(root, ctx, initialParams = {}) {
       ),
       el('div', { class: 'row' }, teeToggleBtn),
       el('hr', { class: 'divider' }),
-      teeStatsSlot
+      teeStatsSlot, live.snippets, live.feed
     ),
     testId: 'lab-tee-card',
   });
@@ -746,12 +707,16 @@ function mount(root, ctx, initialParams = {}) {
     testId: 'lab-history-card',
   });
 
-  const layout = el('div', { class: 'stack' }, topRow, probeCard, passiveGrid, verdictCard, historyCard);
+  const layout = el('div', { class: 'stack' }, topRow, endpointCard, probeCard, comparisons.tests, comparisons.duel, passiveGrid, verdictCard, historyCard);
   root.appendChild(layout);
 
   /* ---------------- visibility & state renderers */
   function syncModeVisibility() {
+    endpointCard.hidden = activeMode !== 'probe' && activeMode !== 'tests';
     probeCard.hidden = activeMode !== 'probe';
+    comparisons.tests.hidden = activeMode !== 'tests';
+    comparisons.duel.hidden = activeMode !== 'duel';
+    verdictCard.hidden = !lastResult || lastResult.mode !== activeMode;
     passiveGrid.hidden = activeMode !== 'passive';
   }
 
@@ -761,7 +726,7 @@ function mount(root, ctx, initialParams = {}) {
       verdictCard.hidden = true;
       return;
     }
-    verdictCard.hidden = false;
+    verdictCard.hidden = lastResult.mode !== activeMode;
     if (lastResult.loading) {
       verdictSlot.appendChild(skeletonLines(5));
       return;
@@ -817,8 +782,7 @@ function mount(root, ctx, initialParams = {}) {
   /* ---------------- actions */
   async function runProbe() {
     if (probeRunning) return;
-    const baseUrl = baseUrlInput.value.trim();
-    const model = modelInput.value.trim();
+    const { baseUrl, model, protocol, apiKey } = guided.read();
     if (!baseUrl || !model) {
       toast(t('lab.probeRequired'), 'warn');
       return;
@@ -826,25 +790,27 @@ function mount(root, ctx, initialParams = {}) {
     probeRunning = true;
     runProbeBtn.disabled = true;
     setText(probeStatus, t('lab.probeRunning'));
-    lastResult = { loading: true };
+    lastResult = { mode: 'probe', loading: true };
     renderResult();
 
-    const apiKey = apiKeyInput.value;
+    const streamId = live.begin();
     try {
       const res = await post(
         '/api/forensics/probe',
         {
-          preset: selectedPreset,
+          preset: prompt.value.trim() ? undefined : selectedPreset,
+          prompt: prompt.value.trim() || undefined,
+          streamId,
           baseUrl,
           model,
-          endpointMode: endpointSelect.value || 'responses',
+          endpointMode: protocol,
           apiKey: apiKey || undefined,
           save: probeSave,
         },
         { timeoutMs: selectedPreset === 'full_suite' ? 120000 : 60000 }
       );
       if (destroyed) return;
-      lastResult = { payload: res };
+      lastResult = { mode: 'probe', payload: res };
       renderResult();
       setText(probeStatus, t('lab.probeDone'));
       if (probeSave) loadHistory({ silent: true });
@@ -852,14 +818,15 @@ function mount(root, ctx, initialParams = {}) {
       if (destroyed) return;
       const body = err && err.body && typeof err.body === 'object' ? err.body : null;
       if (body && (body.analysis || body.results || body.presetCheck)) {
-        lastResult = { payload: body };
+        lastResult = { mode: 'probe', payload: body };
       } else {
-        lastResult = { errorOnly: t('error.generic', { e: err && err.message ? err.message : 'probe failed' }) };
+        lastResult = { mode: 'probe', errorOnly: t('error.generic', { e: err && err.message ? err.message : 'probe failed' }) };
       }
       renderResult();
       setText(probeStatus, '');
       toast(t('error.generic', { e: err && err.message ? err.message : 'probe failed' }), 'err');
     } finally {
+      live.finish();
       probeRunning = false;
       runProbeBtn.disabled = false;
     }
@@ -874,7 +841,7 @@ function mount(root, ctx, initialParams = {}) {
     }
     inspectRunning = true;
     inspectBtn.disabled = true;
-    lastResult = { loading: true };
+    lastResult = { mode: 'passive', loading: true };
     renderResult();
     try {
       const res = await post('/api/forensics/inspect', {
@@ -884,12 +851,12 @@ function mount(root, ctx, initialParams = {}) {
         save: inspectSave,
       });
       if (destroyed) return;
-      lastResult = { payload: res };
+      lastResult = { mode: 'passive', payload: res };
       renderResult();
       if (inspectSave) loadHistory({ silent: true });
     } catch (err) {
       if (destroyed) return;
-      lastResult = { errorOnly: t('error.generic', { e: err && err.message ? err.message : 'inspect failed' }) };
+      lastResult = { mode: 'passive', errorOnly: t('error.generic', { e: err && err.message ? err.message : 'inspect failed' }) };
       renderResult();
       toast(t('error.generic', { e: err && err.message ? err.message : 'inspect failed' }), 'err');
     } finally {
@@ -931,7 +898,7 @@ function mount(root, ctx, initialParams = {}) {
       if (!destroyed) toast(t('error.generic', { e: err && err.message ? err.message : 'tee error' }), 'err');
     } finally {
       teeBusy = false;
-      if (!destroyed) renderTee();
+      if (!destroyed) { renderTee(); live.refreshSnippets(); }
     }
   }
 
@@ -960,25 +927,25 @@ function mount(root, ctx, initialParams = {}) {
     }
   }
 
-  function openCaptureDrawer(row) {
-    if (!row) return;
-    if (activeDrawer) activeDrawer.close();
-    const parsedAnalysis =
-      row.analysis && typeof row.analysis === 'object'
-        ? row.analysis
-        : safeJson(row.analysis_json, null);
-    const payload = { analysis: parsedAnalysis || row };
-    const title = t('lab.captureTitle', {
-      model: shortModel(row.wire_model || row.requested_model || row.capture_id || '--'),
-    });
-    const layer = drawer({
-      title,
-      body: buildVerdictView(payload, row) || emptyState(t('empty.noData')),
-      onClose: () => {
-        if (activeDrawer === layer) activeDrawer = null;
-      },
-    });
+  function showDrawer(title, body) {
+    activeDrawer?.close();
+    const layer = drawer({ title, body, onClose: () => { if (activeDrawer === layer) activeDrawer = null; } });
     activeDrawer = layer;
+    return layer;
+  }
+
+  async function openCaptureDrawer(row, fetchDetail = false) {
+    const id = row.capture_id || row.id;
+    const title = t('lab.captureTitle', { model: shortModel(row.wire_model || row.requested_model || id || '--') });
+    const render = data => buildVerdictView({ analysis: data.analysis || safeJson(data.analysis_json, null) || data }, data);
+    const layer = showDrawer(title, fetchDetail ? skeletonLines(3) : render(row));
+    if (!id || (!fetchDetail && (row.timeline || row.analysis?.timeline))) return;
+    try {
+      const { capture } = await get('/api/forensics/capture/' + encodeURIComponent(id), { privacyMask: state.prefs.privacy ? 1 : 0 });
+      if (capture && layer === activeDrawer) layer.body.replaceChildren(render(capture));
+    } catch (e) {
+      if (fetchDetail && activeDrawer === layer) layer.body.replaceChildren(el('p', { role: 'alert' }, e.message));
+    }
   }
 
   function renderHistory() {
@@ -1068,6 +1035,8 @@ function mount(root, ctx, initialParams = {}) {
   }
 
   syncModeVisibility();
+  profiles.refresh();
+  comparisons.refresh();
   renderTee();
   loadTeeStatus();
   loadHistory();
@@ -1077,7 +1046,7 @@ function mount(root, ctx, initialParams = {}) {
       if (keys.includes('prefs.privacy')) loadHistory({ silent: true });
     },
     setParams(nextParams = {}) {
-      if (nextParams.mode === 'probe' || nextParams.mode === 'passive') {
+      if (modes.includes(nextParams.mode)) {
         activeMode = nextParams.mode;
         modeSeg.set(activeMode);
         syncModeVisibility();
@@ -1097,7 +1066,10 @@ function mount(root, ctx, initialParams = {}) {
     destroy() {
       destroyed = true;
       historySeq += 1;
-      apiKeyInput.value = '';
+      guided.destroy();
+      profiles.destroy();
+      comparisons.destroy();
+      live.destroy();
       if (activeDrawer) {
         activeDrawer.close();
         activeDrawer = null;

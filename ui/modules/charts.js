@@ -151,3 +151,91 @@ export function hbars(items, { tone = '' } = {}) {
     })
   );
 }
+
+const measuredMs = (value) => Number.isFinite(value) && value >= 0;
+const msLabel = (value) => measuredMs(value) ? `${fmtInt(value)} ms` : '--';
+
+function plot(height, label, children) {
+  return svg('svg', {
+    class: 'wire-plot', width: '100%', height, viewBox: `0 0 100 ${height}`,
+    preserveAspectRatio: 'none', role: 'img', 'aria-label': label,
+  }, children);
+}
+
+/** Non-overlapping duration slices supplied by the request inspector. */
+export function miniTimingBar(segments) {
+  const slices = segments.filter(({ ms }) => measuredMs(ms) && ms > 0);
+  const total = slices.reduce((sum, slice) => sum + slice.ms, 0);
+  const legends = slices.map(({ label, ms }) => `${label}: ${msLabel(ms)}`);
+  let offset = 0;
+  const bars = slices.map(({ ms, color }, i) => {
+    const width = 100 * ms / total;
+    const barNode = svg('rect', { x: offset, y: 0, width, height: 8, fill: color }, svg('title', { text: legends[i] }));
+    offset += width;
+    return barNode;
+  });
+  return el('div', { class: 'wire-chart' },
+    bars.length ? plot(8, legends.join(' · '), svg('g', { class: 'wire-draw' }, bars)) : null,
+    el('div', { class: 'row fs-xs t-2' }, slices.map(({ label, color }, i) => el('span', { title: legends[i] },
+      el('i', { class: 'wire-legend-key', style: { '--key': color } }), label))),
+  );
+}
+
+/** Milestones are elapsed timestamps, not extra durations to add to the waterfall. */
+export function phaseWaterfall(waterfall = {}) {
+  const w = waterfall || {};
+  const lanes = [
+    ['connect', 0, w.connect_ms, 'var(--text-3)'],
+    ['wait', w.connect_ms, w.wait_ms, 'var(--cyan)'],
+    ['ttfr', w.ttfr_ms, null, 'var(--amber)'],
+    ['reasoning', w.ttfr_ms, w.reasoning_ms, 'var(--amber)'],
+    ['ttfa', w.ttfa_ms, null, 'var(--accent)'],
+    ['decode', w.ttfa_ms, w.decode_ms, 'var(--accent)'],
+  ];
+  const extent = Math.max(measuredMs(w.total_ms) ? w.total_ms : 0, ...lanes.map(([, start, duration]) =>
+    measuredMs(start) ? start + (measuredMs(duration) ? duration : 0) : 0));
+  const grid = el('div', { class: 'wire-phase' });
+  const scale = (ms) => 100 * ms / (extent || 1);
+  for (const [name, start, duration, color] of lanes) {
+    const milestone = name === 'ttfr' || name === 'ttfa';
+    const value = milestone ? start : duration;
+    const label = name === 'ttfr' || name === 'ttfa' ? name.toUpperCase() : t('wire4.' + name);
+    const mark = !measuredMs(start) || !measuredMs(value) ? null :
+      milestone ? svg('line', { x1: scale(start), x2: scale(start), y1: 0, y2: 12, stroke: color, 'stroke-width': 3, 'vector-effect': 'non-scaling-stroke' }) :
+        svg('rect', { class: 'wire-draw', x: scale(start), y: 2, width: scale(duration), height: 8, fill: color });
+    grid.append(el('span', { class: 'fs-xs t-2' }, label),
+      plot(12, `${label}: ${msLabel(value)}`, [svg('rect', { width: 100, y: 5, height: 2, fill: 'var(--line-strong)' }), mark]),
+      el('span', { class: 'mono fs-xs' }, msLabel(value)));
+  }
+  grid.append(el('span'), el('div', { class: 'wire-axis fs-xs mono t-2' },
+    el('span', null, '0 ms'), extent > 0 ? el('span', null, msLabel(extent)) : null));
+  return el('figure', { class: 'wire-chart' }, el('figcaption', null, t('wire4.waterfall')), grid);
+}
+
+export function itlJitterChart(itl = {}) {
+  const data = itl || {};
+  const samples = Array.isArray(data.samples_ms) ? data.samples_ms.slice(0, 120).filter(measuredMs) : [];
+  const chart = el('figure', { class: 'wire-chart' }, el('figcaption', null, t('wire4.jitter')));
+  if (!samples.length) {
+    chart.append(el('span', { class: 'fs-xs t-2' }, t('wire4.noSamples')));
+    return chart;
+  }
+  const references = [['p50', data.p50_ms, 'var(--text-2)'], ['p95', data.p95_ms, 'var(--amber)']];
+  const max = Math.max(1, ...samples, ...references.map(([, ms]) => measuredMs(ms) ? ms : 0));
+  const h = 64;
+  const y = (ms) => 2 + (h - 4) * (1 - ms / max);
+  const pitch = 100 / samples.length;
+  const bars = samples.map((ms, i) => svg('rect', {
+    x: i * pitch, y: y(ms), width: pitch * 0.85, height: Math.max(1, h - 1 - y(ms)),
+    fill: ms > 2000 ? 'var(--coral)' : 'var(--cyan)',
+  }, svg('title', { text: `#${i + 1} · ${msLabel(ms)}` })));
+  const guides = references.filter(([, ms]) => measuredMs(ms)).map(([name, ms, color]) =>
+    svg('line', { x1: 0, x2: 100, y1: y(ms), y2: y(ms), stroke: color,
+      'stroke-dasharray': name === 'p95' ? '5 3' : '2 3', 'vector-effect': 'non-scaling-stroke' },
+    svg('title', { text: `${name}: ${msLabel(ms)}` })));
+  chart.append(plot(h, t('wire4.jitter'), [svg('g', { class: 'wire-rise' }, bars), guides]),
+    el('div', { class: 'row fs-xs mono t-2' },
+      references.map(([label, ms, color]) => el('span', null, el('i', { class: 'wire-legend-key', style: { '--key': color } }), `${label} ${msLabel(ms)}`)),
+      el('span', null, el('i', { class: 'wire-legend-key', style: { '--key': 'var(--coral)' } }), t('wire4.stall'))));
+  return chart;
+}

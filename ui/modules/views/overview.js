@@ -6,7 +6,7 @@ import { state, setPrefs, t } from '../store.js';
 import { springNumber } from '../motion.js';
 import { normalizeSession, contextCard } from '../context.js';
 import { sparkline, heatmap, hbars } from '../charts.js';
-import { card, segmented, badge, button, bar, setBar, emptyState, skeletonLines, iconButton } from '../ui.js';
+import { card, segmented, badge, button, bar, setBar, emptyState, skeletonLines, iconButton, attachTip, hideTip, kvList } from '../ui.js';
 import { toast } from '../toasts.js';
 import {
   fmtTokens, fmtInt, fmtPct, fmtMoney, fmtMult, fmtRelative, fmtMs, fmtSpeed,
@@ -43,12 +43,17 @@ function mount(root, ctx) {
     { key: 'mult', label: t('kpi.multiplier'), icon: 'trending-up', fmt: fmtMult, spark: null },
   ];
   const kpiNodes = {};
+  let timingRows = [];
   const kpiRow = el(
     'div',
     { class: 'kpis', 'data-testid': 'kpi-row' },
     kpiDefs.map((d) => {
       const value = el('div', { class: 'kpi-value', 'data-testid': `kpi-${d.key}` }, '--');
       const sub = el('div', { class: 'kpi-sub' });
+      if (d.key === 'requests') {
+        sub.tabIndex = 0;
+        attachTip(sub, () => kvList(timingRows));
+      }
       const sparkSlot = el('div');
       kpiNodes[d.key] = { value, sub, sparkSlot, def: d };
       return el('section', { class: 'card kpi' }, el('div', { class: 'kpi-label' }, icon(d.icon, { size: 13 }), el('span', null, d.label)), value, sub, sparkSlot);
@@ -86,15 +91,15 @@ function mount(root, ctx) {
     ['cost5h', t('burn.cost5h')],
     ['req5h', t('burn.requests5h')],
     ['savings', t('burn.cacheSavings')],
-    ['ttft', t('burn.avgTtft')],
+    ['ttft', t('timing4.burnLabel')],
   ];
   const burnGrid = el(
     'div',
     { class: 'metric-grid' },
     burnDefs.map(([k, label]) => {
-      const v = el('div', { class: 'm-value' }, '--');
+      const v = el('div', { class: k === 'ttft' ? 'm-value burn-timing' : 'm-value' }, '--');
       burnMetrics[k] = v;
-      return el('div', { class: 'metric' }, el('div', { class: 'm-label' }, label), v);
+      return el('div', { class: 'metric' }, el('div', { class: 'm-label', title: label }, label), v);
     })
   );
   const savingsBar = bar(0, 'cyan');
@@ -186,6 +191,17 @@ function mount(root, ctx) {
     const ov = state.data.overview;
     if (!ov) return;
     const k = ov.kpis || {};
+    const p50 = k.p50_ttft_ms ?? k.p50TtftMs;
+    const avg = k.avg_ttft_ms ?? k.avgTtftMs;
+    timingRows = [
+      ['p50 TTFT', fmtMs(p50)],
+      ['p95 TTFT', fmtMs(k.p95_ttft_ms ?? k.p95TtftMs)],
+      [t('timing4.avgTtft'), fmtMs(avg)],
+      [t('timing4.measuredSpeed'), fmtPct(k.measured_speed_pct ?? k.measuredSpeedPct, 1)],
+      [t('timing4.avgQueue'), fmtMs(k.avg_queue_wait_ms ?? k.avgQueueWaitMs, { allowZero: true })],
+      [t('timing4.p50Reasoning'), fmtMs(k.p50_reasoning_ms ?? k.p50ReasoningMs)],
+    ];
+    kpiNodes.requests.sub.setAttribute('aria-label', timingRows.map(([label, value]) => `${label}: ${value}`).join('; '));
     const values = {
       requests: k.totalRequests ?? k.requests,
       tokens: k.totalTokens,
@@ -195,7 +211,7 @@ function mount(root, ctx) {
       mult: k.listValueMultiplier,
     };
     const subs = {
-      requests: k.avgTtftMs ? t('kpi.sub.ttft', { v: fmtMs(k.avgTtftMs) }) : t('kpi.sub.period'),
+      requests: p50 != null ? `p50 TTFT ${fmtMs(p50)}` : avg != null ? t('kpi.sub.ttft', { v: fmtMs(avg) }) : t('kpi.sub.period'),
       tokens: t('kpi.sub.io', { i: fmtTokens(k.inputTokens), o: fmtTokens(k.outputTokens) }),
       cache: t('kpi.sub.cacheRead', { v: fmtTokens(k.cacheReadTokens) }),
       list: t('kpi.sub.avgReq', { v: fmtMoney(k.avgCostPerRequestUsd) }),
@@ -278,7 +294,8 @@ function mount(root, ctx) {
     springNumber(burnMetrics.cost5h, r.api_list_cost_usd, (v) => fmtMoney(v));
     springNumber(burnMetrics.req5h, r.requests, fmtInt);
     springNumber(burnMetrics.savings, k.cacheSavingsUsd, (v) => fmtMoney(v, { compact: true }));
-    setText(burnMetrics.ttft, k.avgTtftMs ? `${fmtMs(k.avgTtftMs)} · ${fmtSpeed(k.avgTokPerSec)}` : '--');
+    setText(burnMetrics.ttft, `${fmtMs(k.p50_ttft_ms ?? k.p50TtftMs)} · ${fmtSpeed(k.p50_tps ?? k.p50Tps)}`);
+    burnMetrics.ttft.title = t('timing4.burnScope');
     const list = Number(k.apiListCostUsd) || 0;
     const saved = Number(k.cacheSavingsUsd) || 0;
     const share = list + saved > 0 ? (saved / (list + saved)) * 100 : 0;
@@ -338,6 +355,7 @@ function mount(root, ctx) {
     },
     destroy() {
       clearInterval(etaTimer);
+      hideTip();
     },
   };
 }

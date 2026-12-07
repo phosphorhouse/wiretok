@@ -107,9 +107,9 @@ export function fmtMoney(usd, { compact = false } = {}) {
   }
 }
 
-export function fmtMs(value) {
+export function fmtMs(value, { allowZero = false } = {}) {
   const v = num(value);
-  if (!Number.isFinite(v) || v <= 0) return '--';
+  if (!Number.isFinite(v) || v < 0 || (!allowZero && v === 0)) return '--';
   if (v >= 60000) return `${(v / 60000).toFixed(1)}m`;
   if (v >= 1000) return `${(v / 1000).toFixed(2)}s`;
   return `${Math.round(v)}ms`;
@@ -117,7 +117,7 @@ export function fmtMs(value) {
 
 export function fmtSpeed(value, confidence) {
   const v = num(value);
-  if (!Number.isFinite(v) || v <= 0 || v > 2500 || confidence === 'unknown') return '--';
+  if (!Number.isFinite(v) || v <= 0 || v > 2500 || confidence === 'unknown' || confidence === 'unavailable') return '--';
   return `${v >= 100 ? Math.round(v) : v.toFixed(1)} t/s`;
 }
 
@@ -198,8 +198,8 @@ const HARNESS_NAMES = {
   'manual-ingest': 'Manual Ingest',
 };
 export const HARNESS_IDS = ['antigravity', 'opencode', 'codex', 'claude-code', 'omniroute', 'cherry-studio', 'cursor', 'copilot-cli', 'sillytavern', 'hermes'];
-export function harnessName(id) {
-  return HARNESS_NAMES[id] || (id ? String(id) : '--');
+export function harnessName(id, { knownOnly = false } = {}) {
+  return Object.hasOwn(HARNESS_NAMES, id) ? HARNESS_NAMES[id] : (!knownOnly && id ? String(id) : '--');
 }
 
 /** Short model badge: strips provider prefixes, date suffixes, and -preview tags. */

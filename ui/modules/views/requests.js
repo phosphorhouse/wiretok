@@ -7,6 +7,7 @@ import {
   card, toggleRow, badge, button, iconButton, emptyState, skeletonLines, kvList,
 } from '../ui.js';
 import { toast, drawer } from '../toasts.js';
+import { miniTimingBar } from '../charts.js';
 import {
   fmtTokens, fmtInt, fmtPct, fmtMoney, fmtMult, fmtMs, fmtSpeed, fmtDateTime,
   harnessName, shortModel, HARNESS_IDS,
@@ -86,6 +87,29 @@ function fmtTpot(v) {
   const n = numOrNull(v);
   if (n === null || n <= 0) return '--';
   return `${n >= 100 ? Math.round(n) : n.toFixed(1)} ms/tok`;
+}
+
+function timingPhases(req) {
+  const queue = Math.max(0, numOrNull(req.queue_wait_ms) ?? 0);
+  const ttfr = numOrNull(req.ttfr_ms);
+  const ttft = numOrNull(req.ttft_ms);
+  const first = ttfr == null || (ttft != null && ttft < ttfr) ? ttft : ttfr;
+  const answer = numOrNull(req.ttfa_ms);
+  const reasoning = numOrNull(req.reasoning_duration_ms) ?? (answer != null && ttfr != null ? Math.max(0, answer - ttfr) : 0);
+  const tool = Math.max(0, numOrNull(req.tool_duration_ms) ?? 0);
+  // OmniRoute's stored TTFT and latency already exclude queue and added wait.
+  const includedQueue = req.source_tool === 'omniroute' ? 0 : queue;
+  const firstMark = first ?? (answer == null ? null : Math.max(0, answer - reasoning));
+  const wait = firstMark == null ? 0 : Math.max(0, firstMark - includedQueue);
+  const decodeStart = Math.max(answer ?? 0, (firstMark ?? 0) + reasoning);
+  const decode = firstMark == null ? 0 : Math.max(0, (numOrNull(req.latency_ms) ?? 0) - decodeStart - tool);
+  return [
+    { label: t('timing4.queue'), ms: queue, color: 'var(--text-3)' },
+    { label: first == null ? 'TTFA' : first === ttfr ? 'TTFR' : 'TTFT', ms: wait, color: 'var(--cyan)' },
+    { label: t('requests.inspector.reasoning'), ms: reasoning, color: 'var(--amber)' },
+    { label: t('timing4.decode'), ms: decode, color: 'var(--accent)' },
+    { label: t('timing4.tool'), ms: tool, color: 'var(--coral)' },
+  ].filter((phase) => phase.ms > 0);
 }
 
 async function copyText(text) {
@@ -623,15 +647,22 @@ function mount(root, ctx, initialParams = {}) {
       [t('requests.inspector.cacheRetention'), req.prompt_cache_retention || '--'],
     ]);
 
+    const confidence = ['measured', 'estimated'].includes(req.speed_confidence) ? req.speed_confidence : 'unavailable';
     const timingSec = kvSection(t('requests.inspector.timing'), [
+      [t('timing4.queue'), fmtMs(req.queue_wait_ms, { allowZero: true })],
+      [t('timing4.added'), fmtMs(req.added_wait_ms, { allowZero: true })],
       ['TTFT', fmtMs(req.ttft_ms)],
-      ['TTFR', fmtMs(req.ttfr_ms)],
-      ['TTFA', fmtMs(req.ttfa_ms)],
-      ['TPOT', fmtTpot(req.tpot_ms)],
+      [t('timing4.ttfr'), fmtMs(req.ttfr_ms)],
+      [t('timing4.reasoning'), fmtMs(req.reasoning_duration_ms, { allowZero: true })],
+      [t('timing4.ttfa'), fmtMs(req.ttfa_ms)],
+      [t('timing4.tool'), fmtMs(req.tool_duration_ms, { allowZero: true })],
+      [t('timing4.tpot'), fmtTpot(req.tpot_ms)],
       [t('requests.inspector.latency'), fmtMs(req.latency_ms)],
       [t('requests.col.speed'), fmtSpeed(req.tok_per_sec ?? req.tokens_per_sec, req.speed_confidence)],
-      [t('requests.inspector.speedConfidence'), req.speed_confidence || '--'],
+      [t('requests.inspector.speedConfidence'), badge(t('timing4.' + confidence), confidence === 'measured' ? 'accent' : '', { cls: confidence === 'unavailable' ? 'muted' : '' })],
     ]);
+    const phases = timingPhases(req);
+    if (phases.length) timingSec.insertBefore(miniTimingBar(phases), timingSec.lastElementChild);
 
     const pricingSec = kvSection(t('requests.inspector.pricing'), [
       [t('requests.col.listValue'), fmtMoney(req.api_list_cost_usd ?? req.cost_usd)],
