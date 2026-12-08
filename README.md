@@ -18,7 +18,7 @@
 
 ---
 
-If you switch between **Antigravity 2.0**, **OpenCode**, **Claude Code**, **Codex CLI**, **Cursor**, **Cherry Studio**, and local routers like **OmniRoute**, your usage is split across incompatible SQLite files and JSONL logs. You rarely spot a silent cache miss burning `$0.40` on one turn, or a session crossing compaction range until throughput drops or a quota window locks.
+If you switch between **Antigravity 2.0**, **OpenCode**, **Claude Code**, **Codex CLI**, **Grok Build (formerly Cursor)**, **Cherry Studio**, and local routers like **OmniRoute**, your usage is split across incompatible SQLite files and JSONL logs. You rarely spot a silent cache miss burning `$0.40` on one turn, or a session crossing compaction range until throughput drops or a quota window locks.
 
 **Wiretok** runs locally on `127.0.0.1`, reads those logs and databases read-only, and tracks context occupancy, cache efficiency, API list value versus actual spend, per-request outliers, quota windows, and wire-level SSE behavior in one place.
 
@@ -60,7 +60,7 @@ No cloud sync. No binary patches. Zero npm runtime packages.
 
 - **512K 3-Segment Context & Compaction ETA:** Breaks context into `Instructions & tools`, `Conversation`, and `Free` headroom, defaults `antigravity*` to `512K` (`524,288` tokens) to match the native UI, parses `CHECKPOINT` compactions, and estimates remaining turns until compaction.
 - **Cross-Harness Auto-Compact Budgets:** Configure token limits per harness or wildcard (`*`, `antigravity:gemini-*`, `codex:*`), test draft rules with a live dry-run tester, apply native config snippets with `.bak-wiretok` backups, or enable the opt-in Antigravity `PreInvocation`/`PostInvocation` plugin hook (`Off` by default).
-- **10+ Passive Harnesses & Zero-OAuth Tier Signals:** Read-only collectors for Cherry Studio, Cursor, GitHub Copilot CLI, SillyTavern (numeric/model metadata only, zero message prose), and Hermes Agent, plus non-secret local plan and `5h`/`7d` quota extraction.
+- **10+ Passive Harnesses & Zero-OAuth Tier Signals:** Read-only collectors for Cherry Studio, Grok Build (Cursor), GitHub Copilot CLI, SillyTavern (numeric/model metadata only, zero message prose), and Hermes Agent, plus non-secret local plan and `5h`/`7d` quota extraction.
 - **Dual Themes & Maintenance:** `Dark`, `Light`, and `System` themes, `Ctrl+K` command palette, live `/api/stream` SSE updates, side-by-side account comparison, pause/resume controls, and backup-first database cleanup.
 
 ---
@@ -76,7 +76,7 @@ No cloud sync. No binary patches. Zero npm runtime packages.
 | **OmniRoute** | Local SQLite (strict non-secret column allowlist) + optional loopback usage | Correlated `call_logs`, probe tagging, provider costs, routing slots, `5h`/`7d` quotas |
 | **9Router** | Local `/api/ingest` event receiver | Usage telemetry and per-request cost attribution |
 | **Cherry Studio** | Local SQLite (`cherrystudio.sqlite`, read-only) | Usage records and session titles (zero provider keys read) |
-| **Cursor** | Local `state.vscdb` (`cursorDiskKV`, read-only) | Composer and bubble numeric token metadata (zero auth tokens read) |
+| **Grok Build (formerly Cursor)** | Local `state.vscdb` (`cursorDiskKV`, read-only) | Composer and bubble numeric token metadata (zero auth tokens read) |
 | **GitHub Copilot CLI** | Local `~/.copilot/session-state/*/events.jsonl` | Session metadata, model usage, and turn counts |
 | **SillyTavern** | Local `chats/**/*.jsonl` metadata only | `extra.token_count`, `gen_started`/`gen_finished`, model/API fields (never reads message prose `mes` or `secrets.json`) |
 | **Hermes Agent** | Local `~/.hermes/state.db` and `sessions/*.jsonl` | Per-session token deltas and model cost tracking (never reads `.env` or keys) |
@@ -195,7 +195,7 @@ node --no-warnings bin/wiretok.mjs web --port 19840      # Launch local dashboar
 <details>
 <summary><b>Türkçe Özet</b></summary>
 
-**Wiretok**, Antigravity 2.0, OpenCode, Claude Code, Codex CLI, OmniRoute, 9Router, Cherry Studio, Cursor, GitHub Copilot CLI, SillyTavern ve Hermes Agent kullanımlarınızı tamamen yerel olarak (`127.0.0.1`) izleyen sıfır bağımlılıklı bağlam penceresi, token, önbellek, hız ve maliyet konsoludur. Hiçbir OAuth/API anahtarını okumaz, uygulama ikililerine dokunmaz ve yasaklanma riski oluşturmaz.
+**Wiretok**, Antigravity 2.0, OpenCode, Claude Code, Codex CLI, OmniRoute, 9Router, Cherry Studio, Grok Build (eski Cursor), GitHub Copilot CLI, SillyTavern ve Hermes Agent kullanımlarınızı tamamen yerel olarak (`127.0.0.1`) izleyen sıfır bağımlılıklı bağlam penceresi, token, önbellek, hız ve maliyet konsoludur. Hiçbir OAuth/API anahtarını okumaz, uygulama ikililerine dokunmaz ve yasaklanma riski oluşturmaz.
 
 `v0.4` sürümüyle birlikte Antigravity `GENERIC` araç dönüşleri ve `PreToolUse`/`PostToolUse` zamanlaması, `180 sn` üstü uyku TTFT uç değer temizliği, `OmniRoute`/`Cherry Studio` bekleme ve akıl yürütme süre ayrımı, `SillyTavern` dal kopyası tekilleştirme, olay tabanlı `fs.watch` izleyici, yedekli `backfill-timing` ve `doctor --fix` (UTF-8 BOM kontrolü), `277 KB` yerel Rust `wiretok-hook.exe` kancası ve gelişmiş SSE Lab v2 (aşama waterfall, ITL gecikme grafiği, sahte akış tespiti, Beklenen/Alınan model testleri, A/B düello, anahtarsız profil kaydı, temizlenmiş JSON/Markdown dışa aktarım) eklendi. `Wiretok.exe` `4.22 MB` ve `EN | TR | 中文` arayüzü `806` çeviri anahtarıyla sunuluyor (`auto-compact` varsayılan olarak kapalıdır).
 
