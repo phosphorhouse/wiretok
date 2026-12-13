@@ -15,7 +15,9 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-tauri = { version = "2", features = ["tray-icon", "image-png"] }
+# custom-protocol selects Tauri production mode (what `tauri build` turns on). Without it a plain
+# `cargo build --release` compiles dev mode, which embeds the absolute config folder path.
+tauri = { version = "2", features = ["tray-icon", "image-png", "custom-protocol"] }
 tauri-plugin-single-instance = "2"
 
 [target.'cfg(windows)'.dependencies]

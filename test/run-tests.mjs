@@ -257,6 +257,26 @@ await runCheck('security', 'Plugin manifest, hooks.json & sidecar.json update-pr
   return `Sidecar target verified -> ${path.relative(ROOT_DIR, resolvedServer)}`;
 });
 
+await runCheck('security', 'Release builder keeps local paths out of binaries and ships only archives', () => {
+  const tauriToml = fs.readFileSync(path.join(ROOT_DIR, 'src-rust', 'src-tauri', 'Cargo.toml'), 'utf8');
+  const tauriDep = tauriToml.split(/\r?\n/).find((line) => /^tauri\s*=/.test(line)) || '';
+  assert.match(tauriDep, /"custom-protocol"/, 'Tauri must build in production mode so the config path is not embedded');
+  const script = fs.readFileSync(path.join(ROOT_DIR, 'src-rust', 'build-windows.ps1'), 'utf8');
+  for (const [label, pattern] of [
+    ['path remapping', /--remap-path-prefix=/],
+    ['PDB path stripping', /\/PDBALTPATH:%_PDB%/],
+    ['binary privacy scan', /Assert-BinaryPrivacy \$bin \$needles/],
+    ['archive privacy scan', /Assert-ArchivePrivacy \(Join-Path \$outFull \$asset\) \$needles/],
+    ['clean tree before packaging', /status --porcelain --untracked-files=no/],
+    ['tracked files only', /ls-files -z\)/],
+    ['CRLF launchers', /\.\(cmd\|bat\)\$/],
+  ]) {
+    assert.match(script, pattern, `build-windows.ps1 lost its ${label} step`);
+  }
+  assert.doesNotMatch(script, /Copy-Item[^\n]*-windows-x64\.exe/i, 'Release EXEs must ship only inside the portable ZIP');
+  return 'Privacy remap, scans, clean-tree guard and archive-only assets present';
+});
+
 /* ========================================================================== */
 /* SUITE 2: Multi-Protocol SSE Forensics, Attribution, Prober & Tee Proxy     */
 /* ========================================================================== */
