@@ -2435,7 +2435,20 @@ function maybeMaskAccountFields(obj, privacyMask, maskAccountIdDirectly = false)
   if (out.title && typeof out.title === 'string') {
     out.title = maskWorkspacePath(out.title);
   }
+  if (out.endpoint) {
+    out.endpoint = String(out.endpoint).replace(/[?#].*$/s, '').replace(/\/\/[^/@]*@/, '//');
+  }
+  for (const field of ['meta_json', 'metadata_json', 'raw_json']) {
+    if (typeof out[field] === 'string') out[field] = maskDetails(out[field]);
+  }
+  if (out.meta) out.meta = safeJsonParse(maskDetails(JSON.stringify(out.meta)), null);
   return out;
+}
+
+/** Stored details as JSON text, without keys and without the user name in a path. */
+function maskDetails(text) {
+  return JSON.stringify(deepScrubSecrets(safeJsonParse(text, text)))
+    .replace(/((?:[A-Z]:|[\\/])[\\/]*(?:Users|home)[\\/]+)[^\\/"]+/gi, '$1<user>');
 }
 
 function queryRolling5hRows(db, sinceIso, { includeRawHops, includeProbes }) {

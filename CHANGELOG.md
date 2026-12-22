@@ -15,7 +15,7 @@ All notable changes to Wiretok are documented in this file.
 - While the totals are first being built, the dashboard answers more slowly from the full log, and the model check and warnings say they are still being prepared. Collectors can keep writing.
 
 ### Fixed
-- **Masked addresses:** With masking on, no answer of the local API contains an e-mail address any more, also not inside a quota ID, a session name or a key.
+- **Masked addresses:** With masking on, no answer of the local API contains an e-mail address any more, also not inside a quota ID, a session name or a key. Stored request details lose keys and the user name in paths, and an endpoint loses its query.
 - An open page catches up as soon as its window becomes visible again or the connection returns.
 
 ## [0.4.0] - 2026-12-07

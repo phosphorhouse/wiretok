@@ -2,6 +2,7 @@
  * Wiretok — SQLite WAL Schema, Initialization & Seed Catalog
  * Uses Node.js built-in `node:sqlite` (`DatabaseSync`) with zero external dependencies.
  */
+import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -831,6 +832,7 @@ export function initSchema(db, opts = {}) {
   insertMetaStmt.run('milestone_at', now, now);
   insertMetaStmt.run('fx_usd_try', String(DEFAULT_FX_USD_TRY), now);
   insertMetaStmt.run('privacy_mask', '1', now);
+  insertMetaStmt.run('warnings_secret', randomBytes(16).toString('hex'), now);
 
   // Run idempotent v0.2, v0.3, and v0.4 column & data migrations
   runV02Migrations(db, now);

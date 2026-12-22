@@ -1,5 +1,5 @@
 /** The few things worth interrupting for. Each has a key, so that hiding it hides exactly this one. */
-import { createHmac, randomBytes } from 'node:crypto';
+import { createHmac } from 'node:crypto';
 import { summarizeRoutes } from '../forensics/passive-judge.mjs';
 import { quotaOutlook } from './quota-outlook.mjs';
 import { readUsage } from './usage-index.mjs';
@@ -106,12 +106,8 @@ export function hideWarning(db, key, hidden = true) {
 
 /** Names a warning without saying whom it is about. The secret keeps addresses from being guessed. */
 function opaqueKeys(db) {
-  const read = () => db.prepare("SELECT value FROM meta WHERE key = 'warnings_secret'").get()?.value;
-  if (!read()) {
-    db.prepare("INSERT OR IGNORE INTO meta (key, value, updated_at) VALUES ('warnings_secret', ?, ?)")
-      .run(randomBytes(16).toString('hex'), new Date().toISOString());
-  }
-  const secret = read();
+  // Made when the database is opened, because a page that only reads must not wait for a writer.
+  const secret = db.prepare("SELECT value FROM meta WHERE key = 'warnings_secret'").get().value;
   return (key) => createHmac('sha256', secret).update(key).digest('base64url').slice(0, 22);
 }
 
