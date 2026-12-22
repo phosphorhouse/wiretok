@@ -2,7 +2,7 @@
 
 All notable changes to Wiretok are documented in this file.
 
-## [Unreleased]
+## [0.5.0] - 2026-12-22
 
 ### Added
 - **Model check:** Judges every stored answer by the form of its ID, the model asked for and the model on record, per tool, account, provider and model. It says when a route changes and when there is no evidence. Nothing is sent. `GET /api/identity`.

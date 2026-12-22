@@ -7,7 +7,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const __contractsDir = path.dirname(fileURLToPath(import.meta.url));
-export const VERSION = '0.4.0';
+export const VERSION = '0.5.0';
 export const ROOT_DIR = path.resolve(__contractsDir, '..');
 export const DATA_DIR = process.env.WIRETOK_DATA_DIR
   ? path.resolve(process.env.WIRETOK_DATA_DIR)

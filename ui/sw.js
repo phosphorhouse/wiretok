@@ -1,7 +1,7 @@
 /* Wiretok service worker: caches the static shell only. /api/* is always network-only. */
 'use strict';
 
-const CACHE_NAME = 'wiretok-shell-v0.4.0-warnings';
+const CACHE_NAME = 'wiretok-shell-v0.5.0';
 const SHELL_ASSETS = [
   '/',
   '/index.html',
