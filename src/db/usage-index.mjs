@@ -96,7 +96,7 @@ export function initUsageIndex(db) {
       WHERE merged_into_id IS NULL AND COALESCE(is_probe, 0) = 0;
     CREATE INDEX IF NOT EXISTS idx_requests_unplaced ON requests(created_at) WHERE NOT (${PLACED});`);
   const triggers = db.prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'usage_slot_%'").get().n;
-  if (triggers === 4 && db.prepare("SELECT value FROM meta WHERE key = 'usage_index'").get()?.value === FORMAT) return;
+  if (triggers === 5 && db.prepare("SELECT value FROM meta WHERE key = 'usage_index'").get()?.value === FORMAT) return;
   const list = (row) => TRACKED.map((c) => `${row}.${c}`).join(', ');
   db.exec('SAVEPOINT usage_index');
   try {
@@ -105,10 +105,15 @@ export function initUsageIndex(db) {
       DROP TRIGGER IF EXISTS usage_slot_delete;
       DROP TRIGGER IF EXISTS usage_slot_update;
       DROP TRIGGER IF EXISTS usage_slot_replace;
-      -- INSERT OR REPLACE removes the old row without telling the delete trigger.
+      DROP TRIGGER IF EXISTS usage_slot_displace;
+      -- INSERT OR REPLACE and UPDATE OR REPLACE remove the old row without telling the delete trigger.
       CREATE TRIGGER usage_slot_replace BEFORE INSERT ON requests BEGIN
         UPDATE usage_slots SET rev = 0 WHERE rev != 0 AND slot IN (SELECT ${slotSql('created_at')} FROM requests
           WHERE (dedup_key = NEW.dedup_key OR id = NEW.id) AND created_at IS NOT NEW.created_at);
+      END;
+      CREATE TRIGGER usage_slot_displace BEFORE UPDATE OF id, dedup_key ON requests BEGIN
+        UPDATE usage_slots SET rev = 0 WHERE rev != 0 AND slot IN (SELECT ${slotSql('created_at')} FROM requests
+          WHERE (dedup_key = NEW.dedup_key OR id = NEW.id) AND id != OLD.id);
       END;
       CREATE TRIGGER usage_slot_insert AFTER INSERT ON requests BEGIN ${markSql('NEW')} END;
       CREATE TRIGGER usage_slot_delete AFTER DELETE ON requests BEGIN ${markSql('OLD')} END;
@@ -338,13 +343,10 @@ export function refreshUsageIndex(db, limit = STEP) {
   const version = otherWrites(db);
   const started = performance.now();
   const parts = new Map();
-  const add = (slots) => {
-    for (const slot of slots) {
-      parts.set(slot, buildSlot(db, slot));
-      if (performance.now() - started > STEP_MS && limit <= STEP) break;
-    }
-  };
-  add(stale.slice(0, limit));
+  for (const slot of stale.slice(0, limit)) {
+    parts.set(slot, buildSlot(db, slot));
+    if (performance.now() - started > STEP_MS && limit <= STEP) break;
+  }
   const result = (saved) => ({ left: saved ? stale.length - parts.size : stale.length, blocked: !saved, unsaved: saved ? new Map() : parts });
   if (!parts.size) return result(true);
   if (db.isTransaction) return result(false);
@@ -356,7 +358,11 @@ export function refreshUsageIndex(db, limit = STEP) {
     db.exec('PRAGMA busy_timeout = 5000');
   }
   try {
-    if (otherWrites(db) !== version) add([...parts.keys()]);
+    // Somebody wrote while the parts were added up: they may be old, so the next step does them again.
+    if (otherWrites(db) !== version) {
+      db.exec('ROLLBACK');
+      return result(false);
+    }
     // Not MAX(rev) + 1: editing the newest slot would hand out a number that was already seen.
     const { rev } = db.prepare(`INSERT INTO meta (key, value, updated_at)
       VALUES ('usage_index_rev', '1', strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
