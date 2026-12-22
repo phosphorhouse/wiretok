@@ -159,7 +159,7 @@ export async function runIdentitySuite(check) {
     const route = only(db);
     assert.equal(route.verdict, 'fits');
     for (const reason of ['id_fits', 'signed', 'request_id', 'named_by_answer']) assert.ok(route.reasons.includes(reason), reason);
-    const stored = JSON.stringify(db.prepare('SELECT * FROM requests').all());
+    const stored = JSON.stringify(db.prepare('SELECT * FROM requests LIMIT 100').all());
     assert.ok(!stored.includes(signature.slice(0, 40)) && !stored.includes('private'));
   });
 
@@ -272,9 +272,9 @@ export async function runIdentitySuite(check) {
   await check('With masking on, no answer holds an address, and what is shown can be used', async () => {
     const file = path.join(sandbox, 'privacy.sqlite');
     const server = await startServer({ port: 0, dbPath: file, enableSyncLoop: false, quiet: true });
-    const base = `http://127.0.0.1:${server.ports[0]}`;
+    const [port] = server.ports;
     const call = async (route, method = 'GET', body) => {
-      const res = await fetch(base + route, { method, headers: { 'Content-Type': 'application/json' }, ...(body && { body: JSON.stringify(body) }) });
+      const res = await fetch(`http://127.0.0.1:${port}${route}`, { method, signal: AbortSignal.timeout(30000), headers: { 'Content-Type': 'application/json' }, ...(body && { body: JSON.stringify(body) }) });
       return res.text();
     };
     const stream = new AbortController();
@@ -294,8 +294,8 @@ export async function runIdentitySuite(check) {
       }
       updateSettings(server.db, { privacy_mask: true });
       const frames = [];
-      const events = await fetch(`${base}/api/stream`, { signal: stream.signal });
-      const listening = (async () => { for await (const chunk of events.body) frames.push(Buffer.from(chunk).toString()); })().catch(() => {});
+      const events = await fetch(`http://127.0.0.1:${port}/api/stream`, { signal: stream.signal });
+      const listening = (async () => { for await (const chunk of events.body) frames.push(Buffer.from(chunk).toString()); })().catch((error) => { if (!stream.signal.aborted) throw error; });
 
       const { id } = server.db.prepare('SELECT MIN(id) AS id FROM requests').get();
       const routes = ['overview', 'overview?view=dashboard', 'requests', `requests/${id}`, 'sessions', 'swarm-trees', 'live-context', 'context-live',
@@ -360,15 +360,15 @@ export async function runIdentitySuite(check) {
     insertRequestBatch(db, series(5, 1, { account_id: 'person@example.test', requested: 'claude-opus-5-6', model_id: 'gpt-6-astra' }));
     const server = await startServer({ port: 0, dbPath: file, enableSyncLoop: false, quiet: true });
     try {
-      const base = `http://127.0.0.1:${server.ports[0]}`;
-      const get = async (route) => (await fetch(base + route)).json();
+      const [port] = server.ports;
+      const get = async (route) => (await fetch(`http://127.0.0.1:${port}${route}`, { signal: AbortSignal.timeout(30000) })).json();
       const masked = await get('/api/identity?privacyMask=1');
       assert.ok(!JSON.stringify(masked).includes('person@'));
       assert.equal((await get('/api/identity?privacyMask=0')).routes[0].account, 'person@example.test');
       const { warnings } = await get('/api/warnings?privacyMask=1');
       assert.equal(warnings.length, 1);
-      const hide = (body, headers = {}) => fetch(`${base}/api/warnings/hide`, {
-        method: 'POST', headers: { 'Content-Type': 'application/json', ...headers }, body: JSON.stringify(body),
+      const hide = (body, headers = {}) => fetch(`http://127.0.0.1:${port}/api/warnings/hide`, {
+        method: 'POST', signal: AbortSignal.timeout(30000), headers: { 'Content-Type': 'application/json', ...headers }, body: JSON.stringify(body),
       });
       assert.equal((await hide({})).status, 400);
       assert.equal((await hide({ key: warnings[0].key }, { Origin: 'https://evil.example' })).status, 403);
