@@ -340,11 +340,11 @@ export function collectOmniroute(db, opts = {}) {
           // Enrich already-imported omr:cl:* row with late-arriving usage_history charges / tier
           const pCost = numOrNull(u.provider_cost_usd ?? u.cost);
           const bCost = numOrNull(u.billed_cost_usd);
-          if ((pCost !== null && pCost > 0) || (bCost !== null && bCost > 0) || u.service_tier) {
+          if ((pCost !== null && pCost >= 0) || (bCost !== null && bCost >= 0) || u.service_tier) {
             res.costUpdates.push({
               dedup_key: `omr:cl:${best.c.id}`,
-              provider_cost_usd: pCost !== null && pCost > 0 ? pCost : null,
-              billed_cost_usd: bCost !== null && bCost > 0 ? bCost : null,
+              provider_cost_usd: pCost !== null && pCost >= 0 ? pCost : null,
+              billed_cost_usd: bCost !== null && bCost >= 0 ? bCost : null,
               service_tier: u.service_tier || null,
             });
           }

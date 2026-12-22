@@ -300,6 +300,7 @@ export function normalizeModelId(rawModel) {
   };
   if (aliases[m]) return aliases[m];
 
+  if (/^claude\s/.test(m)) m = m.replace(/\./g, '-');
   // Normalize spaces/parentheses from display names e.g. "Gemini 4 Neon (High)" -> "gemini-4-neon"
   m = m
     .replace(/\((xhigh|high|medium|low|carbon|neon|argon)\)/gi, '$1')
@@ -314,6 +315,51 @@ export function normalizeModelId(rawModel) {
   if (m === 'orchestrator-neon') return 'gemini-4-neon';
   if (m === 'orchestrator-argon') return 'gemini-4-argon';
   return m || 'unknown';
+}
+
+const VARIANT_SUFFIX = /-(xhigh|high|medium|low|minimal|max|thinking|standard|x-c|request|antigravity)$/i;
+
+/** Split a trailing reasoning-effort token off a raw model slug. */
+export function splitEffort(raw) {
+  const m = /-(xhigh|high|medium|low|minimal|max)$/i.exec(String(raw || ''));
+  return m ? m[1].toLowerCase() : null;
+}
+
+/**
+ * Resolve a raw model slug / display name to a canonical model_id.
+ * Handles "Gemini 4 Argon (Medium)", "gemini-4-hydrogen-xhigh", "gpt-6-astra-max", "kr/claude-...".
+ * Returns { model_id, effort }.
+ */
+export function resolveModel(raw, known) {
+  if (!raw || typeof raw !== 'string') return { model_id: 'unknown', effort: null };
+  let s = raw.trim();
+  let effort = null;
+  // Display name with trailing "(Effort)"
+  const disp = /^(.*?)\s*\((xhigh|high|medium|low|minimal|max)\)\s*$/i.exec(s);
+  if (disp) {
+    effort = disp[2].toLowerCase();
+    s = disp[1];
+  }
+  const id = normalizeModelId(s);
+  if (known?.has(id)) return { model_id: id, effort: effort || realEffort(s, id) };
+  // Strip known effort and harness suffixes only when the base model exists;
+  // otherwise preserve the full slug so new variants do not inherit a sibling price.
+  let cur = id;
+  let eff = effort;
+  for (let i = 0; i < 4; i++) {
+    const m = VARIANT_SUFFIX.exec(cur);
+    if (!m || cur.length - m[0].length < 3) break;
+    if (['xhigh', 'high', 'medium', 'low', 'minimal', 'max'].includes(m[1].toLowerCase())) eff = eff || m[1].toLowerCase();
+    cur = cur.slice(0, -m[0].length);
+    if (known?.has(cur)) return { model_id: cur, effort: eff };
+  }
+  return { model_id: id, effort: effort || realEffort(s, id) };
+}
+
+/** Effort token present on the raw slug but NOT part of the canonical id (so `qwen3.8-max` is a model, not effort=max). */
+function realEffort(raw, id) {
+  const sp = splitEffort(raw);
+  return sp && !id.endsWith(`-${sp}`) ? sp : null;
 }
 
 /**

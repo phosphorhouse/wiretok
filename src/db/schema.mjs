@@ -267,6 +267,12 @@ const DEFAULT_AGY_COMPACT_HOOK_JSON = JSON.stringify({
  */
 export function runV03Migrations(db, now = new Date().toISOString(), opts = {}) {
   const reqCols = new Set(db.prepare('PRAGMA table_info(requests)').all().map((c) => c.name));
+  // The v0.3 automatic dedup pass also enriches missing charges.
+  // Existing cost columns are NOT NULL. Distinguish missing quotes from real zeros
+  // without rewriting historical estimates when a catalog changes.
+  if (!reqCols.has('pricing_status')) {
+    db.exec("ALTER TABLE requests ADD COLUMN pricing_status TEXT NOT NULL DEFAULT 'legacy'");
+  }
   if (!reqCols.has('merged_into_id')) {
     db.exec('ALTER TABLE requests ADD COLUMN merged_into_id INTEGER');
   }
@@ -426,11 +432,6 @@ export function runV03Migrations(db, now = new Date().toISOString(), opts = {}) 
  */
 export function runV04Migrations(db, now = new Date().toISOString(), opts = {}) {
   const reqCols = new Set(db.prepare('PRAGMA table_info(requests)').all().map((c) => c.name));
-  // Existing cost columns are NOT NULL. Distinguish missing quotes from real zeros
-  // without rewriting historical estimates when a catalog changes.
-  if (!reqCols.has('pricing_status')) {
-    db.exec("ALTER TABLE requests ADD COLUMN pricing_status TEXT NOT NULL DEFAULT 'legacy'");
-  }
   const sessionCols = db.prepare('PRAGMA table_info(sessions)').all();
   if (!sessionCols.some(c => c.name === 'reported_context_window')) {
     // Old sessions mixed reported limits with catalog values and a synthetic 1M

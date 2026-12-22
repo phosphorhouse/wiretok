@@ -12,7 +12,7 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
-import { getLocalSourcePaths, normalizeModelId, SEED_MODELS } from '../contracts.mjs';
+import { getLocalSourcePaths, SEED_MODELS } from '../contracts.mjs';
 
 export const ANTIGRAVITY_DEFAULT_CONTEXT_WINDOW = 524288;
 
@@ -589,7 +589,7 @@ export function parseJsonSafe(s) {
 /* Model id resolution                                                 */
 /* ------------------------------------------------------------------ */
 
-const VARIANT_SUFFIXES = ['xhigh', 'high', 'medium', 'low', 'minimal', 'max', 'x-c', 'request', 'antigravity'];
+export { resolveModel, splitEffort } from '../contracts.mjs';
 
 export function knownModelSet(db) {
   const set = new Set(SEED_MODELS.map((m) => m.model_id));
@@ -599,54 +599,6 @@ export function knownModelSet(db) {
     debugLog(err, 'knownModelSet');
   }
   return set;
-}
-
-/** Split a trailing reasoning-effort token off a raw model slug. */
-export function splitEffort(raw) {
-  const m = /-(xhigh|high|medium|low|minimal|max)$/i.exec(String(raw || ''));
-  return m ? m[1].toLowerCase() : null;
-}
-
-/**
- * Resolve a raw model slug / display name to a canonical model_id.
- * Handles "Gemini 4 Argon (Medium)", "gemini-4-hydrogen-xhigh", "gpt-6-astra-max", "kr/claude-...".
- * Returns { model_id, effort }.
- */
-export function resolveModel(raw, known) {
-  if (!raw || typeof raw !== 'string') return { model_id: 'unknown', effort: null };
-  let s = raw.trim();
-  let effort = null;
-  // Display name with trailing "(Effort)"
-  const disp = /^(.*?)\s*\((xhigh|high|medium|low|minimal|max)\)\s*$/i.exec(s);
-  if (disp) {
-    effort = disp[2].toLowerCase();
-    s = disp[1];
-  }
-  if (/\s/.test(s) && !/^orchestrator/i.test(s)) {
-    s = s.toLowerCase().replace(/\s+/g, '-');
-    if (s.startsWith('claude')) s = s.replace(/\./g, '-'); // Claude seed ids use dashes: claude-sonnet-5-5
-  }
-  let id = normalizeModelId(s);
-  if (known?.has(id)) return { model_id: id, effort: effort || realEffort(s, id) };
-  // Strip known effort and harness suffixes only when the base model exists;
-  // otherwise preserve the full slug so new variants do not inherit a sibling price.
-  let cur = id;
-  let eff = effort;
-  const suffixRe = new RegExp(`-(${VARIANT_SUFFIXES.join('|')})$`, 'i');
-  for (let i = 0; i < 4; i++) {
-    const m = suffixRe.exec(cur);
-    if (!m || cur.length - m[0].length < 3) break;
-    if (['xhigh', 'high', 'medium', 'low', 'minimal', 'max'].includes(m[1].toLowerCase())) eff = eff || m[1].toLowerCase();
-    cur = cur.slice(0, -m[0].length);
-    if (known?.has(cur)) return { model_id: cur, effort: eff };
-  }
-  return { model_id: id, effort: effort || realEffort(s, id) };
-}
-
-/** Effort token present on the raw slug but NOT part of the canonical id (so `qwen3.8-max` is a model, not effort=max). */
-function realEffort(raw, id) {
-  const sp = splitEffort(raw);
-  return sp && !id.endsWith(`-${sp}`) ? sp : null;
 }
 
 export function endpointModeFromId(id) {

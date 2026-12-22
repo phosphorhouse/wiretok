@@ -1,11 +1,12 @@
 import { sandbox } from './isolated-home.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { runSyncAll } from '../src/collectors/index.mjs';
 import assert from 'node:assert/strict';
-import { openDatabase, closeDatabase, insertRequestBatch, getOverview, listSessions, listRequests, updateSettings, computeRequestCost, listAccounts, listModels, updateAccount, updateModel, runV04Migrations } from '../src/db/index.mjs';
+import { openDatabase, closeDatabase, insertRequestBatch, getOverview, listSessions, listRequests, updateSettings, computeRequestCost, listAccounts, listModels, updateAccount, updateModel, runDedup, backfillTiming, runV04Migrations } from '../src/db/index.mjs';
 import { normalizeIngestEvent } from '../src/server/ingest.mjs';
-import { resolveModel } from '../src/collectors/util.mjs';
+import { resolveModel, knownModelSet } from '../src/collectors/util.mjs';
 import { syncLiveModels } from '../src/pricing/sync-models.mjs';
 
 const base = { source_tool: 'codex', session_id: 'sample', model_id: 'gpt-6-astra', dedup_key: 'one', input_tokens: 1000, output_tokens: 100 };
@@ -170,5 +171,65 @@ export async function runUsageSuite(check) {
     const old = sessions.find(s => s.session_id === 'old');
     assert.deepEqual([old.effective_context_window, old.utilization_pct], [256000, 85.2]);
     assert.equal(sessions.find(s => s.session_id === 'fallback').utilization_pct, null);
+  });
+
+  await withDb('OmniRoute late charges update request, session and pricing availability', async (db) => {
+    const dbPath = path.join(sandbox, 'late-usage.sqlite');
+    const src = new DatabaseSync(dbPath);
+    const sync = async () => {
+      const result = await runSyncAll(db, { sources: ['omniroute'], dbPath, useRustScanner: false });
+      assert.deepEqual(result.errors, []);
+      return result;
+    };
+    try {
+      src.exec(`CREATE TABLE call_logs(id TEXT, timestamp TEXT, model TEXT, tokens_in INTEGER, tokens_out INTEGER, client_session_id TEXT);
+        INSERT INTO call_logs VALUES ('one','2026-04-10T10:00:00.000Z','brand-new-v1',1000,100,'sample');
+        CREATE TABLE usage_history(id INTEGER, timestamp TEXT, model TEXT, tokens_input INTEGER, tokens_output INTEGER, provider_cost_usd REAL)`);
+      await sync();
+      assert.equal(getOverview(db).kpis.unbilled_requests, 1);
+      src.exec(`INSERT INTO usage_history VALUES (1,'2026-04-10T10:00:00.000Z','brand-new-v1',1000,100,0.42)`);
+      assert.equal((await sync()).costUpdatesApplied, 1);
+      assert.equal(listRequests(db).items[0].billed_cost_usd, 0.42);
+      assert.equal(listSessions(db).items[0].total_billed_cost_usd, 0.42);
+      assert.equal(getOverview(db).kpis.unbilled_requests, 0);
+      assert.equal(getOverview(db).kpis.unpriced_requests, 1);
+      // A tier-only update is not a charge. A later zero-dollar provider quote is.
+      src.exec(`INSERT INTO call_logs VALUES ('two','2026-04-10T10:00:05.000Z','brand-new-v2',1000,100,'second')`);
+      await sync();
+      src.exec(`ALTER TABLE usage_history ADD COLUMN service_tier TEXT;
+        INSERT INTO usage_history VALUES (2,'2026-04-10T10:00:05.000Z','brand-new-v2',1000,100,NULL,'fast')`);
+      await sync();
+      assert.equal(getOverview(db).kpis.unbilled_requests, 1);
+      src.exec(`INSERT INTO usage_history VALUES (3,'2026-04-10T10:00:05.000Z','brand-new-v2',1000,100,0,'fast')`);
+      await sync();
+      assert.equal(getOverview(db).kpis.unbilled_requests, 0);
+    } finally { src.close(); }
+  });
+
+  for (const mode of ['dedup', 'backfill']) {
+    await withDb(`A proxy charge merged by ${mode} is billed but still lacks a list quote`, async (db) => {
+      const event = { ...base, model_id: 'brand-new-v1', response_id: 'resp_merge', plan_type: 'api' };
+      insertRequestBatch(db, [event, { ...event, source_tool: 'omniroute', session_id: 'proxy', dedup_key: 'proxy', provider_cost_usd: 0.33 }]);
+      if (mode === 'dedup') runDedup(db, { dryRun: false, skipBackup: true });
+      else await backfillTiming(db, { sources: ['none'] });
+      const rows = listRequests(db).items;
+      assert.equal(rows.length, 1);
+      assert.deepEqual([rows[0].api_list_cost_usd, rows[0].billed_cost_usd], [null, 0.33]);
+      assert.equal(getOverview(db).kpis.unbilled_requests, 0);
+    });
+  }
+
+  await withDb('Display variants use a known price without collapsing distinct catalog entries', (db) => {
+    const known = knownModelSet(db);
+    const model = resolveModel('Claude Opus 5.5 (Thinking)', known);
+    assert.equal(model.model_id, 'claude-opus-5-5');
+    assert.equal(computeRequestCost({ ...base, ...model }).api_list_cost_usd, 0.006);
+    const display = normalizeIngestEvent({ ...base, model_id: 'Claude Opus 5.5 (Thinking)' });
+    insertRequestBatch(db, [display]);
+    assert.equal(listRequests(db).items[0].api_list_cost_usd, 0.006);
+    known.add('future-v9');
+    for (const suffix of ['thinking', 'standard']) assert.equal(resolveModel(`future-v9-${suffix}`, known).model_id, 'future-v9');
+    known.add('future-v9-thinking');
+    for (const id of ['future-v9-thinking', 'future-v9-free', 'next-v10-thinking']) assert.equal(resolveModel(id, known).model_id, id);
   });
 }

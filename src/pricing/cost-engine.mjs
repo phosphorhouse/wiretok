@@ -2,7 +2,7 @@
  * Wiretok — Per-Request Cost, Cache Savings & Subscription Value Engine
  * Reports "API Liste Ederi" (api_list_cost_usd) and "Liste Ederi Çarpanı" (list_value_multiplier).
  */
-import { SEED_MODELS, normalizeModelId } from '../contracts.mjs';
+import { SEED_MODELS, normalizeModelId, resolveModel } from '../contracts.mjs';
 
 const SEED_MAP = new Map(SEED_MODELS.map((m) => [m.model_id, m]));
 
@@ -18,15 +18,11 @@ function roundCost(n) {
  * @param {object|Map} [modelRowOrMap]
  */
 export function resolveModelPricing(rawModel, modelRowOrMap) {
-  const normId = normalizeModelId(rawModel);
-  if (modelRowOrMap) {
-    if (modelRowOrMap instanceof Map) {
-      if (modelRowOrMap.has(normId)) return modelRowOrMap.get(normId);
-      if (rawModel && modelRowOrMap.has(rawModel)) return modelRowOrMap.get(rawModel);
-    } else if (typeof modelRowOrMap === 'object' && modelRowOrMap.input_per_1m !== undefined) {
-      return modelRowOrMap;
-    }
-  }
+  if (modelRowOrMap && modelRowOrMap.input_per_1m !== undefined) return modelRowOrMap;
+  const catalog = modelRowOrMap instanceof Map ? modelRowOrMap : SEED_MAP;
+  const { model_id: normId } = resolveModel(rawModel, catalog);
+  if (catalog.has(normId)) return catalog.get(normId);
+  if (rawModel && catalog.has(rawModel)) return catalog.get(rawModel);
   if (SEED_MAP.has(normId)) return SEED_MAP.get(normId);
   return { model_id: normId, provider: 'unknown', context_window: 0, input_per_1m: null, output_per_1m: null };
 }

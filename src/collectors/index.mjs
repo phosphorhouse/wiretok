@@ -364,13 +364,16 @@ function applyCostUpdates(db, updates) {
   if (!cols.has('provider_cost_usd') || !cols.has('billed_cost_usd')) return { count: 0, ok: true };
 
   const selectStmt = db.prepare(
-    'SELECT id, session_id, plan_type, provider_cost_usd, billed_cost_usd, service_tier FROM requests WHERE dedup_key = ? LIMIT 1',
+    `SELECT id, session_id, plan_type, pricing_status, provider_cost_usd, billed_cost_usd, service_tier, is_probe, merged_into_id
+     FROM requests WHERE id IN (SELECT id FROM requests WHERE dedup_key = :key
+       UNION SELECT merged_into_id FROM requests WHERE dedup_key = :key)`,
   );
   const updateReqStmt = db.prepare(
     `UPDATE requests
         SET provider_cost_usd = ?,
             billed_cost_usd = ?,
-            service_tier = ?
+            service_tier = ?,
+            pricing_status = ?
       WHERE id = ?`,
   );
   const updateSessStmt = db.prepare(
@@ -382,39 +385,21 @@ function applyCostUpdates(db, updates) {
   try {
     for (const u of updates) {
       if (!u?.dedup_key) continue;
-      const existing = selectStmt.get(String(u.dedup_key));
-      if (!existing) continue;
-      const curProv = existing.provider_cost_usd === null || existing.provider_cost_usd === undefined ? 0 : num(existing.provider_cost_usd);
-      const curBilled = num(existing.billed_cost_usd);
-      const nextProv =
-        curProv === 0 && u.provider_cost_usd !== null && u.provider_cost_usd > 0
-          ? u.provider_cost_usd
-          : existing.provider_cost_usd;
-      let nextBilled = curBilled;
-      if (curBilled === 0 && u.billed_cost_usd !== null && u.billed_cost_usd > 0) {
-        nextBilled = u.billed_cost_usd;
-      } else if (
-        curProv === 0 &&
-        u.provider_cost_usd !== null &&
-        u.provider_cost_usd > 0 &&
-        existing.plan_type === 'api'
-      ) {
-        nextBilled = u.provider_cost_usd;
-      }
-      const nextTier = existing.service_tier || u.service_tier || null;
-      if (
-        nextProv === existing.provider_cost_usd &&
-        nextBilled === curBilled &&
-        nextTier === existing.service_tier
-      ) {
-        continue;
-      }
-      const r = updateReqStmt.run(nextProv, nextBilled, nextTier, existing.id);
-      if (Number(r?.changes) > 0) {
+      // A late usage row can arrive after its proxy hop has already been merged.
+      for (const row of selectStmt.all({ key: String(u.dedup_key) })) {
+        const provider = row.provider_cost_usd || (u.provider_cost_usd ?? row.provider_cost_usd);
+        const charge = u.billed_cost_usd ?? u.provider_cost_usd;
+        const billed = row.plan_type === 'api' && !row.provider_cost_usd && charge != null
+          ? charge : row.billed_cost_usd;
+        const status = row.pricing_status === 'unknown' && charge != null ? 'reported' : row.pricing_status;
+        const tier = row.service_tier || u.service_tier || null;
+        if (provider === row.provider_cost_usd && billed === row.billed_cost_usd &&
+            tier === row.service_tier && status === row.pricing_status) continue;
+        updateReqStmt.run(provider, billed, tier, status, row.id);
         updated++;
-        const delta = Math.round((nextBilled - curBilled) * 1e6) / 1e6;
-        if (existing.session_id && delta !== 0) {
-          updateSessStmt.run(delta, existing.session_id);
+        const delta = Math.round((billed - row.billed_cost_usd) * 1e8) / 1e8;
+        if (row.session_id && !row.is_probe && row.merged_into_id == null && delta !== 0) {
+          updateSessStmt.run(delta, row.session_id);
         }
       }
     }

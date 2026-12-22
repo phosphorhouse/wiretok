@@ -856,6 +856,30 @@ export function recomputeSessionTotals(db, opts = {}) {
   }
 }
 
+// Both dedup and timing backfill can supply the missing proxy charge. A real
+// zero is a quote, but a missing charge stored as zero is not.
+function prepareMergeEnrichment(db) {
+  const stmt = db.prepare(`UPDATE requests SET
+    ttft_ms = COALESCE(ttft_ms, :ttft),
+    pricing_status = CASE WHEN pricing_status = 'unknown' AND :charge IS NOT NULL
+      THEN 'reported' ELSE pricing_status END,
+    billed_cost_usd = CASE WHEN plan_type = 'api' AND billed_cost_usd = 0
+      THEN COALESCE(:charge, billed_cost_usd) ELSE billed_cost_usd END,
+    provider_cost_usd = COALESCE(NULLIF(provider_cost_usd, 0), :provider, provider_cost_usd),
+    reported_cost_usd = COALESCE(NULLIF(reported_cost_usd, 0), :reported, reported_cost_usd),
+    combo_name = CASE WHEN combo_name = '' THEN :combo ELSE combo_name END
+    WHERE id = :id`);
+  return (winner, hop) => {
+    const provider = hop.provider_cost_usd ?? null;
+    const reported = hop.reported_cost_usd ?? null;
+    const charge = hop.billed_cost_usd > 0 ? hop.billed_cost_usd : provider ?? reported;
+    const ttft = hop.ttft_ms != null && !isWildTtft(hop.ttft_ms, winner.latency_ms) ? hop.ttft_ms : null;
+    if (ttft !== null || charge !== null || hop.combo_name) {
+      stmt.run({ id: winner.id, ttft, charge, provider, reported, combo: hop.combo_name || '' });
+    }
+  };
+}
+
 /**
  * Run deduplication & wild-speed cleanup (dry-run by default).
  * Automatically creates a backup snapshot before mutating when `dryRun === false`.
@@ -916,27 +940,7 @@ export function runDedup(db, opts = {}) {
     const mergeStmt = db.prepare(
       `UPDATE requests SET merged_into_id = ? WHERE id = ? AND merged_into_id IS NULL`
     );
-    const enrichWinnerStmt = db.prepare(
-      `UPDATE requests
-       SET ttft_ms = COALESCE(ttft_ms, ?),
-           billed_cost_usd = CASE
-             WHEN COALESCE(billed_cost_usd, 0) > 0 THEN billed_cost_usd
-             WHEN ? > 0 THEN ?
-             ELSE billed_cost_usd
-           END,
-           provider_cost_usd = CASE
-             WHEN provider_cost_usd IS NOT NULL AND provider_cost_usd > 0 THEN provider_cost_usd
-             WHEN ? IS NOT NULL AND ? > 0 THEN ?
-             ELSE COALESCE(provider_cost_usd, ?)
-           END,
-           reported_cost_usd = CASE
-             WHEN reported_cost_usd IS NOT NULL AND reported_cost_usd > 0 THEN reported_cost_usd
-             WHEN ? IS NOT NULL AND ? > 0 THEN ?
-             ELSE COALESCE(reported_cost_usd, ?)
-           END,
-           combo_name = CASE WHEN combo_name = '' AND ? != '' THEN ? ELSE combo_name END
-       WHERE id = ?`
-    );
+    const enrichWinner = prepareMergeEnrichment(db);
     const markProbeStmt = db.prepare(
       `UPDATE requests SET is_probe = 1 WHERE id = ? AND COALESCE(is_probe, 0) = 0`
     );
@@ -957,39 +961,7 @@ export function runDedup(db, opts = {}) {
         const res = mergeStmt.run(m.winnerId, m.loserId);
         if (res.changes > 0) {
           totalMerged += 1;
-          const l = m.loser;
-          const safeHopTtft =
-            l?.ttft_ms != null && !isWildTtft(l.ttft_ms, m.winner?.latency_ms)
-              ? Number(l.ttft_ms)
-              : null;
-          const hopBilled = Number(l?.billed_cost_usd || 0);
-          const hopProvider = l?.provider_cost_usd != null ? Number(l.provider_cost_usd) : null;
-          const hopReported = l?.reported_cost_usd != null ? Number(l.reported_cost_usd) : null;
-          if (
-            l &&
-            (safeHopTtft !== null ||
-              hopBilled > 0 ||
-              hopProvider !== null ||
-              hopReported !== null ||
-              l.combo_name)
-          ) {
-            enrichWinnerStmt.run(
-              safeHopTtft,
-              hopBilled,
-              hopBilled,
-              hopProvider,
-              hopProvider,
-              hopProvider,
-              hopProvider,
-              hopReported,
-              hopReported,
-              hopReported,
-              hopReported,
-              String(l.combo_name || ''),
-              String(l.combo_name || ''),
-              m.winnerId
-            );
-          }
+          enrichWinner(m.winner, m.loser);
         }
       }
       for (const id of markProbeIds) {
@@ -1579,57 +1551,12 @@ export async function backfillTiming(db, opts = {}) {
 
     const links = findResponseIdCrossLinks(db);
     if (links.length > 0) {
-      const enrichWinnerStmt = db.prepare(
-        `UPDATE requests
-         SET ttft_ms = COALESCE(ttft_ms, ?),
-             billed_cost_usd = CASE
-               WHEN COALESCE(billed_cost_usd, 0) > 0 THEN billed_cost_usd
-               WHEN ? > 0 THEN ?
-               ELSE billed_cost_usd
-             END,
-             provider_cost_usd = CASE
-               WHEN provider_cost_usd IS NOT NULL AND provider_cost_usd > 0 THEN provider_cost_usd
-               WHEN ? IS NOT NULL AND ? > 0 THEN ?
-               ELSE COALESCE(provider_cost_usd, ?)
-             END,
-             reported_cost_usd = CASE
-               WHEN reported_cost_usd IS NOT NULL AND reported_cost_usd > 0 THEN reported_cost_usd
-               WHEN ? IS NOT NULL AND ? > 0 THEN ?
-               ELSE COALESCE(reported_cost_usd, ?)
-             END,
-             combo_name = CASE WHEN combo_name = '' AND ? != '' THEN ? ELSE combo_name END
-         WHERE id = ?`
-      );
+      const enrichWinner = prepareMergeEnrichment(db);
       for (const link of links) {
         const mr = mergeStmt.run(link.client.id, link.proxy.id);
         if (mr.changes > 0) {
           crossSourceLinked += 1;
-          const p = link.proxy;
-          const safeTtft =
-            p.ttft_ms != null && !isWildTtft(p.ttft_ms, link.client.latency_ms)
-              ? Number(p.ttft_ms)
-              : null;
-          const billed = Number(p.billed_cost_usd || 0);
-          const prov = p.provider_cost_usd != null ? Number(p.provider_cost_usd) : null;
-          const rep = p.reported_cost_usd != null ? Number(p.reported_cost_usd) : null;
-          if (safeTtft !== null || billed > 0 || prov !== null || rep !== null || p.combo_name) {
-            enrichWinnerStmt.run(
-              safeTtft,
-              billed,
-              billed,
-              prov,
-              prov,
-              prov,
-              prov,
-              rep,
-              rep,
-              rep,
-              rep,
-              String(p.combo_name || ''),
-              String(p.combo_name || ''),
-              link.client.id
-            );
-          }
+          enrichWinner(link.client, link.proxy);
         }
       }
     }
