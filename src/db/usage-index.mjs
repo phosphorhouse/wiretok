@@ -289,8 +289,16 @@ const encode = (part) => JSON.stringify([part.routes, Object.entries(part.groups
   Number(id), [...g.cells.values()].map((c) => [...FIELDS.map((f) => c[f]), ...c.numbers]), g.top, SAMPLES.map((s) => [...g.samples[s]]),
 ])]);
 
+/** The saved total, or null when it is damaged. */
 function decode(text) {
-  const [routes, groups] = JSON.parse(text);
+  try {
+    return unpack(JSON.parse(text));
+  } catch {
+    return null; // the requests themselves are asked instead
+  }
+}
+
+function unpack([routes, groups]) {
   const part = { groups: {}, routes };
   for (const [id, cells, top, samples] of groups) {
     const group = { cells: new Map(), top, samples: {} };
@@ -334,12 +342,14 @@ const otherWrites = (db) => db.prepare('PRAGMA data_version').get().data_version
 
 /**
  * Build a few stale slots and save them. They are added up before the write lock is taken, so
- * the lock is held for a moment only, and nobody waits for it: while another process or a
- * transaction of the caller is writing, the built parts are only handed back.
- * @returns {{ left: number, blocked: boolean, unsaved: Map<number, object> }}
+ * the lock is held for a moment only, and nobody waits for it: nothing is saved while another
+ * process or a transaction of the caller is writing.
+ * @returns {{ left: number, blocked: boolean }}
  */
 export function refreshUsageIndex(db, limit = STEP) {
   const stale = staleSlots(db, limit + 1);
+  if (!stale.length) return { left: 0, blocked: false };
+  if (db.isTransaction) return { left: stale.length, blocked: true };
   const version = otherWrites(db);
   const started = performance.now();
   const parts = new Map();
@@ -347,13 +357,11 @@ export function refreshUsageIndex(db, limit = STEP) {
     parts.set(slot, buildSlot(db, slot));
     if (performance.now() - started > STEP_MS && limit <= STEP) break;
   }
-  const result = (saved) => ({ left: saved ? stale.length - parts.size : stale.length, blocked: !saved, unsaved: saved ? new Map() : parts });
-  if (!parts.size) return result(true);
-  if (db.isTransaction) return result(false);
+  const blocked = { left: stale.length, blocked: true };
   try {
     db.exec('PRAGMA busy_timeout = 0; BEGIN IMMEDIATE');
   } catch {
-    return result(false); // busy: another process is writing
+    return blocked; // busy: another process is writing
   } finally {
     db.exec('PRAGMA busy_timeout = 5000');
   }
@@ -361,7 +369,7 @@ export function refreshUsageIndex(db, limit = STEP) {
     // Somebody wrote while the parts were added up: they may be old, so the next step does them again.
     if (otherWrites(db) !== version) {
       db.exec('ROLLBACK');
-      return result(false);
+      return blocked;
     }
     // Not MAX(rev) + 1: editing the newest slot would hand out a number that was already seen.
     const { rev } = db.prepare(`INSERT INTO meta (key, value, updated_at)
@@ -374,7 +382,7 @@ export function refreshUsageIndex(db, limit = STEP) {
     db.exec('ROLLBACK');
     throw err;
   }
-  return result(true);
+  return { left: stale.length - parts.size, blocked: false };
 }
 
 /** @type {WeakMap<object, Map<string, object>>} */
@@ -398,11 +406,24 @@ export function dayFormatter(timeZone) {
 }
 
 /**
- * Days of one time zone, kept up to date slot by slot. Null while more is stale than a
- * question should have to wait for.
+ * Read from one state of the database, also when another process writes meanwhile. The answer is
+ * null while more is stale than a question should have to wait for.
  */
+function readConsistently(db, timeZone, read) {
+  const tooMany = () => staleSlots(db, STEP + 1).length > STEP;
+  if (tooMany()) return null;
+  refreshUsageIndex(db);
+  const own = !db.isTransaction;
+  if (own) db.exec('BEGIN');
+  try {
+    return tooMany() ? null : read(openZone(db, timeZone));
+  } finally {
+    if (own) db.exec('COMMIT');
+  }
+}
+
+/** Days of one time zone, kept up to date slot by slot. */
 function openZone(db, timeZone) {
-  if (staleSlots(db, STEP + 1).length > STEP) return null;
   let zones = memory.get(db);
   if (!zones) memory.set(db, (zones = new Map()));
   let zone = zones.get(timeZone);
@@ -411,7 +432,7 @@ function openZone(db, timeZone) {
   zones.set(timeZone, zone);
   if (zones.size > MAX_ZONES) zones.delete(zones.keys().next().value);
 
-  zone.unsaved = refreshUsageIndex(db, STEP + 1).unsaved;
+  zone.unsaved = new Map(staleSlots(db, STEP).map((slot) => [slot, buildSlot(db, slot)]));
   let seen = zone.seen;
   for (const { slot, rev } of db.prepare('SELECT slot, rev FROM usage_slots WHERE rev > ?').all(zone.seen)) {
     const date = zone.dayOf(slot * SLOT_MS);
@@ -439,7 +460,7 @@ function readDay(db, zone, day, first = day.first, last = day.last) {
   if (day.first <= day.last) {
     const rows = db.prepare('SELECT slot, cells FROM usage_slots WHERE slot BETWEEN ? AND ? AND rev > 0')
       .all(Math.max(first, day.first), Math.min(last, day.last));
-    for (const { slot, cells } of rows) if (!zone.unsaved.has(slot) && mine(slot)) parts.push([slot, decode(cells)]);
+    for (const { slot, cells } of rows) if (mine(slot)) parts.push([slot, decode(cells) ?? buildSlot(db, slot)]);
   }
   const part = mergeParts(parts.sort((a, b) => a[0] - b[0]).map(([, p]) => p));
   if (whole) day.part = part;
@@ -448,11 +469,11 @@ function readDay(db, zone, day, first = day.first, last = day.last) {
 
 /** Read a few days ahead of the first question. Returns how many are left. */
 export function warmUsageIndex(db, timeZone, limit = 5) {
-  const zone = openZone(db, timeZone);
-  if (!zone) return 0;
-  const cold = [...zone.days.values()].filter((day) => !day.part);
-  for (const day of cold.slice(0, limit)) readDay(db, zone, day);
-  return Math.max(0, cold.length - limit);
+  return readConsistently(db, timeZone, (zone) => {
+    const cold = [...zone.days.values()].filter((day) => !day.part);
+    for (const day of cold.slice(0, limit)) readDay(db, zone, day);
+    return Math.max(0, cold.length - limit);
+  }) ?? 0;
 }
 
 const UTC_ISO = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
@@ -483,15 +504,16 @@ export function readUsage(db, filters = {}, timeZone = lastZone(db)) {
   const toMs = to ? Date.parse(to) : Infinity;
   if (Number.isNaN(fromMs) || Number.isNaN(toMs)) return null;
 
-  let zone;
+  const read = (zone) => readPeriod(db, zone, filters, { from, to, fromMs, toMs, timeZone });
   try {
-    zone = openZone(db, timeZone);
+    return readConsistently(db, timeZone, read);
   } catch (err) {
     if (err instanceof RangeError) return readUsage(db, filters, 'UTC'); // unknown time zone name
     throw err;
   }
-  if (!zone) return null;
+}
 
+function readPeriod(db, zone, filters, { from, to, fromMs, toMs, timeZone }) {
   // Slots that lie completely inside the period; its two ends are cut from the requests.
   const first = from ? Math.ceil(fromMs / SLOT_MS) : -Infinity;
   const last = to ? Math.floor((toMs + 1) / SLOT_MS) - 1 : Infinity;
