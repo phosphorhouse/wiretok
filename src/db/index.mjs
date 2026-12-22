@@ -46,6 +46,7 @@ export {
   sourceCounts,
 } from './queries.mjs';
 
+export { hideWarning, readIdentity, readWarnings } from './warnings.mjs';
 export { refreshUsageIndex, warmUsageIndex } from './usage-index.mjs';
 
 export {

@@ -272,7 +272,7 @@ export function detectMode(frames) {
   return { mode: best, votes };
 }
 
-function idFormat(id) {
+export function idFormat(id) {
   if (!id || typeof id !== 'string') return 'none';
   if (/^resp_[0-9a-f]{32,80}$/.test(id)) return 'openai_resp_hex';
   if (/^resp_/.test(id)) return 'resp_other';

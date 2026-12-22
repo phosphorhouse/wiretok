@@ -18,6 +18,7 @@ import {
   UI_DIR,
   VERSION,
   getLocalSourcePaths,
+  maskEmail,
   maskWorkspacePath,
 } from '../contracts.mjs';
 import * as dbApi from '../db/index.mjs';
@@ -1082,6 +1083,31 @@ export async function startServer(opts = {}) {
           hours: params.get('hours'), after: params.get('after'), sinceRow: params.get('sinceRow'),
           privacy: !loopback || params.get('privacyMask') !== '0',
         }));
+        return;
+      }
+
+      // What stored answers say about the models behind each route, and what needs attention
+      if (method === 'GET' && (pathname === '/api/identity' || pathname === '/api/warnings')) {
+        const settings = dbApi.getSettings(db);
+        const mask = !loopback || (reqUrl.searchParams.get('privacyMask') ?? (settings.privacyMask ? '1' : '0')) !== '0';
+        const show = ({ key, ...item }) => ({
+          ...item,
+          ...(loopback ? { key } : {}),
+          account: item.account && mask ? maskEmail(item.account) : item.account,
+        });
+        sendIfChanged(req, res, () => (pathname === '/api/identity'
+          ? { ok: true, days: 30, routes: dbApi.readIdentity(db).map(({ key, ...route }) => show(route)) }
+          : { ok: true, warnings: dbApi.readWarnings(db, settings.alerts).map(show) }));
+        return;
+      }
+      if (method === 'POST' && pathname === '/api/warnings/hide') {
+        const body = await readJsonBody(req);
+        if (typeof body?.key !== 'string' || !body.key || body.key.length > 1000) {
+          sendProblem(res, 400, 'Bad Request', 'key is required');
+          return;
+        }
+        dbApi.hideWarning(db, body.key, body.hidden !== false);
+        sendJson(res, 200, { ok: true });
         return;
       }
 

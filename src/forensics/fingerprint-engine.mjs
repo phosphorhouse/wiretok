@@ -648,7 +648,7 @@ export function toRequestEvent(analysis, extra = {}) {
     verdict: analysis.verdict || null,
     status: extra.status_code && extra.status_code >= 400 ? 'error' : 'ok',
     status_code: extra.status_code ?? 200,
-    meta_json: JSON.stringify({ capture_id: extra.capture_id || null, flags: analysis.flags.map((f) => f.code) }),
+    meta_json: JSON.stringify({ capture_id: extra.capture_id || null, requested_model: analysis.claimedModel || undefined, flags: analysis.flags.map((f) => f.code) }),
   };
 }
 
