@@ -265,13 +265,14 @@ await runCheck('security', 'Desktop pages may call exactly the commands they use
   const tauriDir = path.join(ROOT_DIR, 'src-rust', 'src-tauri');
   const read = (...parts) => fs.readFileSync(path.join(...parts), 'utf8');
   const called = (text) => [...text.matchAll(/nvoke\(\s*['"]([a-z_]+)['"]/g)].map((m) => m[1]);
-  const capability = (name) => {
+  const settings = (...parts) => {
     try {
-      return JSON.parse(read(tauriDir, 'capabilities', name));
+      return JSON.parse(read(tauriDir, ...parts));
     } catch (err) {
-      throw new Error(`capabilities/${name} cannot be read: ${err.message}`);
+      throw new Error(`${parts.join('/')} cannot be read: ${err.message}`);
     }
   };
+  const capability = (name) => settings('capabilities', name);
   const allowed = (name) =>
     capability(name).permissions.filter((p) => p.startsWith('allow-')).map((p) => p.slice(6).replaceAll('-', '_'));
   const same = (actual, expected, label) => assert.deepEqual([...new Set(actual)].sort(), [...new Set(expected)].sort(), label);
@@ -282,6 +283,15 @@ await runCheck('security', 'Desktop pages may call exactly the commands they use
   same(allowed('default.json'), dashboard, 'dashboard and mini window');
   same(allowed('startup.json'), startPage, 'start page');
   same([...read(tauriDir, 'build.rs').matchAll(/"([a-z]+(?:_[a-z]+)+)"/g)].map((m) => m[1]), [...dashboard, ...startPage], 'build.rs');
+  // From Tauri itself the pages need one thing: the mini window is dragged with data-tauri-drag-region.
+  const core = (name) => capability(name).permissions.filter((p) => !p.startsWith('allow-'));
+  const pages = ['app.js', 'index.html', 'hud.html', path.join('modules', 'hud.js')].map((name) => read(ROOT_DIR, 'ui', name)).join('\n');
+  assert.match(pages, /data-tauri-drag-region/);
+  assert.deepEqual(core('default.json'), ['core:window:allow-start-dragging'], 'dashboard and mini window');
+  assert.deepEqual(core('startup.json'), [], 'start page');
+  const ui = fs.readdirSync(path.join(ROOT_DIR, 'ui'), { recursive: true }).filter((name) => /\.(?:js|html)$/.test(name)).map((name) => read(ROOT_DIR, 'ui', name)).join('\n');
+  assert.deepEqual([...new Set([...ui.matchAll(/__TAURI(?:_INTERNALS)?__(?:\??\.)(\w+)/g)].map((m) => m[1]))], ['core'], 'no other part of the desktop API is used');
+  assert.deepEqual(settings('gen', 'schemas', 'capabilities.json').default.permissions, capability('default.json').permissions, 'the generated copy is up to date');
   assert.equal(capability('startup.json').remote, undefined, 'start commands stay inside the app');
   return `${dashboard.length} dashboard and ${startPage.length} start page calls`;
 });
