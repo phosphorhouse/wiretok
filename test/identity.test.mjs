@@ -302,7 +302,7 @@ export async function runIdentitySuite(check) {
       upsertQuotaSnapshots(db, [{ account_id: person, source_tool: 'omniroute', window_key: '5h', provider: 'demo', remaining_pct: 9, captured_at: new Date(now).toISOString() }]);
       saveForensicCapture(db, { capture_id: 'cap', source_tool: 'tee-proxy', base_url: 'https://me:in-the-login@relay.test/v1?key=in-the-query', account_id: person, requested_model: 'm' });
       db.prepare('UPDATE sse_forensics SET headers_json = ?, analysis_json = ?, attribution_json = ?').run(inside, inside, inside);
-      for (const maskAccountIdDirectly of [true, false]) none(JSON.stringify(getForensicCaptureById(db, 'cap', { privacyMask: true, maskAccountIdDirectly })), 'capture');
+      none(JSON.stringify(getForensicCaptureById(db, 'cap', { privacyMask: true })), 'capture');
       for (const format of ['json', 'csv']) none(exportData(db, {}, format), format);
       const run = (...args) => execFileSync(process.execPath, ['--no-warnings', 'bin/wiretok.mjs', ...args, '--db', file], { encoding: 'utf8', windowsHide: true });
       for (const args of [['export'], ['export', '--format', 'csv'], ['accounts', '--json'], ['today', '--json'], ['status', '--json'], ['accounts']]) none(run(...args), args.join(' '));
@@ -418,7 +418,7 @@ export async function runIdentitySuite(check) {
     for (const value of ['\nbob@example.test', '\u0007bob@example.test', 'C:\\bob@example.test', '**bob@example.test**', 'bob%40example.test', 'BOB+x@Example.TEST', 'é.ö@bücher.example']) {
       const masked = maskPrivate({ session_id: value, title: value, [value]: 1 });
       assert.doesNotMatch(JSON.stringify(masked), /bob@|bob%40|BOB\+x@|é\.ö@/);
-      assert.equal(resolveShown(masked).session_id, value);
+      assert.equal(resolveShown(masked.session_id, 'sessionId'), value);
       assert.deepEqual(maskPrivate(masked), masked, 'twice is the same');
     }
   });

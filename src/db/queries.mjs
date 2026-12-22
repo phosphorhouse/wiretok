@@ -24,6 +24,7 @@ import {
   isWildTtft,
   maskIdentifier,
   normalizeModelId,
+  readMaskFlag,
   stripUtf8Bom,
 } from '../contracts.mjs';
 import {
@@ -551,7 +552,7 @@ function detectEventIsProbe(ev, normModelId, rawModel, totalTokens) {
 export function getSettings(db) {
   const milestoneAt = getMeta(db, 'milestone_at', new Date().toISOString());
   const fxUsdTry = getUsdTry(db);
-  const privacyMask = parseBoolFlag(getMeta(db, 'privacy_mask', '1'), true);
+  const privacyMask = readMaskFlag(getMeta(db, 'privacy_mask', '1'));
   const collectionPaused = parseBoolFlag(getMeta(db, 'collection_paused', '0'), false);
   const disabledSources = sanitizeStringArray(safeJsonParse(getMeta(db, 'disabled_sources', '[]'), []));
   const pollRaw = Math.round(Number(getMeta(db, 'poll_interval_ms', '6000')) || 6000);
@@ -661,7 +662,7 @@ export function updateSettings(db, patch = {}) {
   }
 
   if (patch.privacy_mask !== undefined || patch.privacyMask !== undefined) {
-    const pm = parseBoolFlag(patch.privacy_mask ?? patch.privacyMask, true);
+    const pm = readMaskFlag(patch.privacy_mask ?? patch.privacyMask);
     setMeta(db, 'privacy_mask', pm ? '1' : '0');
     setMeta(db, 'v02_privacy_default', '1');
   }
@@ -2406,14 +2407,10 @@ export function buildFilterClause(filters = {}, tableAlias = '') {
   return { whereSql, clauses, params };
 }
 
-/** The account ID itself stays real inside the app, so that callers can look things up with it. */
-function maybeMaskAccountFields(obj, privacyMask, maskAccountIdDirectly = false) {
-  if (!privacyMask || !obj) return obj;
-  const out = maskPrivate(obj);
-  if (typeof obj.account_id === 'string' && out.account_id !== obj.account_id) {
-    out.account_id_masked = out.account_id;
-    if (!maskAccountIdDirectly) out.account_id = obj.account_id;
-  }
+function maskRow(row, privacyMask) {
+  if (!privacyMask || !row) return row;
+  const out = maskPrivate(row);
+  if (out.account_id !== row.account_id) out.account_id_masked = out.account_id;
   return out;
 }
 
@@ -2494,7 +2491,6 @@ export function listAccounts(db, filters = {}) {
   const settings = getSettings(db);
   const privacyMask =
     filters.privacyMask !== undefined ? Boolean(filters.privacyMask) : settings.privacyMask;
-  const maskIdDirectly = Boolean(filters.maskAccountIdDirectly);
   const fxUsdTry = settings.fxUsdTry || DEFAULT_FX_USD_TRY;
   const vis = resolveVisibilityFlags(filters, settings);
 
@@ -2585,7 +2581,7 @@ export function listAccounts(db, filters = {}) {
   const quotasByAccount = new Map();
   for (const q of quotaRows) {
     if (!quotasByAccount.has(q.account_id)) quotasByAccount.set(q.account_id, []);
-    quotasByAccount.get(q.account_id).push(maybeMaskAccountFields(q, privacyMask, maskIdDirectly));
+    quotasByAccount.get(q.account_id).push(q);
   }
 
   const results = dbAccounts.map((acc) => {
@@ -2668,7 +2664,7 @@ export function listAccounts(db, filters = {}) {
       quotas: quotasByAccount.get(acc.account_id) || [],
     };
 
-    return maybeMaskAccountFields(row, privacyMask, maskIdDirectly);
+    return maskRow(row, privacyMask);
   });
 
   results.sort((a, b) => b.api_list_cost_usd - a.api_list_cost_usd || b.total_tokens - a.total_tokens);
@@ -2693,7 +2689,6 @@ export function compareAccounts(db, filters = {}) {
   const settings = getSettings(db);
   const privacyMask =
     filters.privacyMask !== undefined ? Boolean(filters.privacyMask) : settings.privacyMask;
-  const maskIdDirectly = Boolean(filters.maskAccountIdDirectly);
   const fxUsdTry = settings.fxUsdTry || DEFAULT_FX_USD_TRY;
   const vis = resolveVisibilityFlags(filters, settings);
 
@@ -2702,7 +2697,6 @@ export function compareAccounts(db, filters = {}) {
     ...filters,
     ...vis,
     privacyMask: false,
-    maskAccountIdDirectly: false,
   });
 
   const { whereSql, params } = buildFilterClause({ ...filters, ...vis });
@@ -2800,9 +2794,9 @@ export function compareAccounts(db, filters = {}) {
       burn_rate_tok_min: acc.burn_rate_tok_min,
       top_models: modelsByAcc.get(acc.account_id) || [],
       is_user_configured: Boolean(acc.is_user_configured),
-      quotas: (acc.quotas || []).map((q) => maybeMaskAccountFields(q, privacyMask, maskIdDirectly)),
+      quotas: acc.quotas || [],
     };
-    return maybeMaskAccountFields(card, privacyMask, maskIdDirectly);
+    return maskRow(card, privacyMask);
   });
 
   const roundedList = roundNum(totalApiList, 6);
@@ -3166,7 +3160,7 @@ const REQUEST_SORT_COLUMNS = {
   tokens_per_sec: 'tok_per_sec',
 };
 
-function fetchMergedHopSummaries(db, parentIds, privacyMask, maskIdDirectly = false) {
+function fetchMergedHopSummaries(db, parentIds) {
   const map = new Map();
   if (!Array.isArray(parentIds) || parentIds.length === 0) return map;
 
@@ -3190,7 +3184,7 @@ function fetchMergedHopSummaries(db, parentIds, privacyMask, maskIdDirectly = fa
         arr = [];
         map.set(r.merged_into_id, arr);
       }
-      arr.push(maybeMaskAccountFields(r, privacyMask, maskIdDirectly));
+      arr.push(r);
     }
   }
 
@@ -3204,7 +3198,6 @@ function fetchMergedHopSummaries(db, parentIds, privacyMask, maskIdDirectly = fa
       hop_ids: hops.map((h) => h.id),
       source_tool: primary.source_tool,
       account_id: primary.account_id,
-      ...(primary.account_id_masked ? { account_id_masked: primary.account_id_masked } : {}),
       provider: primary.provider || 'unknown',
       combo_name: primary.combo_name || '',
       ttft_ms: primary.ttft_ms != null ? roundNum(primary.ttft_ms, 1) : null,
@@ -3225,7 +3218,6 @@ export function listRequests(db, filters = {}) {
   const settings = getSettings(db);
   const privacyMask =
     filters.privacyMask !== undefined ? Boolean(filters.privacyMask) : settings.privacyMask;
-  const maskIdDirectly = Boolean(filters.maskAccountIdDirectly);
   const fxUsdTry = settings.fxUsdTry || DEFAULT_FX_USD_TRY;
   const vis = resolveVisibilityFlags(filters, settings);
 
@@ -3279,7 +3271,7 @@ export function listRequests(db, filters = {}) {
 
   const hasMoreCursor = useCursor && sortKey === 'created_at' && rows.length > limit;
   const pageRows = hasMoreCursor ? rows.slice(0, limit) : rows;
-  const items = presentRequestRows(db, pageRows, { fxUsdTry, privacyMask, maskIdDirectly });
+  const items = presentRequestRows(db, pageRows, { fxUsdTry, privacyMask });
 
   const nextCursor =
     pageRows.length > 0 && (hasMoreCursor || offset + pageRows.length < total)
@@ -3308,13 +3300,8 @@ function requestRowsById(db, ids) {
 }
 
 /** Add context share, lira amounts and the merged proxy hop to stored request rows. */
-function presentRequestRows(db, rows, { fxUsdTry, privacyMask, maskIdDirectly }) {
-  const hopSummaries = fetchMergedHopSummaries(
-    db,
-    rows.map((r) => r.id),
-    privacyMask,
-    maskIdDirectly
-  );
+function presentRequestRows(db, rows, { fxUsdTry, privacyMask }) {
+  const hopSummaries = fetchMergedHopSummaries(db, rows.map((r) => r.id));
   return rows.map((r) => {
     const contextPct =
       r.context_window > 0 ? roundNum((r.context_tokens / r.context_window) * 100, 1) : null;
@@ -3326,7 +3313,7 @@ function presentRequestRows(db, rows, { fxUsdTry, privacyMask, maskIdDirectly })
       billed_cost_try: r.billed_cost_usd == null ? null : roundNum(r.billed_cost_usd * fxUsdTry, 4),
       merged_hop: hopSummaries.get(r.id) || null,
     };
-    return maybeMaskAccountFields(item, privacyMask, maskIdDirectly);
+    return maskRow(item, privacyMask);
   });
 }
 
@@ -3334,14 +3321,13 @@ function presentRequestRows(db, rows, { fxUsdTry, privacyMask, maskIdDirectly })
  * Fetch full detail for a single request ID including linked proxy hops and parsed `meta_json`.
  * @param {import('node:sqlite').DatabaseSync} db
  * @param {number|string} requestId
- * @param {{ privacyMask?: boolean, maskAccountIdDirectly?: boolean }} [opts]
+ * @param {{ privacyMask?: boolean }} [opts]
  */
 export function getRequestById(db, requestId, opts = {}) {
   const id = Number(requestId);
   if (!Number.isInteger(id) || id <= 0) return null;
   const settings = getSettings(db);
   const privacyMask = opts.privacyMask !== undefined ? Boolean(opts.privacyMask) : settings.privacyMask;
-  const maskIdDirectly = Boolean(opts.maskAccountIdDirectly);
   const fxUsdTry = settings.fxUsdTry || DEFAULT_FX_USD_TRY;
 
   const row = db
@@ -3360,17 +3346,13 @@ export function getRequestById(db, requestId, opts = {}) {
     .all(id)
     .map((h) => {
       const parsedMeta = safeJsonParse(h.meta_json, null);
-      return maybeMaskAccountFields(
-        {
-          ...h,
-          meta: parsedMeta,
-          tokens_per_sec: h.tok_per_sec,
-          api_list_cost_try: h.api_list_cost_usd == null ? null : roundNum(h.api_list_cost_usd * fxUsdTry, 4),
-          billed_cost_try: h.billed_cost_usd == null ? null : roundNum(h.billed_cost_usd * fxUsdTry, 4),
-        },
-        privacyMask,
-        maskIdDirectly
-      );
+      return {
+        ...h,
+        meta: parsedMeta,
+        tokens_per_sec: h.tok_per_sec,
+        api_list_cost_try: h.api_list_cost_usd == null ? null : roundNum(h.api_list_cost_usd * fxUsdTry, 4),
+        billed_cost_try: h.billed_cost_usd == null ? null : roundNum(h.billed_cost_usd * fxUsdTry, 4),
+      };
     });
 
   let parentRequest = null;
@@ -3385,14 +3367,14 @@ export function getRequestById(db, requestId, opts = {}) {
       )
       .get(row.merged_into_id);
     if (parent) {
-      parentRequest = maybeMaskAccountFields(parent, privacyMask, maskIdDirectly);
+      parentRequest = parent;
     }
   }
 
   const contextPct =
     row.context_window > 0 ? roundNum((row.context_tokens / row.context_window) * 100, 1) : null;
 
-  return maybeMaskAccountFields(
+  return maskRow(
     {
       ...row,
       context_pct: contextPct,
@@ -3406,8 +3388,7 @@ export function getRequestById(db, requestId, opts = {}) {
       merged_hops: hops,
       parent_request: parentRequest,
     },
-    privacyMask,
-    maskIdDirectly
+    privacyMask
   );
 }
 
@@ -3618,7 +3599,6 @@ function fetchSessionGrowthRates(db, sessions) {
 function enrichSessionRows(db, rows, fxUsdTry, privacyMask, opts = {}) {
   if (!Array.isArray(rows) || rows.length === 0) return [];
   const settings = opts.settings || getSettings(db);
-  const maskIdDirectly = Boolean(opts.maskAccountIdDirectly);
   const warnPct = settings.compaction_warn_pct ?? 65;
   const critPct = settings.compaction_crit_pct ?? 80;
 
@@ -3741,7 +3721,7 @@ function enrichSessionRows(db, rows, fxUsdTry, privacyMask, opts = {}) {
       recommend_compact: utilizationPct >= warnPct,
       total_api_list_cost_try: roundNum((s.total_api_list_cost_usd || 0) * fxUsdTry, 2),
     };
-    return maybeMaskAccountFields(item, privacyMask, maskIdDirectly);
+    return maskRow(item, privacyMask);
   });
 }
 
@@ -3773,7 +3753,6 @@ export function listSessions(db, filters = {}) {
 
   const items = enrichSessionRows(db, rows, fxUsdTry, privacyMask, {
     settings,
-    maskAccountIdDirectly: Boolean(filters.maskAccountIdDirectly),
   });
 
   return {
@@ -3845,7 +3824,6 @@ export function getLiveContext(db, filters = {}) {
 
   const enrichOpts = {
     settings,
-    maskAccountIdDirectly: Boolean(filters.maskAccountIdDirectly),
   };
   const activeSessions = enrichSessionRows(db, activeRows, fxUsdTry, privacyMask, enrichOpts);
   const recentSessions = enrichSessionRows(db, recentRows, fxUsdTry, privacyMask, enrichOpts);
@@ -3953,7 +3931,6 @@ export function getOverview(db, filters = {}) {
   const settings = getSettings(db);
   const privacyMask =
     filters.privacyMask !== undefined ? Boolean(filters.privacyMask) : settings.privacyMask;
-  const maskIdDirectly = Boolean(filters.maskAccountIdDirectly);
   const fxUsdTry = settings.fxUsdTry || DEFAULT_FX_USD_TRY;
   const milestoneAt = settings.milestoneAt;
   const vis = resolveVisibilityFlags(filters, settings);
@@ -4118,7 +4095,7 @@ export function getOverview(db, filters = {}) {
     max_try: roundNum(maxCostUsd * fxUsdTry, 4),
   };
 
-  const byAccount = listAccounts(db, { ...effectiveFilters, privacyMask, maskAccountIdDirectly: maskIdDirectly });
+  const byAccount = listAccounts(db, { ...effectiveFilters, privacyMask });
 
   // Roll up subscription fees & effective paid ONLY across accounts with requests in current filter
   let subscriptionFeesUsd = 0;
@@ -4368,11 +4345,10 @@ export function getOverview(db, filters = {}) {
   // The page itself shows none of these; they stay in the default answer for scripts.
   const slim = filters.view === 'dashboard';
   const topExpensiveRequests = slim ? undefined : usage
-    ? presentRequestRows(db, requestRowsById(db, usage.topRequestIds(15)), { fxUsdTry, privacyMask, maskIdDirectly })
+    ? presentRequestRows(db, requestRowsById(db, usage.topRequestIds(15)), { fxUsdTry, privacyMask })
     : listRequests(db, {
     ...effectiveFilters,
     privacyMask,
-    maskAccountIdDirectly: maskIdDirectly,
     sort: 'api_list_cost_usd',
     dir: 'DESC',
     limit: 15,
@@ -4474,14 +4450,13 @@ export function getOverview(db, filters = {}) {
   const liveCtx = slim ? {} : getLiveContext(db, {
     ...filters,
     privacyMask,
-    maskAccountIdDirectly: maskIdDirectly,
     limit: 15,
   });
 
-  const swarmTrees = slim ? undefined : getSwarmTrees(db, { ...filters, privacyMask, maskAccountIdDirectly: maskIdDirectly });
+  const swarmTrees = slim ? undefined : getSwarmTrees(db, { ...filters, privacyMask });
 
   const quotas = slim ? undefined : queryLatestQuotaSnapshots(db, 100).map((q) =>
-    maybeMaskAccountFields(q, privacyMask, maskIdDirectly)
+    maskRow(q, privacyMask)
   );
 
   const heatmap = slim ? undefined : timeseries.map((d) => ({
@@ -4791,7 +4766,6 @@ export function exportData(db, filters = {}, format = 'json', cover = maskPrivat
   const safeFilters = {
     ...filters,
     privacyMask,
-    maskAccountIdDirectly: privacyMask,
   };
   if (privacyMask) rememberAccounts(db);
   const { items, total } = listRequests(db, {

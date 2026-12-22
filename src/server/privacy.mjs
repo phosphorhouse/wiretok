@@ -6,7 +6,9 @@
  * - A text is judged by what it says, not by how it is spelled: it is decoded first.
  * - What might be an address or a key is hidden, also when that is not certain.
  * - Stored captures and paired viewers get the fields on a short list, and nothing else.
- * - What was shown can be used in a filter: resolveShown() finds the real value again.
+ * - What was shown can be used in a filter: resolveShown() finds the real value again. An edit goes
+ *   through accountToEdit(), which refuses a name that is not clear.
+ * - Rules look at each part of a text once. A long text must not stop the server.
  */
 import { maskIdentifier, maskWorkspacePath } from '../contracts.mjs';
 
@@ -34,73 +36,73 @@ function decode(text) {
       plain = plain.replace(/&#(?:x([0-9a-f]{1,6})|(\d{1,7}));?/gi, (_, hex, dec) => character(hex ? parseInt(hex, 16) : Number(dec)))
         .replace(/&([a-z]{2,6});/gi, (all, name) => ENTITIES[name.toLowerCase()] ?? all);
     }
-    if (plain.includes('\\')) plain = plain.replace(/\\+(?:u\{([0-9a-f]{1,6})\}|u([0-9a-f]{4})|x([0-9a-f]{2}))/gi, (_, ...hex) => character(parseInt(hex[0] || hex[1] || hex[2], 16)));
+    if (plain.includes('\\')) plain = plain.replace(/(?<!\\)\\+(?:u\{([0-9a-f]{1,6})\}|u([0-9a-f]{4})|x([0-9a-f]{2}))/gi, (_, ...hex) => character(parseInt(hex[0] || hex[1] || hex[2], 16)));
     if (plain.includes('=40')) plain = plain.replace(/=40(?=[\w-]+(?:\.|=2E)\w)/gi, '@').replace(/(?<=@[\w.-]{1,60})=2E/gi, '.');
     if (plain === before) break;
   }
   if (/[^\x00-\x7f]/.test(plain)) plain = plain.replace(/[\u00ad\u200b-\u200f\u2060-\u2064\ufeff]/g, '').normalize('NFKC');
-  return plain.replace(/\s*[[({<]\s*at\s*[\])}>]\s*/gi, '@').replace(/\s*[[({<]\s*dot\s*[\])}>]\s*/gi, '.');
+  return plain.replace(/(?<!\s)\s*[[({<]\s*at\s*[\])}>]\s*/gi, '@').replace(/(?<!\s)\s*[[({<]\s*dot\s*[\])}>]\s*/gi, '.');
 }
 
 /* ------------------------------------------------------------- Addresses */
 
-const shown = new Map(); // address -> what is shown for it
-const meant = new Map(); // what is shown -> address
-const VEILED = /(?:^|[^\p{L}\p{N}])(?:.\*\*\*.|.\*)(?:~\d+)?$/u; // p***n, or p***n~2 for the next one
+/** Stored account <-> its label. rememberAccounts() fills it, nothing else does. */
+const accounts = { label: new Map(), id: new Map() };
+const VEILED = /(?:^|[^\p{L}\p{N}])(?:.\*\*\*.?|.\*)(?:~\d+)*$/u; // p***n, or p***n~2 for the next one
 
-function maskAddress(local, domain) {
-  if (VEILED.test(local)) return `${local}@${domain}`;
-  const address = `${local}@${domain}`;
-  let text = shown.get(address);
-  if (text) return text;
-  const plain = maskIdentifier(`${local.replaceAll('@', '') || '*'}@x`).slice(0, -2);
-  // Two people can share a mask. A number keeps them apart.
-  for (let n = 1; text === undefined || meant.has(text); n += 1) text = `${plain}${n > 1 ? `~${n}` : ''}@${domain}`;
-  shown.set(address, text);
-  meant.set(text, address);
-  return text;
-}
+/** First and last letter, for the label of an account. */
+const initials = (local, domain) => `${maskIdentifier(`${local.replaceAll('@', '') || '*'}@x`).slice(0, -2)}@${domain}`;
+/** In a text: the label of a known account, otherwise only the first letter, which is nobody's label. */
+const mention = (local, domain) => accounts.label.get(`${local}@${domain}`) ?? `${[...local.replace(/^[^\p{L}\p{N}]+/u, '')][0] ?? ''}***@${domain}`;
 
 /** After an @: a host, an IP address or nothing at all, but not "package@latest", "package@1.2.3" or "claude@20250514". */
 const DOMAIN = String.raw`(?!(?:latest|default|next|beta|canary|v?\d+(?:\.\d+){0,2}(?:[-+][\w.]+)?)(?![\w-]|\.\w))(\[[^\]\s]{1,60}\]|[\p{L}\p{N}_][\p{L}\p{N}._-]*|(?![\p{L}\p{N}_\[]))`;
 const WORD = String.raw`[^\s"<>()\[\]{},;:|\\/@]`;
-const QUOTED = new RegExp(String.raw`(["'“”„‘’])((?:(?!\1)[^\n@]|\\.){1,80})["'“”‘’]@` + DOMAIN, 'gu');
-const SPACED = new RegExp(String.raw`(${WORD})(?:\\ | )?@ ?(?=[\p{L}\p{N}_-]+(?:\.[\p{L}\p{N}_-]+)*\.\p{L}{2,})`, 'gu');
-const WITH_SLASH = new RegExp(String.raw`(?<![^\s"'(<=:,;|])([\p{L}\p{N}](?:${WORD}|/){0,200}/${WORD}+)@` + DOMAIN, 'gu');
+/** Spaces and a comment between a name and its @, when a real domain follows. */
+const LOOSE = /(?<!\s)(?:\s*\([^()\n]{1,60}\))?\s*@\s*(?=[\p{L}\p{N}_-]+(?:\.[\p{L}\p{N}_-]+)*\.\p{L}{2,})/gu;
+const QUOTED = new RegExp(String.raw`(["'“”„‘’])((?:(?!\1)[^\n@\\]|\\.){1,80})["'“”‘’]@` + DOMAIN, 'gu');
+const WITH_SLASH = new RegExp(String.raw`(?<![^\s"(<:,;|])([^\s@/\p{L}\p{N}]{0,3})([\p{L}\p{N}](?:${WORD}|/)*/${WORD}+)@` + DOMAIN, 'gu');
 const PLAIN = new RegExp(String.raw`(?<!${WORD})(${WORD}+)@` + DOMAIN, 'gu');
-/** An address with something in front of the @ that no rule above knows, such as a comment. */
+/** An address with something in front of the @ that no rule above knows. */
 const ODD = new RegExp(String.raw`(?<![^\s])([^\s@]*[^\s@\p{L}\p{N}])@` + DOMAIN, 'gu');
 
-function maskAddresses(text) {
+function maskAddresses(text, name = mention) {
   if (!text.includes('@')) return text;
+  const veil = (local, domain) => (VEILED.test(local) ? `${local}@${domain}` : name(local, domain));
   return text
-    .replace(SPACED, '$1@')
-    .replace(QUOTED, (_, quote, local, domain) => maskAddress(local, domain))
-    .replace(WITH_SLASH, (_, local, domain) => maskAddress(local, domain))
+    .replace(LOOSE, '@')
+    .replace(QUOTED, (_, quote, local, domain) => veil(local, domain))
+    .replace(WITH_SLASH, (_, before, local, domain) => before + veil(local, domain))
     .replace(PLAIN, (all, word, domain) => {
       const local = word.replace(/^[^\p{L}\p{N}]+/u, '');
-      return local ? word.slice(0, word.length - local.length) + maskAddress(local, domain) : all;
+      return local ? word.slice(0, word.length - local.length) + veil(local, domain) : all;
     })
-    .replace(ODD, (all, local, domain) => (/[\p{L}\p{N}]/u.test(local) && !VEILED.test(local) && (domain.includes('.') || !local.endsWith('/')) ? maskAddress(local, domain) : all));
+    .replace(ODD, (all, local, domain) => (/[\p{L}\p{N}]/u.test(local) && (domain.includes('.') || !local.endsWith('/')) ? veil(local, domain) : all));
 }
 
 /* ------------------------------------------------------------- Keys, logins and web addresses */
 
 /** Known beginnings of keys, whatever follows. */
-const KNOWN_KEY = /(?<![A-Za-z0-9])(?:(?:sk|rk|pk)[-_][\w-]{10,}|(?:gh[a-z]|github_pat|glpat|hf|npm|xox[a-z]|xapp|gsk|xai|whsec)[-_][\w-]{12,}|(?:AIza|ya29\.|A[KS]IA)[\w-]{14,}|eyJ[\w-]{6,}(?:\.[\w-]*)*)/gi;
-const PEM = /-----BEGIN [^-]*KEY[^-]*-----[\s\S]*?(?:-----END [^-]*-----|$)/g;
-const SECRET_NAME = String.raw`secret|passw|passphrase|pwd|credential|authoriz|cookie|bearer|jwt|(?:api|private|access|signing|encryption|client|auth)[-_ ]?key|(?<![a-z])(?:auth|pat)(?![a-z])|token(?!s|i[sz])`;
+const KNOWN_KEY = /(?<![A-Za-z0-9])(?:(?:sk|rk|pk)[-_][\w-]{10,}|(?:gh[a-z]|github_pat|glpat|xox[a-z]|xapp|whsec)[-_][\w-]{12,}|(?:hf|npm|gsk|xai)[-_]\w{16,}|(?:AIza|ya29\.|A[KS]IA)[\w-]{14,}|eyJ[\w-]{6,}(?:\.[\w-]*)*)/gi;
+const PEM = /-----BEGIN [^-]{0,40}KEY[^-]{0,40}-----[\s\S]*?(?:-----END [^-]*-----|$)/g;
+const SECRET_NAME = String.raw`secret|passw|passcode|passphrase|pwd|credential|authoriz|cookie|bearer|jwt|(?:api|private|access|signing|encryption|client|auth)[-_ ]?key|(?<![a-z])(?:auth|pat|pin|otp)(?![a-z])|token(?!s|i[sz])|(?:access|auth|refresh|session|bearer|api|login)[-_ ]?tokens`;
 const HEADER = /\b((?:proxy-)?authorization|(?:set-)?cookie)(["']?\s*[:=]\s*)[^\r\n]+/gi;
 const NAMED = new RegExp(String.raw`((?:${SECRET_NAME}|_key|(?<![a-z])key(?=["']?\s*=))[\w.-]{0,60}["']?\s*(?:=>|[:=])\s*)(\[REDACTED\]|"[^"]*"|'[^']*'|[^\s"',;&}]+)`, 'gi');
 /** curl -u me:pass, --api-key value */
-const OPTION = new RegExp(String.raw`(?<!\S)(--?[\w-]{0,40}(?:${SECRET_NAME})[\w-]{0,40}\s+|(?:-u|--user)[\s=]+(?=\S+:))(\[REDACTED\]|"[^"]*"|'[^']*'|\S+)`, 'gi');
+const OPTION = new RegExp(String.raw`(?<!\S)(--?[\w-]{0,40}(?:${SECRET_NAME})[\w-]{0,40}\s+|(?:-u|--user)[\s=]{1,3}(?=\S+:))(\[REDACTED\]|"[^"]*"|'[^']*'|\S+)`, 'gi');
 const LOGIN = /\b(Bearer|Basic|Digest|Negotiate)(\s+)([\w.~+/-]{4,}=*)/gi;
-const URL_LOGIN = /(\b[a-z][a-z0-9+.-]{0,30}:\/\/)(?:[^\s/?#<>]*@|[^\s@/]*:(?!\d+(?:[/?#\s]|$))[^\s@]*@)/gi;
-const URL_REST = /((?:\b[a-z][a-z0-9+.-]{0,30}:\/\/|\bwww\.|(?<![^\s"'(=])\/)[^\s?#<>"']*)[?#][^\s<>]*/gi;
+const URL_LOGIN = /(\b[a-z][a-z0-9+.-]{0,30}:\/\/)(?:[^\s/?#<>]*@|[^\s@/]{0,200}:(?!\d+(?:[/?#\s]|$))[^\s@]{0,200}@)/gi;
 const QUERY = /(?<=[\w/)\]}])[?#&][\w.~[\]-]+=[^\s<>]*/g;
 
-/** "Basic setup" and "Bearer token" are words, "Basic dXNlcjpwYXNz" is a login. */
+/** A web address or an absolute path ends where its query or fragment starts. */
+function cutQuery(word) {
+  const end = word.search(/[?#]/);
+  return end > 0 && /:\/\/|(?:^|["'(=])(?:\/|www\.)/i.test(word.slice(0, end)) ? word.slice(0, end) : word;
+}
+
+/** "Basic setup" and "Bearer token" are words, "Basic dXNlcjpwYXNz" and "Bearer qmbjt" are logins. */
 function maskLogin(all, scheme, space, value) {
+  if (/^bearer$/i.test(scheme)) return /^(?:tokens?|auth\w*|headers?|schemes?|keys?|logins?)$/i.test(value) ? all : `${scheme}${space}${HIDDEN}`;
   if (/^[A-Z]?[a-z]{1,15}[.]?$/.test(value) && !(/^basic$/i.test(scheme) && /^[\x20-\x7e]*:[\x20-\x7e]*$/.test(Buffer.from(value, 'base64').toString('latin1')))) return all;
   return `${scheme}${space}${HIDDEN}`;
 }
@@ -115,12 +117,12 @@ function maskUnknownKey(word) {
 const maskKeys = (text) => text.replace(PEM, HIDDEN).replace(KNOWN_KEY, HIDDEN);
 
 /** Everything that may not be read in a text. `isId` keeps long IDs, which look like unknown keys. */
-function hide(text, isId) {
+function hide(text, isId, name) {
   let safe = text;
   if (safe.includes('//')) safe = safe.replace(URL_LOGIN, '$1');
-  if (/[?#&]/.test(safe)) safe = safe.replace(URL_REST, '$1').replace(QUERY, '');
+  if (/[?#&]/.test(safe)) safe = safe.replace(/[^\s<>]+/g, cutQuery).replace(QUERY, '');
   safe = maskKeys(safe).replace(LOGIN, maskLogin).replace(HEADER, `$1$2${HIDDEN}`).replace(NAMED, `$1${HIDDEN}`).replace(OPTION, `$1${HIDDEN}`);
-  safe = maskAddresses(maskWorkspacePath(safe));
+  safe = maskAddresses(maskWorkspacePath(safe), name);
   return isId ? safe : safe.replace(/[\w+=~-]{20,}/g, maskUnknownKey);
 }
 
@@ -149,74 +151,146 @@ export function maskPrivateText(value, { isId = false } = {}) {
   return safe;
 }
 
+/** The same for a name that becomes part of a stored ID. It must not depend on the known accounts. */
+export const maskStoredName = (text) => inEverySpelling(text, (part) => hide(part, true, initials));
+
 /* ------------------------------------------------------------- IDs that can be used again */
 
-const idShown = new Map(); // ID -> what is shown for it
-const idMeant = new Map(); // what is shown -> ID
+const LOOKS_MASKED = /\*|<user>|\[REDACTED\]|~\d+$/;
 
-/** An ID keeps its own label, so that two sessions never become one and a filter finds the right one. */
+/** p***n@mail.test, p***n~2@mail.test and so on: the first one that is still free. */
+function freeLabel(masked, taken) {
+  let label = masked;
+  for (let n = 2; taken.has(label); n += 1) label = masked.replace(/@(?=[^@]*$)|$/, `~${n}$&`);
+  return label;
+}
+
+let remembered = '';
+/**
+ * Give every stored account its label, in the order in which the accounts were stored. Only that
+ * decides, so the page, a phone, an export and the command line always agree, also after a restart.
+ */
+export function rememberAccounts(db) {
+  const ids = db.prepare('SELECT account_id FROM accounts ORDER BY rowid').all().map((row) => row.account_id);
+  const list = ids.join('\n');
+  if (list === remembered) return;
+  remembered = list;
+  known.clear();
+  accounts.label.clear();
+  accounts.id.clear();
+  for (const id of ids) {
+    const masked = maskStoredName(id);
+    // A name that already looks masked needs a label of its own too.
+    if (masked === id && !LOOKS_MASKED.test(id)) continue;
+    const label = freeLabel(masked, accounts.id);
+    accounts.label.set(id, label);
+    accounts.id.set(label, id);
+  }
+}
+
+const idShown = new Map(); // other IDs, such as sessions -> what is shown for them
+const idMeant = new Map(); // and back
+
+/** Two sessions never become one, and a filter finds the right one. */
 function maskId(id) {
-  if (idMeant.has(id)) return id;
-  let text = idShown.get(id);
-  if (text) return text;
-  const plain = maskPrivateText(id, { isId: true });
-  if (plain === id) return id;
-  text = plain;
-  for (let n = 2; idMeant.has(text); n += 1) text = `${plain}~${n}`;
-  idShown.set(id, text);
-  idMeant.set(text, id);
-  return text;
+  let label = idShown.get(id);
+  if (label !== undefined) return label;
+  const masked = maskPrivateText(id, { isId: true });
+  if (masked === id && !LOOKS_MASKED.test(id)) return id;
+  label = freeLabel(masked, idMeant);
+  idShown.set(id, label);
+  idMeant.set(label, id);
+  return label;
+}
+
+const ACCOUNT_FIELD = /^account(?:_?id)?$/i;
+/** Often a copy of the account ID, so it shows the same label. */
+const ACCOUNT_NAME = /^(?:account_email|email_or_label|display_name)$/;
+const ADDRESS = /(?<![^\s"<>()[\]{},;:|\\/@])[^\s"<>()[\]{},;:|\\/@]+@(?:\[[^\]\s]{1,60}\]|[\p{L}\p{N}_][\p{L}\p{N}._-]*)/gu;
+const labelsToNames = (text) => text.replace(ADDRESS, (label) => accounts.id.get(label) ?? label);
+
+/** The stored value behind a value that a masked viewer typed or clicked, for a filter called `name`. */
+export function resolveShown(value, name = '') {
+  if (typeof value !== 'string') return value;
+  if (ACCOUNT_FIELD.test(name)) return accounts.id.get(value) ?? value;
+  return idMeant.get(value) ?? labelsToNames(value);
+}
+
+function unclear(what) {
+  return Object.assign(new Error(`${what} is a masked name that does not say clearly what is meant. Turn masking off to change it.`), { statusCode: 409 });
 }
 
 /**
- * Labels are given in the order in which the accounts were first seen, so that they are the same
- * after a restart, on the command line and in an export.
+ * The stored account that an edit is for. `masked` says whether the caller sees labels, `sure` whether
+ * it said so itself. A wrong guess would change another person's account, so there is none.
  */
-export function rememberAccounts(db) {
-  for (const row of db.prepare('SELECT account_id FROM accounts ORDER BY created_at, account_id').all()) maskId(row.account_id);
+export function accountToEdit(db, shown, { masked, sure = false }) {
+  const stored = Boolean(db.prepare('SELECT 1 FROM accounts WHERE account_id = ?').get(shown));
+  if (masked) rememberAccounts(db);
+  const id = masked ? accounts.id.get(shown) : undefined;
+  if (id === undefined ? !stored && LOOKS_MASKED.test(shown) : id !== shown && stored && !sure) throw unclear(shown);
+  return id ?? shown;
 }
 
-const LABEL = /[^\s"<>()[\]{},;:|\\/@]*\*[^\s"<>()[\]{},;:|\\/@]*@(?:\[[^\]\s]{1,60}\]|[\p{L}\p{N}_][\p{L}\p{N}._-]*)/gu;
-
-/** Turn what a viewer was shown back into what is stored, in a text or in every text of a body. */
-export function resolveShown(value) {
-  if (typeof value === 'string') {
-    return idMeant.get(value) ?? (value.includes('*') ? value.replace(LABEL, (text) => meant.get(text) ?? text) : value);
+/** A form that comes back from a masked page: what was not changed keeps its stored value. */
+export function restoreShown(body, stored, cover, field = '') {
+  if (typeof body === 'string') {
+    if (typeof stored === 'string' && body === cover(stored, field)) return stored;
+    const text = labelsToNames(body);
+    if (/\*(?:~\d+)*@/.test(text) && !accounts.label.has(text)) throw unclear(body);
+    return text;
   }
-  if (Array.isArray(value)) return value.map(resolveShown);
-  if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, resolveShown(item)]));
-  return value;
+  if (Array.isArray(body)) return body.map((item, i) => restoreShown(item, stored?.[i], cover, field));
+  if (!body || typeof body !== 'object') return body;
+  const names = new Map(Object.keys(stored ?? {}).map((name) => [cover(name), name]));
+  return Object.fromEntries(Object.entries(body).map(([key, item]) => {
+    const name = names.get(key) ?? key;
+    return [name, restoreShown(item, stored?.[name], cover, name)];
+  }));
 }
 
 /* ------------------------------------------------------------- Whole answers */
 
 const ID_FIELD = /(?:^|[-_])(?:ids?|key|hash|fingerprint)$|I[dD]s?$|^(?:session|account|parent|root|self)$|model|^(?:answered|asked|request_ids)$/;
 const PRIVATE_FIELD = new RegExp(SECRET_NAME, 'i');
-/** `input_token_count: 5` is a number we want, `access_token: "..."` and `password: 1234` are not. */
-const isSecret = (field, value) => value !== null && typeof value !== 'boolean' && PRIVATE_FIELD.test(field) && !(typeof value === 'number' && /token/i.test(field));
+/** `input_token_count: 5` is a number we want, `one_time_token: 1234` and `password: 1234` are not. */
+const COUNTER = /(?:in|out)put|prompt|completion|cache|reason|think|candidate|total|max|min|avg|per|first|context|token_?(?:count|limit|rate|budget|usage|cost)/i;
+const isCounter = (field) => /token/i.test(field) && COUNTER.test(field) && !/access|auth|refresh|session|secret|bearer|api|one.?time/i.test(field);
+const isSecret = (field, value) => value !== null && typeof value !== 'boolean' && PRIVATE_FIELD.test(field) && !(typeof value === 'number' && isCounter(field));
+/** What a tool or a provider sent along. Its field names are not ours and can be private too. */
+const FOREIGN = /^(?:meta|headers|attribution|raw|extra)$|_json$/;
+/** Remembers in a masked copy which values are labels already. A label can look like another stored ID. */
+const LABELS = Symbol('labels');
 
 function maskJson(text) {
   try {
-    return JSON.stringify(maskPrivate(JSON.parse(text)));
+    return JSON.stringify(maskPrivate(JSON.parse(text), '', true));
   } catch {
     return maskPrivateText(text);
   }
 }
 
 /** A copy of an answer in which every text is masked and secrets are gone, whatever type they have. */
-export function maskPrivate(value, field = '') {
+export function maskPrivate(value, field = '', foreign = false) {
   if (typeof value === 'string') {
     if (field.endsWith('_json')) return maskJson(value);
+    if (ACCOUNT_FIELD.test(field) || ACCOUNT_NAME.test(field)) return accounts.label.get(value) ?? maskPrivateText(value, { isId: ACCOUNT_FIELD.test(field) });
     return ID_FIELD.test(field) ? maskId(value) : maskPrivateText(value);
   }
   if (!value || typeof value !== 'object' || value instanceof Date) return value;
-  if (Array.isArray(value)) return value.map((item) => maskPrivate(item, field));
+  if (Array.isArray(value)) return value.map((item) => maskPrivate(item, field, foreign));
   const named = typeof value.name === 'string' && 'value' in value && PRIVATE_FIELD.test(value.name); // { name: 'Cookie', value: … }
   const out = {};
+  const labels = new Map();
   for (const [key, item] of Object.entries(value)) {
     if (isSecret(key, item) || (named && key === 'value')) continue;
-    Object.defineProperty(out, /^\w+$/.test(key) ? key : maskPrivateText(key), { value: maskPrivate(item, key), enumerable: true, configurable: true, writable: true });
+    const isLabel = value[LABELS]?.get(key) === item;
+    const masked = isLabel ? item : maskPrivate(item, key, foreign || FOREIGN.test(key));
+    if (isLabel || (typeof item === 'string' && masked !== item && (ID_FIELD.test(key) || ACCOUNT_NAME.test(key)))) labels.set(key, masked);
+    const name = foreign || !/^\w+$/.test(key) ? maskPrivateText(key) : maskKeys(key);
+    Object.defineProperty(out, name, { value: masked, enumerable: true, configurable: true, writable: true });
   }
+  if (labels.size) out[LABELS] = labels;
   return out;
 }
 
@@ -238,7 +312,7 @@ const texts = (names) => Object.fromEntries(names.split(' ').map((name) => [name
 /** Copy only what the list names, and only in the type that it names. */
 function pick(value, list) {
   if (list === NUMBER) return typeof value === 'number' || typeof value === 'boolean' ? value : null;
-  if (list === TEXT) return typeof value === 'string' ? value.slice(0, 600) : pick(value, NUMBER);
+  if (list === TEXT) return typeof value === 'string' ? value : pick(value, NUMBER);
   if (Array.isArray(list)) return Array.isArray(value) ? value.slice(0, 400).map((item) => pick(item, list[0])) : null;
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
   return Object.fromEntries(Object.entries(list).filter(([name]) => value[name] !== undefined).map(([name, inner]) => [name, pick(value[name], inner)]));
@@ -274,6 +348,13 @@ const CAPTURE = {
   ...STREAM, headers: HEADERS, analysis: ANALYSIS,
 };
 
+/** Shorten only what is masked already. Half an address no longer looks like one. */
+function shorten(value) {
+  if (typeof value === 'string') return value.slice(0, 600);
+  if (Array.isArray(value)) return value.map(shorten);
+  return value && typeof value === 'object' ? { ...value, ...Object.fromEntries(Object.entries(value).map(([name, item]) => [name, shorten(item)])) } : value;
+}
+
 /** Host and plain path words. A path can hold an account or a key. */
 function plainUrl(url) {
   const [, host, rest] = /^([a-z][a-z0-9+.-]*:\/\/[^/?#]*)([^?#]*)/i.exec(maskPrivateText(url)) ?? [];
@@ -287,7 +368,7 @@ export function captureForDisplay(capture) {
   for (const frame of frames.filter(Boolean)) frame.preview = ''; // the page expects a text
   if (card.base_url) card.base_url = plainUrl(card.base_url);
   if (card.analysis?.parsed?.output_text) card.analysis.parsed.output_text = '[redacted]';
-  return maskPrivate(card);
+  return shorten(maskPrivate(card));
 }
 
 /** Every name under which a text, a list or an object may reach a paired phone. Numbers always may. */
@@ -321,4 +402,4 @@ function onlyListed(value) {
 }
 
 /** An answer for a paired phone: only listed fields, and those masked. */
-export const forPairedViewer = (value) => maskPrivate(onlyListed(value));
+export const forPairedViewer = (value) => onlyListed(maskPrivate(value));

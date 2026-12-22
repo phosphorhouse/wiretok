@@ -270,6 +270,12 @@ export function maskWorkspacePath(value) {
     .replace(/(?<![\w~])~[a-z_][\w.-]*(?=[\\/])/gi, '~<user>');
 }
 
+/** Is masking on? Whatever is not clearly "off" keeps it on. Nothing at all means `fallback`. */
+export function readMaskFlag(value, fallback = true) {
+  if (value === undefined || value === null || value === '') return fallback;
+  return !['0', 'false', 'off', 'no'].includes(String(value).trim().toLowerCase());
+}
+
 /** Reject dangerous prototype-pollution property keys on untrusted JSON merges. */
 export function isSafeObjectKey(key) {
   return key !== '__proto__' && key !== 'constructor' && key !== 'prototype';
