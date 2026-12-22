@@ -1298,6 +1298,11 @@ function queryLatestQuotaSnapshots(db, limit = 100) {
     .all(safeLimit);
 }
 
+function pricingStatus(listCost, billed) {
+  if (listCost !== null) return 'priced';
+  return billed !== null ? 'reported' : 'unknown';
+}
+
 /**
  * Atomic batch insert of normalized telemetry request events.
  * Automatically computes per-request costs, upserts accounts, and updates session context watermarks.
@@ -1399,6 +1404,7 @@ export function insertRequestBatch(db, events = []) {
       tool_surcharge_usd,
       api_list_cost_usd,
       billed_cost_usd,
+      explicit_billed_cost_usd,
       provider_cost_usd,
       reported_cost_usd,
       cache_savings_usd,
@@ -1423,14 +1429,15 @@ export function insertRequestBatch(db, events = []) {
       ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
       ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
       ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-      ?, ?, ?, ?
+      ?, ?, ?, ?, ?
     )
   `);
 
   const selectExistingReqStmt = db.prepare(`
     SELECT id, session_id, merged_into_id, is_probe,
            input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
-           reasoning_tokens, api_list_cost_usd, billed_cost_usd, cache_savings_usd
+           reasoning_tokens, api_list_cost_usd, billed_cost_usd, cache_savings_usd,
+           plan_type, explicit_billed_cost_usd, provider_cost_usd
     FROM requests
     WHERE dedup_key = ?
     LIMIT 1
@@ -1451,6 +1458,8 @@ export function insertRequestBatch(db, events = []) {
         token_cost_usd = ?,
         api_list_cost_usd = ?,
         billed_cost_usd = ?,
+        explicit_billed_cost_usd = ?,
+        provider_cost_usd = ?,
         cache_savings_usd = ?,
         ttft_ms = COALESCE(?, ttft_ms),
         ttfr_ms = COALESCE(?, ttfr_ms),
@@ -1671,8 +1680,7 @@ export function insertRequestBatch(db, events = []) {
         accountRow
       );
 
-      const pricingStatus = cost.api_list_cost_usd !== null ? 'priced'
-        : cost.billed_cost_usd !== null ? 'reported' : 'unknown';
+      const explicitBill = ev.billed_cost_usd == null ? null : cost.billed_cost_usd;
       const latencyMs =
         ev.latency_ms != null
           ? toNullableNum(ev.latency_ms)
@@ -1809,12 +1817,13 @@ export function insertRequestBatch(db, events = []) {
         addedWaitMs,
         reasoningDurationMs,
         toolDurationMs,
-        pricingStatus,
+        pricingStatus(cost.api_list_cost_usd, cost.billed_cost_usd),
         cost.token_cost_usd ?? 0,
         cost.request_fee_usd,
         cost.tool_surcharge_usd,
         cost.api_list_cost_usd ?? 0,
         cost.billed_cost_usd ?? 0,
+        explicitBill,
         cost.provider_cost_usd,
         ev.reported_cost_usd != null ? Number(ev.reported_cost_usd) : null,
         cost.cache_savings_usd,
@@ -1891,6 +1900,10 @@ export function insertRequestBatch(db, events = []) {
             Number(existing.reasoning_tokens || 0)
           : 0;
         if (existing && eventTotalTokens > existingTotal) {
+          // A final streaming usage event may omit the earlier charge.
+          const bill = explicitBill ?? existing.explicit_billed_cost_usd;
+          const providerCost = cost.provider_cost_usd ?? existing.provider_cost_usd;
+          const billed = existing.plan_type === 'api' ? bill ?? providerCost ?? cost.api_list_cost_usd : 0;
           const updRes = updateFinalizedUsageStmt.run(
             cost.input_tokens,
             cost.uncached_input_tokens,
@@ -1901,10 +1914,12 @@ export function insertRequestBatch(db, events = []) {
             instructionsTokens,
             cost.context_tokens,
             cost.context_utilization,
-            pricingStatus,
+            pricingStatus(cost.api_list_cost_usd, billed),
             cost.token_cost_usd ?? 0,
             cost.api_list_cost_usd ?? 0,
-            cost.billed_cost_usd ?? 0,
+            billed ?? 0,
+            bill,
+            providerCost,
             cost.cache_savings_usd,
             ttftMs,
             ttfrMs,
@@ -1934,7 +1949,7 @@ export function insertRequestBatch(db, events = []) {
                 cost.cache_write_tokens - Number(existing.cache_write_tokens || 0),
                 cost.reasoning_tokens - Number(existing.reasoning_tokens || 0),
                 (cost.api_list_cost_usd ?? 0) - Number(existing.api_list_cost_usd || 0),
-                (cost.billed_cost_usd ?? 0) - Number(existing.billed_cost_usd || 0),
+                (billed ?? 0) - Number(existing.billed_cost_usd || 0),
                 cost.cache_savings_usd - Number(existing.cache_savings_usd || 0),
                 cost.context_tokens,
                 cost.context_tokens,
@@ -2854,9 +2869,11 @@ export function updateAccount(db, accountId, patch = {}) {
           UPDATE requests
           SET plan_type = 'api',
               pricing_status = CASE
-                WHEN pricing_status = 'reported' AND COALESCE(provider_cost_usd, -1) < 0 THEN 'unknown'
+                WHEN pricing_status = 'reported' AND explicit_billed_cost_usd IS NULL
+                  AND COALESCE(provider_cost_usd, -1) < 0 THEN 'unknown'
                 ELSE pricing_status END,
               billed_cost_usd = CASE
+                WHEN explicit_billed_cost_usd IS NOT NULL THEN explicit_billed_cost_usd
                 WHEN provider_cost_usd IS NOT NULL AND provider_cost_usd >= 0 THEN provider_cost_usd
                 ELSE api_list_cost_usd
               END

@@ -5,7 +5,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { execFileSync } from 'node:child_process';
 import { runSyncAll } from '../src/collectors/index.mjs';
 import assert from 'node:assert/strict';
-import { openDatabase, closeDatabase, insertRequestBatch, getOverview, listSessions, listRequests, updateSettings, computeRequestCost, listAccounts, listModels, updateAccount, updateModel, runDedup, backfillTiming, runV04Migrations } from '../src/db/index.mjs';
+import { openDatabase, closeDatabase, insertRequestBatch, getOverview, listSessions, listRequests, updateSettings, computeRequestCost, listAccounts, listModels, updateAccount, updateModel, runDedup, backfillTiming, runV03Migrations, runV04Migrations } from '../src/db/index.mjs';
 import { normalizeIngestEvent } from '../src/server/ingest.mjs';
 import { resolveModel, knownModelSet } from '../src/collectors/util.mjs';
 import { syncLiveModels } from '../src/pricing/sync-models.mjs';
@@ -267,5 +267,53 @@ export async function runUsageSuite(check) {
     assert.equal(row.context_tokens, 200000);
     assert.equal(row.context_pct, null);
     assert.equal(listSessions(db).items[0].utilization_pct, null);
+  });
+
+  await withDb('Explicit API bills survive a round trip through an included plan', (db) => {
+    const event = { ...base, account_id: 'amount', plan_type: 'api' };
+    insertRequestBatch(db, [normalizeIngestEvent({ ...event, billed_cost_usd: 0.7 }),
+      { ...event, dedup_key: 'free', billed_cost_usd: 0 },
+      { ...event, dedup_key: 'unlisted', model_id: 'next-model', billed_cost_usd: 0.2, provider_cost_usd: 0.4 }]);
+    updateAccount(db, 'amount', { plan_type: 'subscription' });
+    assert.equal(getOverview(db).kpis.billed_cost_usd, 0);
+    updateAccount(db, 'amount', { plan_type: 'api' });
+    const rows = listRequests(db).items;
+    assert.equal(rows.find(r => r.dedup_key === 'one').billed_cost_usd, 0.7);
+    assert.equal(rows.find(r => r.dedup_key === 'free').billed_cost_usd, 0);
+    assert.equal(rows.find(r => r.dedup_key === 'unlisted').billed_cost_usd, 0.2);
+    assert.equal(getOverview(db).kpis.unbilled_requests, 0);
+    assert.equal(listSessions(db).items[0].total_billed_cost_usd, 0.9);
+  });
+
+  await withDb('Final usage and plan changes retain an unlisted explicit zero bill', (db) => {
+    const event = { ...base, account_id: 'stream', plan_type: 'api', model_id: 'new-model' };
+    insertRequestBatch(db, [{ ...event, billed_cost_usd: 0 }]);
+    insertRequestBatch(db, [{ ...event, output_tokens: 400 }]);
+    assert.equal(listRequests(db).items[0].billed_cost_usd, 0);
+    updateAccount(db, 'stream', { plan_type: 'free' });
+    updateAccount(db, 'stream', { plan_type: 'api' });
+    assert.equal(getOverview(db).kpis.unbilled_requests, 0);
+    assert.equal(listRequests(db).items[0].billed_cost_usd, 0);
+  });
+
+  await withDb('Upgrade preserves existing API bills different from provider or list rates', (db) => {
+    insertRequestBatch(db, [{ ...base, account_id: 'legacy', billed_cost_usd: 0.7, provider_cost_usd: 0.5 }]);
+    db.exec(`ALTER TABLE requests DROP COLUMN explicit_billed_cost_usd`);
+    runV03Migrations(db);
+    runV03Migrations(db);
+    updateAccount(db, 'legacy', { plan_type: 'subscription' });
+    updateAccount(db, 'legacy', { plan_type: 'api' });
+    assert.equal(listRequests(db).items[0].billed_cost_usd, 0.7);
+  });
+
+  await withDb('Merged explicit bills take precedence over estimates and survive plan changes', (db) => {
+    const event = { ...base, account_id: 'merged', plan_type: 'api', response_id: 'resp_quoted' };
+    insertRequestBatch(db, [event, { ...event, source_tool: 'omniroute', session_id: 'proxy',
+      dedup_key: 'proxy', provider_cost_usd: 0.5, billed_cost_usd: 0.3 }]);
+    runDedup(db, { dryRun: false, skipBackup: true });
+    assert.equal(getOverview(db).kpis.billed_cost_usd, 0.3);
+    updateAccount(db, 'merged', { plan_type: 'subscription' });
+    updateAccount(db, 'merged', { plan_type: 'api' });
+    assert.equal(getOverview(db).kpis.billed_cost_usd, 0.3);
   });
 }

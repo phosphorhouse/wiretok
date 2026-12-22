@@ -469,6 +469,7 @@ export function collectOmniroute(db, opts = {}) {
         latency_ms,
         is_probe,
         provider_cost_usd: numOrNull(base.provider_cost_usd ?? base.cost),
+        billed_cost_usd: numOrNull(base.billed_cost_usd),
         reported_cost_usd: numOrNull(base.billed_cost_usd),
         combo_name: cl.combo_name || null,
         service_tier: base.service_tier || null,

@@ -364,7 +364,8 @@ function applyCostUpdates(db, updates) {
   if (!cols.has('provider_cost_usd') || !cols.has('billed_cost_usd')) return { count: 0, ok: true };
 
   const selectStmt = db.prepare(
-    `SELECT id, session_id, plan_type, pricing_status, provider_cost_usd, billed_cost_usd, service_tier, is_probe, merged_into_id
+    `SELECT id, session_id, plan_type, pricing_status, provider_cost_usd, billed_cost_usd,
+            explicit_billed_cost_usd, service_tier, is_probe, merged_into_id
      FROM requests WHERE id IN (SELECT id FROM requests WHERE dedup_key = :key
        UNION SELECT merged_into_id FROM requests WHERE dedup_key = :key)`,
   );
@@ -372,6 +373,7 @@ function applyCostUpdates(db, updates) {
     `UPDATE requests
         SET provider_cost_usd = ?,
             billed_cost_usd = ?,
+            explicit_billed_cost_usd = ?,
             service_tier = ?,
             pricing_status = ?
       WHERE id = ?`,
@@ -387,15 +389,16 @@ function applyCostUpdates(db, updates) {
       if (!u?.dedup_key) continue;
       // A late usage row can arrive after its proxy hop has already been merged.
       for (const row of selectStmt.all({ key: String(u.dedup_key) })) {
-        const provider = row.provider_cost_usd || (u.provider_cost_usd ?? row.provider_cost_usd);
-        const charge = u.billed_cost_usd ?? u.provider_cost_usd;
-        const billed = row.plan_type === 'api' && !row.provider_cost_usd && charge != null
-          ? charge : row.billed_cost_usd;
+        const provider = row.provider_cost_usd ?? u.provider_cost_usd ?? null;
+        const bill = row.explicit_billed_cost_usd ?? u.billed_cost_usd ?? null;
+        const charge = bill ?? provider;
+        const billed = row.plan_type === 'api' ? charge ?? row.billed_cost_usd : row.billed_cost_usd;
         const status = row.pricing_status === 'unknown' && charge != null ? 'reported' : row.pricing_status;
         const tier = row.service_tier || u.service_tier || null;
-        if (provider === row.provider_cost_usd && billed === row.billed_cost_usd &&
+        if (provider === row.provider_cost_usd && bill === row.explicit_billed_cost_usd &&
+            billed === row.billed_cost_usd &&
             tier === row.service_tier && status === row.pricing_status) continue;
-        updateReqStmt.run(provider, billed, tier, status, row.id);
+        updateReqStmt.run(provider, billed, bill, tier, status, row.id);
         updated++;
         const delta = Math.round((billed - row.billed_cost_usd) * 1e8) / 1e8;
         if (row.session_id && !row.is_probe && row.merged_into_id == null && delta !== 0) {

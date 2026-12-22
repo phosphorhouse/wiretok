@@ -362,7 +362,7 @@ export function findSillyTavernDupes(db) {
   const rows = db
     .prepare(
       `SELECT id, created_at, source_tool, model_id, output_tokens, latency_ms,
-              ttft_ms, billed_cost_usd, provider_cost_usd, reported_cost_usd, combo_name
+              ttft_ms, billed_cost_usd, explicit_billed_cost_usd, provider_cost_usd, reported_cost_usd, combo_name
        FROM requests
        WHERE source_tool = 'sillytavern'
          AND merged_into_id IS NULL
@@ -424,7 +424,7 @@ export function analyzeDuplicatesAndAnomalies(db, opts = {}) {
          id, dedup_key, dedup_sig, response_id, created_at, source_tool, account_id, account_email, session_id,
          model_id, model_raw, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
          reasoning_tokens, ttft_ms, tpot_ms, latency_ms, tok_per_sec,
-         billed_cost_usd, provider_cost_usd, reported_cost_usd, combo_name, is_probe, endpoint
+         billed_cost_usd, explicit_billed_cost_usd, provider_cost_usd, reported_cost_usd, combo_name, is_probe, endpoint
        FROM requests
        WHERE merged_into_id IS NULL
        ORDER BY id ASC
@@ -863,19 +863,22 @@ function prepareMergeEnrichment(db) {
     ttft_ms = COALESCE(ttft_ms, :ttft),
     pricing_status = CASE WHEN pricing_status = 'unknown' AND :charge IS NOT NULL
       THEN 'reported' ELSE pricing_status END,
-    billed_cost_usd = CASE WHEN plan_type = 'api' AND billed_cost_usd = 0
-      THEN COALESCE(:charge, billed_cost_usd) ELSE billed_cost_usd END,
-    provider_cost_usd = COALESCE(NULLIF(provider_cost_usd, 0), :provider, provider_cost_usd),
-    reported_cost_usd = COALESCE(NULLIF(reported_cost_usd, 0), :reported, reported_cost_usd),
+    billed_cost_usd = CASE WHEN plan_type = 'api'
+      THEN COALESCE(explicit_billed_cost_usd, :bill, provider_cost_usd, :charge, billed_cost_usd)
+      ELSE billed_cost_usd END,
+    explicit_billed_cost_usd = COALESCE(explicit_billed_cost_usd, :bill),
+    provider_cost_usd = COALESCE(provider_cost_usd, :provider),
+    reported_cost_usd = COALESCE(reported_cost_usd, :reported),
     combo_name = CASE WHEN combo_name = '' THEN :combo ELSE combo_name END
     WHERE id = :id`);
   return (winner, hop) => {
     const provider = hop.provider_cost_usd ?? null;
     const reported = hop.reported_cost_usd ?? null;
-    const charge = hop.billed_cost_usd > 0 ? hop.billed_cost_usd : provider ?? reported;
+    const bill = hop.explicit_billed_cost_usd ?? null;
+    const charge = bill ?? provider ?? reported;
     const ttft = hop.ttft_ms != null && !isWildTtft(hop.ttft_ms, winner.latency_ms) ? hop.ttft_ms : null;
     if (ttft !== null || charge !== null || hop.combo_name) {
-      stmt.run({ id: winner.id, ttft, charge, provider, reported, combo: hop.combo_name || '' });
+      stmt.run({ id: winner.id, ttft, charge, bill, provider, reported, combo: hop.combo_name || '' });
     }
   };
 }
@@ -1240,7 +1243,7 @@ function findResponseIdCrossLinks(db, extraResponseIdById = null) {
     ? db
         .prepare(
           `SELECT id, source_tool, response_id, created_at, ttft_ms, latency_ms,
-                  billed_cost_usd, provider_cost_usd, reported_cost_usd, combo_name
+                  billed_cost_usd, explicit_billed_cost_usd, provider_cost_usd, reported_cost_usd, combo_name
            FROM requests
            WHERE merged_into_id IS NULL
            ORDER BY id ASC
@@ -1250,7 +1253,7 @@ function findResponseIdCrossLinks(db, extraResponseIdById = null) {
     : db
         .prepare(
           `SELECT id, source_tool, response_id, created_at, ttft_ms, latency_ms,
-                  billed_cost_usd, provider_cost_usd, reported_cost_usd, combo_name
+                  billed_cost_usd, explicit_billed_cost_usd, provider_cost_usd, reported_cost_usd, combo_name
            FROM requests
            WHERE merged_into_id IS NULL
              AND response_id IS NOT NULL

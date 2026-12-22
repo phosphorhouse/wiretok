@@ -273,6 +273,17 @@ export function runV03Migrations(db, now = new Date().toISOString(), opts = {}) 
   if (!reqCols.has('pricing_status')) {
     db.exec("ALTER TABLE requests ADD COLUMN pricing_status TEXT NOT NULL DEFAULT 'legacy'");
   }
+  if (!reqCols.has('explicit_billed_cost_usd')) {
+    // Preserve API bills that cannot be reconstructed from the provider or list price.
+    db.exec(`SAVEPOINT migrate_api_bills;
+      ALTER TABLE requests ADD COLUMN explicit_billed_cost_usd REAL;
+      UPDATE requests SET explicit_billed_cost_usd = billed_cost_usd
+      WHERE plan_type = 'api' AND pricing_status != 'unknown' AND (
+        billed_cost_usd != COALESCE(provider_cost_usd, api_list_cost_usd)
+        OR (pricing_status = 'reported' AND provider_cost_usd IS NULL)
+      );
+      RELEASE migrate_api_bills`);
+  }
   if (!reqCols.has('merged_into_id')) {
     db.exec('ALTER TABLE requests ADD COLUMN merged_into_id INTEGER');
   }
