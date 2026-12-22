@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { normalizeModelId } from '../src/contracts.mjs';
 import {
-  closeDatabase, exportData, insertRequestBatch, listRequests, openDatabase, saveForensicCapture, updateModel, updateSettings, upsertAccountIntel, upsertQuotaSnapshots,
+  closeDatabase, exportData, insertRequestBatch, listRequests, openDatabase, saveForensicCapture, updateAccount, updateModel, updateSettings, upsertAccountIntel, upsertQuotaSnapshots,
 } from '../src/db/index.mjs';
 import { getForensicCaptureById, listForensicCaptures } from '../src/db/queries.mjs';
 import { maskPrivate, maskPrivateText } from '../src/server/privacy.mjs';
@@ -381,6 +381,76 @@ export async function runMaskingSuite(check) {
     assert.deepEqual(snapshot(), expected, 'opening it again changes nothing');
   });
 
+  await check('What is saved without a change stays as it was, and null means empty', async () => {
+    const people = ['person@form.test', 'p***n@form.test'];
+    const file = await store('forms', (db) => {
+      for (const person of people) {
+        insertRequestBatch(db, requests(1, { account_id: person }));
+        updateAccount(db, person, { plan_type: 'subscription', monthly_fee_usd: 20, daily_budget_usd: 15, monthly_budget_usd: 120, display_name: 'imaginary+work@form.test', group_name: 'Team' });
+      }
+      updateSettings(db, { custom_paths: { codex: winHome('FormOwner', 'codex') }, compact_targets: { 'codex:gpt-*': 5000 }, context_window_overrides: { 'ft:alpha@org.test': 4096, ordinary: 8192 }, alerts: { daily_budget_usd: 4 } });
+    });
+    await withPhone(file, async (read, { db, ports }) => {
+      const url = `http://127.0.0.1:${ports[0]}`;
+      const send = (route, body) => ask(`${url}/api/${route}`, { method: 'PATCH', headers: { origin: url }, body });
+      const accounts = () => db.prepare('SELECT * FROM accounts ORDER BY account_id LIMIT 100').all().map((row) => ({ ...row, updated_at: '' }));
+      const settings = () => Object.fromEntries(db.prepare("SELECT key, value FROM meta WHERE key != 'fx_updated_at' AND key NOT LIKE 'usage_index%'").all().map((row) => [row.key, row.value]));
+      const before = accounts();
+      const saved = settings();
+      for (const mask of [0, 1]) {
+        for (const card of parse(await read('local', `accounts/compare?privacyMask=${mask}`)).accounts) {
+          const { plan_type, display_name, monthly_fee_usd, daily_budget_usd, monthly_budget_usd } = card;
+          for (const body of [{ plan_type, display_name, monthly_fee_usd, daily_budget_usd, monthly_budget_usd }, { plan_type }]) {
+            assert.equal((await send(`accounts/${encodeURIComponent(card.account_id)}?privacyMask=${mask}`, body)).status, 200);
+          }
+        }
+        assert.deepEqual(accounts(), before, `accounts ${mask}`);
+        assert.equal((await send(`settings?privacyMask=${mask}`, parse(await read('local', `settings?privacyMask=${mask}`)))).status, 200);
+        assert.deepEqual(settings(), saved, `settings ${mask}`);
+      }
+      const both = { 'ft:alpha@org.test': 4096, 'ft:annie@org.test': 16384, ordinary: 8192 };
+      await send('settings?privacyMask=0', { context_window_overrides: both });
+      const shown = parse(await read('local', 'settings')).context_window_overrides;
+      assert.equal((await send('settings', { context_window_overrides: { ...shown, ordinary: 1 }, poll_interval_ms: 9000 })).status, 409);
+      const now = parse(await read('local', 'settings?privacyMask=0'));
+      assert.deepEqual([now.context_window_overrides, now.poll_interval_ms], [both, 6000]);
+      // The answer to "masking off" is the first open one. A page keeps it for its next save.
+      const opened = parse(await (await send('settings', { privacy_mask: false })).text());
+      assert.deepEqual(opened.context_window_overrides, both);
+      updateAccount(db, people[0], { display_name: null, daily_budget_usd: null, monthly_fee_usd: null, email_or_label: 'mail' });
+      const emptied = accounts().find((row) => row.account_id === people[0]);
+      assert.deepEqual([emptied.display_name, emptied.daily_budget_usd, emptied.monthly_fee_usd, emptied.monthly_budget_usd, emptied.group_name, emptied.email_or_label], ['', 0, 0, 120, 'Team', 'mail']);
+    });
+  });
+
+  await check('A stream follows its own switch', async () => {
+    const id = '/home/StreamSwitch/agent';
+    for (const stored of [true, false]) {
+      const file = await store(`stream-switch-${stored}`, () => {});
+      await withPhone(file, async (read, { db, ports }) => {
+        updateSettings(db, { privacy_mask: stored });
+        const url = `http://127.0.0.1:${ports[0]}`;
+        const readers = [];
+        try {
+          for (const query of ['?privacyMask=1', '?privacyMask=0', '']) {
+            const res = await ask(`${url}/api/stream${query}`);
+            readers.push(res.body.pipeThrough(new TextDecoderStream()).getReader());
+          }
+          await ask(`${url}/api/accounts/${encodeURIComponent(id)}`, { method: 'PATCH', headers: { origin: url }, body: { plan_type: 'api' } });
+          const seen = [];
+          for (const reader of readers) {
+            let text = '';
+            while (!text.includes('account_updated')) text += (await reader.read()).value;
+            seen.push([/"privacyMask":(\w+)/.exec(text)[1], text.includes('StreamSwitch')]);
+          }
+          assert.deepEqual(seen, [['true', false], ['false', true], [String(stored), !stored]]);
+        } finally {
+          await Promise.all(readers.map((reader) => reader.cancel()));
+        }
+      });
+    }
+  });
+
   await check('The live stream and the plain inspection follow the same rule', async () => {
     const file = await store('stream', () => {});
     await withPhone(file, async (read, { ports }) => {
@@ -468,4 +538,58 @@ export async function runMaskingSuite(check) {
       assert.equal(exportData(db, { privacyMask: false }).includes('PLANT-endpoint'), true, 'open exports stay open');
     });
   });
+}
+
+/** The account form of the page: it belongs to the account it was opened for, and sends only what was changed. */
+export async function exerciseAccountForm(browser) {
+  const srv = await startServer({ port: 0, dbPath: path.join(sandbox, 'form-browser.sqlite'), enableSyncLoop: false, quiet: true });
+  const context = await browser.newContext({ viewport: { width: 1300, height: 900 }, reducedMotion: 'reduce', serviceWorkers: 'block' });
+  context.setDefaultTimeout(8000);
+  try {
+    const [first, second] = ['person@form.test', 'p***n@form.test'];
+    for (const account of [first, second]) {
+      insertRequestBatch(srv.db, [{ dedup_key: account, created_at: new Date().toISOString(), source_tool: 'omniroute', account_id: account, session_id: account, model_id: 'gpt-6-astra', input_tokens: 10, output_tokens: 5 }]);
+    }
+    updateAccount(srv.db, first, { plan_type: 'subscription', monthly_fee_usd: 20, daily_budget_usd: 15, monthly_budget_usd: 120, display_name: 'other+name@form.test' });
+    const stored = () => Object.fromEntries(srv.db.prepare('SELECT * FROM accounts LIMIT 100').all().map((row) => [row.account_id, { ...row, updated_at: '' }]));
+    const before = stored();
+    const base = `http://127.0.0.1:${srv.ports[0]}/#`;
+    const page = await context.newPage();
+    await page.goto(`${base}/accounts`);
+    const open = async (label) => {
+      await page.locator(`[data-account="${label}"] .acct-head button`).first().click();
+      return page.getByRole('dialog');
+    };
+    const save = async (dialog) => {
+      await dialog.locator('.btn-primary').click();
+      await dialog.waitFor({ state: 'hidden' });
+    };
+    const other = await context.newPage();
+    await other.goto(`${base}/overview`);
+    const privacy = async (on) => {
+      await other.locator('#btn-privacy').click();
+      await page.locator(`#btn-privacy[aria-pressed="${on}"]`).waitFor();
+    };
+    const label = 'p***n@form.test'; // of the first account while masking is on, and the real name of the second
+    let dialog = await open(label);
+    assert.deepEqual(await dialog.locator('input').evaluateAll((inputs) => inputs.map((input) => input.value).slice(-3)), ['20', '15', '120']);
+    await save(dialog);
+    assert.deepEqual(stored(), before, 'saved without a change');
+    dialog = await open(label);
+    await dialog.locator('input[type=text]').fill('Renamed');
+    await privacy(false);
+    await save(dialog);
+    assert.deepEqual(stored(), { ...before, [first]: { ...before[first], display_name: 'Renamed' } }, 'a switch in another tab does not change the account');
+    await page.locator(`[data-account="${first}"]`).waitFor();
+    dialog = await open(first);
+    await save(dialog);
+    dialog = await open(first);
+    await dialog.locator('input[type=text]').fill('');
+    await dialog.locator('input[type=number]').nth(1).fill('');
+    await save(dialog);
+    assert.deepEqual(stored(), { ...before, [first]: { ...before[first], display_name: '', daily_budget_usd: 0 } });
+  } finally {
+    await context.close();
+    await srv.close();
+  }
 }

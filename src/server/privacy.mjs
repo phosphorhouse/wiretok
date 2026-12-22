@@ -242,7 +242,10 @@ export function restoreShown(body, stored, cover, field = '') {
   }
   if (Array.isArray(body)) return body.map((item, i) => restoreShown(item, stored?.[i], cover, field));
   if (!body || typeof body !== 'object') return body;
-  const names = new Map(Object.keys(stored ?? {}).map((name) => [cover(name), name]));
+  const known = Object.keys(stored ?? {});
+  const names = new Map(known.map((name) => [cover(name), name]));
+  // Two names behind one mask came back as one. Saving that would lose the other.
+  if (names.size < known.length) throw unclear(`A name in ${field}`);
   return Object.fromEntries(Object.entries(body).map(([key, item]) => {
     const name = names.get(key) ?? key;
     return [name, restoreShown(item, stored?.[name], cover, name)];

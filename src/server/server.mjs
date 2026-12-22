@@ -437,11 +437,11 @@ export async function startServer(opts = {}) {
   let syncScheduler = null;
   const sseHub = createSseHub(SSE_HEARTBEAT_MS, SSE_MAX_CLIENTS, {
     transformForLan: transformSseForLan,
-    coverFor: (eventName, isLan) => {
-      const { privacyMask } = dbApi.getSettings(db);
-      if (isLan || privacyMask) rememberAccounts(db);
+    coverFor: (eventName, { isLan, masked = dbApi.getSettings(db).privacyMask }) => {
+      if (!isLan && !masked) return (payload) => payload;
+      rememberAccounts(db);
       if (isLan) return forPairedViewer;
-      return privacyMask && eventName !== 'settings' ? maskPrivate : maskSettings;
+      return eventName === 'settings' ? maskSettings : maskPrivate;
     },
     onClientChange: () => {
       syncScheduler?.notifyClientsChanged();
@@ -1014,11 +1014,11 @@ export async function startServer(opts = {}) {
             version: VERSION,
             milestoneAt: settings.milestoneAt,
             fxUsdTry: settings.fxUsdTry,
-            privacyMask: !loopback ? true : settings.privacyMask,
+            privacyMask: Boolean(res.cover),
             collectionPaused: Boolean(settings.collection_paused),
             syncPaused,
           },
-          { isLan: !loopback }
+          { isLan: !loopback, masked: maskAsked ? Boolean(res.cover) : undefined }
         );
         return;
       }
@@ -1904,6 +1904,8 @@ export async function startServer(opts = {}) {
           return;
         }
         const updated = dbApi.updateSettings(db, body);
+        // The page keeps this answer for its next save, so it already follows the new switch.
+        if (!maskAsked) res.cover = updated.privacyMask ? maskSettings : undefined;
         syncPaused = Boolean(updated.collection_paused);
         syncScheduler.reschedule();
         sseHub.broadcast('settings', { ...updated, syncPaused });

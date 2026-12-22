@@ -34,7 +34,8 @@ function planLabel(a) {
   return type === 'subscription' && fee ? `${t('plan.subscription')} · ${fmtMoney(fee)}` : t('plan.' + type);
 }
 
-function editPlan(account, onSaved) {
+/** `masked` is how this account was shown. Its ID means something else after a switch of the masking. */
+function editPlan(account, masked, onSaved) {
   const name = account.display_name || account.account_id;
   const planSeg = segmented({
     id: 'seg-plan-type',
@@ -55,18 +56,21 @@ function editPlan(account, onSaved) {
     body: [field(t('accounts.planType'), planSeg), field(t('accounts.label'), labelIn), field(t('accounts.monthlyFee'), feeIn), el('div', { class: 'row' }, el('div', { class: 'grow' }, field(t('accounts.dailyBudget'), dailyIn)), el('div', { class: 'grow' }, field(t('accounts.monthlyBudget'), monthlyIn)))],
     actions: [cancel, save],
   });
+  const num = (input) => (input.value === '' ? null : Math.max(0, Number(input.value)));
+  const read = () => ({
+    plan_type: planSeg.value,
+    display_name: labelIn.value.trim() || null,
+    monthly_fee_usd: num(feeIn),
+    daily_budget_usd: num(dailyIn),
+    monthly_budget_usd: num(monthlyIn),
+  });
+  const before = read();
   cancel.addEventListener('click', layer.close);
   save.addEventListener('click', async () => {
-    const num = (input) => (input.value === '' ? null : Math.max(0, Number(input.value)));
+    const changes = Object.entries(read()).filter(([name, value]) => value !== before[name]);
     save.disabled = true;
     try {
-      await patch(`/api/accounts/${encodeURIComponent(account.account_id)}?privacyMask=${state.prefs.privacy ? 1 : 0}`, {
-        plan_type: planSeg.value,
-        display_name: labelIn.value.trim() || null,
-        monthly_fee_usd: num(feeIn) ?? 0,
-        daily_budget_usd: num(dailyIn),
-        monthly_budget_usd: num(monthlyIn),
-      });
+      if (changes.length) await patch(`/api/accounts/${encodeURIComponent(account.account_id)}?privacyMask=${masked ? 1 : 0}`, Object.fromEntries(changes));
       toast(t('accounts.saved'), 'ok');
       layer.close();
       onSaved();
@@ -135,6 +139,7 @@ function mount(root, ctx) {
 
   function accountCard(a) {
     const isSel = selected.has(a.account_id);
+    const masked = state.data.accounts.privacyMask;
     const selBtn = iconButton(isSel ? 'circle-check' : 'circle-dot', t('accounts.select'), {
       pressed: isSel,
       onClick: () => {
@@ -144,7 +149,7 @@ function mount(root, ctx) {
         if (comparing) renderCompare();
       },
     });
-    const editBtn = iconButton('pencil', t('accounts.edit'), { onClick: () => editPlan(a, () => ctx.refresh()) });
+    const editBtn = iconButton('pencil', t('accounts.edit'), { onClick: () => editPlan(a, masked, () => ctx.refresh()) });
     const gauges = [quotaGauge(t('accounts.quota5h'), a.quota_5h_remaining_pct, a.quota_5h_reset_at, countdowns), quotaGauge(t('accounts.quota7d'), a.quota_7d_remaining_pct, a.quota_7d_reset_at, countdowns)].filter(Boolean);
     const tops = (a.top_models || []).slice(0, 3);
     return el(
