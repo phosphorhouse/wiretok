@@ -272,6 +272,44 @@ export async function runUsageIndexSuite(check) {
     assertSameAsSql(db, now, 'committed');
   });
 
+  await withDb('A rollback does not hide what another process saved meanwhile', async (db, file) => {
+    const other = new DatabaseSync(file);
+    // Only one time zone: a change of zones would clear the memory and hide the mistake.
+    const same = (note) => assert.equal(readUsage(db, { includeRawHops: true, includeProbes: true }, 'UTC').total().input_tokens,
+      db.prepare('SELECT SUM(input_tokens) AS n FROM requests').get().n, note);
+    try {
+      insertRequestBatch(db, sampleEvents(60, now));
+      for (const end of ['ROLLBACK', 'COMMIT']) {
+        build(db);
+        same('before');
+        // The other process saves new numbers, and a request in a quarter hour that had none.
+        other.exec("UPDATE requests SET input_tokens = input_tokens + 10; UPDATE requests SET created_at = '2026-10-05T05:05:05.000Z' WHERE id = 30");
+        build(other);
+        db.exec("BEGIN; UPDATE requests SET input_tokens = 123 WHERE id < 20 OR id = 30");
+        same('inside');
+        db.exec(end);
+        same(`after ${end}`);
+      }
+    } finally {
+      other.close();
+    }
+  });
+
+  await withDb('The last quarter hour of the calendar and dates that do not exist count like in SQL', async (db) => {
+    insertRequestBatch(db, sampleEvents(40, now));
+    const times = ['9999-12-31T23:59:59.999Z', '9999-12-31T23:45:00.000Z', '2026-03-01T04:05:06.000Z', '2026-03-02T00:00:00.000Z',
+      '2026-03-02T12:05:31.000Z', '2026-02-28T23:59:59.999Z'];
+    times.forEach((time, i) => db.prepare('UPDATE requests SET created_at = ?, merged_into_id = NULL, is_probe = 0 WHERE id = ?').run(time, i + 1));
+    assertSameAsSql(db, now, 'edges');
+    for (const day of ['2026-02-30', '2026-02-29', '2026-02-29T04:00:00.000Z', '2026-02-28T24:00:00.000Z', '9999-12-31']) {
+      for (const filters of [{ from: day }, { to: day }]) {
+        const { total, items } = listRequests(db, { ...filters, limit: 100 });
+        assert.equal(total, items.length, JSON.stringify(filters));
+        assert.equal(getOverview(db, filters).kpis.input_tokens, getOverview(db, { ...filters, ...PLAIN }).kpis.input_tokens, JSON.stringify(filters));
+      }
+    }
+  });
+
   await withDb('Replaced rows and changed ids move with their request', async (db) => {
     insertRequestBatch(db, sampleEvents(80, now));
     assertSameAsSql(db, now, 'before');
