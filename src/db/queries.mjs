@@ -2768,6 +2768,8 @@ export function compareAccounts(db, filters = {}) {
       provider: acc.provider,
       plan_type: acc.plan_type,
       monthly_fee_usd: Number(acc.monthly_fee_usd || 0),
+      daily_budget_usd: Number(acc.daily_budget_usd || 0),
+      monthly_budget_usd: Number(acc.monthly_budget_usd || 0),
       detected_plan: acc.detected_plan || '',
       detected_tier_source: acc.detected_tier_source || '',
       detected_tier_confidence: acc.detected_tier_confidence || '',
@@ -2847,33 +2849,18 @@ export function updateAccount(db, accountId, patch = {}) {
       ? patch.plan_type
       : current.plan_type;
   const planChanged = planType !== current.plan_type;
-  const hasExplicitFee =
-    patch.monthly_fee_usd !== undefined || patch.subscription_fee_usd !== undefined;
-  const monthlyFee = hasExplicitFee
-    ? Number(patch.monthly_fee_usd ?? patch.subscription_fee_usd)
-    : planChanged && planType !== 'subscription'
-    ? 0.0
-    : current.monthly_fee_usd;
-  const dailyBudget =
-    patch.daily_budget_usd !== undefined
-      ? Number(patch.daily_budget_usd)
-      : current.daily_budget_usd;
-  const monthlyBudget =
-    patch.monthly_budget_usd !== undefined
-      ? Number(patch.monthly_budget_usd)
-      : current.monthly_budget_usd;
-  const emailOrLabel =
-    patch.email_or_label !== undefined
-      ? String(patch.email_or_label).trim()
-      : current.email_or_label;
-  const displayName =
-    patch.display_name !== undefined
-      ? String(patch.display_name).trim()
-      : patch.email_or_label !== undefined
-      ? String(patch.email_or_label).trim()
-      : current.display_name;
-  const groupName =
-    patch.group_name !== undefined ? String(patch.group_name).trim() : current.group_name;
+  // A missing field stays as it is, null empties it.
+  const amount = (value, before) => (value === undefined ? before : Number(value ?? 0));
+  const text = (value, before) => (value === undefined ? before : String(value ?? '').trim());
+  const monthlyFee = amount(
+    patch.monthly_fee_usd !== undefined ? patch.monthly_fee_usd : patch.subscription_fee_usd,
+    planChanged && planType !== 'subscription' ? 0 : current.monthly_fee_usd
+  );
+  const dailyBudget = amount(patch.daily_budget_usd, current.daily_budget_usd);
+  const monthlyBudget = amount(patch.monthly_budget_usd, current.monthly_budget_usd);
+  const emailOrLabel = text(patch.email_or_label, current.email_or_label);
+  const displayName = text(patch.display_name, current.display_name);
+  const groupName = text(patch.group_name, current.group_name);
   const isActive =
     patch.is_active !== undefined ? (patch.is_active ? 1 : 0) : current.is_active;
 

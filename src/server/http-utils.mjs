@@ -266,11 +266,11 @@ export function serveStaticAsset(pathname, res, uiDir = UI_DIR, method = 'GET') 
  * @param {{ transformForLan?: (eventName: string, payload: object) => object | null | undefined }} [hubOpts]
  */
 export function createSseHub(heartbeatMs = 15000, maxClients = 16, hubOpts = {}) {
-  const clients = new Map(); // res -> { isLan: boolean }
+  const clients = new Map(); // res -> { isLan: boolean, masked?: boolean }, masked only when the client asked for one or the other
   const transformForLan =
     typeof hubOpts?.transformForLan === 'function' ? hubOpts.transformForLan : null;
   const coverFor =
-    typeof hubOpts?.coverFor === 'function' ? hubOpts.coverFor : (eventName, isLan) => (isLan ? forPairedViewer : maskPrivate);
+    typeof hubOpts?.coverFor === 'function' ? hubOpts.coverFor : (eventName, { isLan }) => (isLan ? forPairedViewer : maskPrivate);
   const onClientChange =
     typeof hubOpts?.onClientChange === 'function' ? hubOpts.onClientChange : null;
 
@@ -311,6 +311,7 @@ export function createSseHub(heartbeatMs = 15000, maxClients = 16, hubOpts = {})
     }
 
     const isLan = Boolean(opts.isLan);
+    const viewer = { isLan, masked: opts.masked };
     const connectPayload =
       isLan && transformForLan ? transformForLan('connected', initialPayload) : initialPayload;
 
@@ -326,9 +327,9 @@ export function createSseHub(heartbeatMs = 15000, maxClients = 16, hubOpts = {})
     const safeInitial =
       connectPayload && typeof connectPayload === 'object' ? connectPayload : {};
     res.write(
-      `event: connected\ndata: ${JSON.stringify(coverFor('connected', isLan)({ ts: new Date().toISOString(), ...safeInitial }))}\n\n`
+      `event: connected\ndata: ${JSON.stringify(coverFor('connected', viewer)({ ts: new Date().toISOString(), ...safeInitial }))}\n\n`
     );
-    clients.set(res, { isLan });
+    clients.set(res, viewer);
     notifyChange();
 
     const cleanup = () => {
@@ -346,7 +347,7 @@ export function createSseHub(heartbeatMs = 15000, maxClients = 16, hubOpts = {})
   function broadcast(eventName, payload = {}) {
     if (clients.size === 0) return 0;
     const ts = new Date().toISOString();
-    let localFrame = null;
+    const localFrames = new Map(); // one per answer to "masked?"
     let lanFrameResolved = false;
     let lanFrame = null;
     let sent = 0;
@@ -362,16 +363,16 @@ export function createSseHub(heartbeatMs = 15000, maxClients = 16, hubOpts = {})
           lanFrameResolved = true;
           const redacted = transformForLan(eventName, payload);
           if (redacted !== null && redacted !== undefined && typeof redacted === 'object') {
-            lanFrame = `event: ${eventName}\ndata: ${JSON.stringify(coverFor(eventName, true)({ ts, ...redacted }))}\n\n`;
+            lanFrame = `event: ${eventName}\ndata: ${JSON.stringify(coverFor(eventName, meta)({ ts, ...redacted }))}\n\n`;
           }
         }
         if (lanFrame === null) continue;
         frame = lanFrame;
       } else {
-        if (localFrame === null) {
-          localFrame = `event: ${eventName}\ndata: ${JSON.stringify(coverFor(eventName, false)({ ts, ...payload }))}\n\n`;
+        if (!localFrames.has(meta.masked)) {
+          localFrames.set(meta.masked, `event: ${eventName}\ndata: ${JSON.stringify(coverFor(eventName, meta)({ ts, ...payload }))}\n\n`);
         }
-        frame = localFrame;
+        frame = localFrames.get(meta.masked);
       }
       try {
         res.write(frame);

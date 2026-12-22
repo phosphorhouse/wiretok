@@ -19,6 +19,7 @@ All notable changes to Wiretok are documented in this file.
 - **Stored captures and paired phones:** With masking on, a stored capture leaves with its measurements, verdict and evidence only. A paired phone gets the fields that its pages show, without endpoint addresses and stored request details.
 - **Masked exports hold no free text:** The title column stays, but it is empty, and so are stored details. The page still shows titles, cleaned as well as possible, so that you recognise a session.
 - Two people whose masked addresses look the same stay apart in every list, warning and export (`p***n@`, `p***n~2@`), and a filter by a masked name finds the right one, also on a paired phone. An edit is refused when a masked name does not say clearly which account is meant.
+- **Saving the account form keeps your budgets:** The form sent empty budgets and stored the word "null" as a name when the label was empty. It now sends only what you changed, and a privacy switch in another tab no longer changes which account it saves.
 - The ID of a model that is named by a path or a web address no longer holds the user name or a key. Stored ones are repaired once.
 - **Windows app:** Its pages may only call the commands they use and drag the mini window.
 - An open page catches up as soon as its window becomes visible again or the connection returns.
