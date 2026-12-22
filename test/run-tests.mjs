@@ -9,7 +9,7 @@ import { runV03RegressionSuite } from './v03-regression.test.mjs';
 import { runCheckInSuite, exerciseCheckIn } from './check-in.test.mjs';
 import { runUsageSuite } from './usage.test.mjs';
 import { runUsageIndexSuite } from './usage-index.test.mjs';
-import { runIdentitySuite } from './identity.test.mjs';
+import { exerciseIdentity, runIdentitySuite } from './identity.test.mjs';
 import { runV04TimingSseSuite } from './v04-timing-sse.test.mjs';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
@@ -1265,6 +1265,7 @@ try {
           }
           await page.close();
           await runCheck('check-in', 'Keyboard, checkpoint, failure recovery and scoped request log', () => exerciseCheckIn(browser));
+          await runCheck('identity', 'Warning line, its request, hide and undo, and the switch', () => exerciseIdentity(browser));
         } finally {
           await browser.close();
         }

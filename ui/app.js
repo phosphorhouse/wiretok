@@ -10,6 +10,7 @@ import { openPalette, openShortcuts } from './modules/palette.js';
 import { mountHud } from './modules/hud.js';
 import { fmtRelative, harnessName } from './modules/format.js';
 import { normalizeSession } from './modules/context.js';
+import { loadWarnings, markWarnings } from './modules/warnings.js';
 
 const VIEWS = [
   { id: 'overview', icon: 'layout-dashboard', key: '1', load: () => import('./modules/views/overview.js') },
@@ -125,6 +126,7 @@ function renderChrome() {
     a.setAttribute('aria-label', label);
     a.title = label;
   }
+  markWarnings(navItems[0], current.id);
   eraSeg.setLabels([t('era.live'), t('era.7d'), t('era.30d'), t('era.all')]);
   themeSeg.setLabels([t('theme.dark'), t('theme.light'), t('theme.system')]);
   eraSeg.set(p.era);
@@ -243,6 +245,7 @@ async function route() {
   clear(viewRoot);
   window.scrollTo(0, 0);
   current = { id, instance: null, params };
+  markWarnings(navItems[0], id);
   setText($('#page-title'), t('nav.' + id));
   document.title = `${t('nav.' + id)} · Wiretok`;
   const container = el('div', { class: 'view-inner', 'data-view': id });
@@ -350,7 +353,7 @@ async function loadAccounts() {
 }
 
 async function refreshAll() {
-  await Promise.all([loadHealth(), loadLive(), loadOverview(), loadAccounts()]);
+  await Promise.all([loadHealth(), loadLive(), loadOverview(), loadAccounts(), loadWarnings()]);
   loadHeat();
 }
 
@@ -366,6 +369,7 @@ function refreshSoon() {
     if (document.hidden) return;
     refreshedAt = Date.now();
     loadOverview();
+    loadWarnings();
     if (current.id === 'accounts' || dockHud) loadAccounts();
     if (current.instance && current.instance.onSync) current.instance.onSync();
   }, Math.max(1200, refreshedAt + REST_MS - Date.now()));
@@ -433,7 +437,10 @@ function startStream() {
         });
       }
       if (type === 'alert' && payload.message) toast(payload.message, payload.level === 'critical' ? 'err' : 'warn', { timeout: 8000 });
-      if (type === 'settings') loadSettings();
+      if (type === 'settings') {
+        loadSettings();
+        loadWarnings();
+      }
       if (type === 'ingest') {
         refreshSoon();
         liveSoon();
@@ -578,7 +585,10 @@ subscribe((keys) => {
     loadOverview();
     loadAccounts();
     loadHeat(true);
-    if (keys.includes('prefs.privacy')) loadLive();
+    if (keys.includes('prefs.privacy')) {
+      loadLive();
+      loadWarnings();
+    }
   }
   if (keys.includes('prefs.recentLimit')) loadLive();
   if (keys.includes('prefs.lang') && current.instance) {
@@ -586,6 +596,7 @@ subscribe((keys) => {
     current.id = null;
     navigate(id, params);
   }
+  if (keys.includes('data.warnings')) markWarnings(navItems[0], current.id);
   if (current.instance && current.instance.update) current.instance.update(keys);
 });
 onBroadcast((msg) => {
@@ -605,6 +616,7 @@ setInterval(() => {
   if (document.hidden) return;
   loadLive();
   loadOverview();
+  loadWarnings();
   loadHealth();
   loadAccounts();
 }, 60000);

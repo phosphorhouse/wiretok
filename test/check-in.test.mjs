@@ -330,10 +330,10 @@ export async function exerciseCheckIn(browser) {
       assert.match(await first.textContent(), /429/);
       await check('quota').locator('summary').press('Space');
       await check('quota').getByText(/3 readings over 30 min/).waitFor();
-      assert.match(await check('toggle').textContent(), /May run out/);
+      await page.getByTestId('warnings').getByText(/quota ends at .* before its reset/).waitFor();
       upsertQuotaSnapshot(srv.db, { account_id: 'empty', remaining_pct: 0 });
       await check('refresh').click();
-      await check('toggle').getByText(/Quota exhausted/).waitFor();
+      await check('quota').getByText(/Quota exhausted/).waitFor();
       await check('inspect').click();
       assert.match(await page.getByTestId('ctx-hero').textContent(), /94%/);
       await check('range').selectOption('1');

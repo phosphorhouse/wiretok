@@ -1342,6 +1342,56 @@
   ::view-transition-new(root) { animation: none; }
 }
 
+/* Warnings are lines, not pop-ups. The model check reuses the check-in rows. */
+@layer views {
+  .warnings {
+    border: 1px solid var(--line);
+    border-radius: var(--r-card);
+    background: var(--bg-surface);
+    font-size: max(12px, var(--fs-sm));
+    overflow: hidden;
+  }
+  .warnings[hidden] { display: none; }
+  .warnings > * + * { border-top: 1px solid var(--line); }
+  .warning { display: flex; align-items: center; padding-right: 8px; }
+  .warning > p { flex: 1; padding: 9px var(--pad-card); }
+  .warning-go {
+    display: flex;
+    flex: 1;
+    align-items: baseline;
+    gap: 10px;
+    min-width: 0;
+    min-height: 40px;
+    padding: 9px 8px 9px var(--pad-card);
+    text-align: left;
+    overflow-wrap: anywhere;
+  }
+  .warning-go:hover { background: var(--bg-hover); }
+  .warning-go > .ico { flex-shrink: 0; align-self: flex-start; margin-top: 2px; color: var(--text-3); }
+  .warning-go .check-note { margin-left: 6px; }
+  .warning.warn .warning-go > .ico { color: var(--amber); }
+  .warning.bad .warning-go > .ico { color: var(--coral); }
+  .warnings > .btn { width: 100%; border-radius: 0; justify-content: flex-start; padding-left: calc(var(--pad-card) + 26px); }
+  .nav-count {
+    min-width: 18px;
+    padding: 0 5px;
+    border-radius: var(--r-pill);
+    background: var(--amber-soft);
+    color: var(--amber);
+    font: 500 var(--fs-xs)/18px var(--font-mono);
+    text-align: center;
+  }
+  :root[data-sidebar='collapsed'] .nav-count { position: absolute; top: 2px; right: 2px; }
+  .identity-sum { margin-bottom: 10px; }
+  .identity .check-value { justify-items: end; }
+  .identity > .check-note { margin-top: 10px; }
+  .why-list { display: grid; gap: 4px; margin: 0; padding: 0; list-style: none; font-size: max(12px, var(--fs-sm)); color: var(--text-2); }
+  .why-list.check-evidence { justify-items: stretch; }
+  @media (max-width: 640px) {
+    .nav-count { position: absolute; top: 2px; right: 8px; }
+  }
+}
+
 /* Check-in: an expandable shift summary and its evidence. */
 @layer views {
   .check-in {
@@ -1379,7 +1429,6 @@
   .check-signal { color: var(--text-2); }
   .check-signal.bad { color: var(--coral); }
   .check-signal.warn { color: var(--amber); }
-  .check-risk { font-weight: 600; }
   .check-controls { padding: 12px var(--pad-card); border-top: 1px solid var(--line); }
   .check-times { display: grid; gap: 2px; }
   .check-controls .select { max-width: 100%; }

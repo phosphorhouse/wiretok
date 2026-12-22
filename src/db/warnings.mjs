@@ -42,12 +42,7 @@ function costWarnings(db, now, timeZone, budget) {
   const usage = readUsage(db, { from: new Date(Math.floor(now / HOUR) * HOUR - 30 * 24 * HOUR).toISOString() }, timeZone);
   if (!usage) return [];
   const days = usage.byDay();
-  let today;
-  try {
-    today = new Intl.DateTimeFormat('sv-SE', { timeZone }).format(now);
-  } catch {
-    today = new Date(now).toISOString().slice(0, 10);
-  }
+  const today = new Intl.DateTimeFormat('sv-SE', { timeZone }).format(now);
   const day = days.find((d) => d.date === today);
   // The limit in the settings is one for the API list value, as its description says.
   const value = day?.api_list_cost_usd || 0;

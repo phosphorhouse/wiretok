@@ -721,6 +721,9 @@ function mount(root, ctx, params = {}) {
     saveSettings({ compaction_warn_pct: w, compaction_crit_pct: c });
   });
 
+  const camel = (key) => key.replace(/_(.)/g, (_, c) => c.toUpperCase());
+  const WARNINGS = ['warn_quota', 'warn_model', 'warn_cost', 'warn_failing'];
+
   function currentAlerts() {
     const a = currentSettings().alerts || {};
     return {
@@ -729,6 +732,7 @@ function mount(root, ctx, params = {}) {
       compaction_crit: a.compaction_crit !== undefined ? Boolean(a.compaction_crit) : true,
       daily_budget_usd: Number(a.daily_budget_usd ?? 0) || 0,
       quota_low_pct: Number(a.quota_low_pct ?? 15) || 15,
+      ...Object.fromEntries(WARNINGS.map((key) => [key, a[key] !== undefined ? Boolean(a[key]) : true])),
     };
   }
 
@@ -742,8 +746,7 @@ function mount(root, ctx, params = {}) {
     checked: true,
     label: t('settings.alerts.enabledLabel'),
     onChange: (v) => {
-      alertWarnSw.disabled = !v;
-      alertCritSw.disabled = !v;
+      for (const sw of alertSwitches) sw.disabled = !v;
       saveAlertPatch({ enabled: v });
     },
   });
@@ -759,6 +762,14 @@ function mount(root, ctx, params = {}) {
     label: t('settings.alerts.compactionCritLabel'),
     onChange: (v) => saveAlertPatch({ compaction_crit: v }),
   });
+
+  const warningSwitches = Object.fromEntries(WARNINGS.map((key) => [key, toggleSwitch({
+    id: `sw-${key.replace('_', '-')}`,
+    checked: true,
+    label: t(`settings.alerts.${camel(key)}Label`),
+    onChange: (v) => saveAlertPatch({ [key]: v }),
+  })]));
+  const alertSwitches = [alertWarnSw, alertCritSw, ...Object.values(warningSwitches)];
 
   const dailyBudgetInput = el('input', {
     id: 'inp-daily-budget',
@@ -843,6 +854,12 @@ function mount(root, ctx, params = {}) {
         el('div', null, el('h4', null, el('label', { for: 'sw-alerts-crit' }, t('settings.alerts.compactionCritLabel'))), el('p', null, t('settings.alerts.compactionCritDesc'))),
         alertCritSw
       ),
+      WARNINGS.map((key) => el(
+        'div',
+        { class: 'set-row' },
+        el('div', null, el('h4', null, el('label', { for: warningSwitches[key].id }, t(`settings.alerts.${camel(key)}Label`))), el('p', null, t(`settings.alerts.${camel(key)}Desc`))),
+        warningSwitches[key]
+      )),
       el(
         'div',
         { class: 'set-row' },
@@ -1640,8 +1657,8 @@ function mount(root, ctx, params = {}) {
     alertsEnabledSw.set(a.enabled);
     alertWarnSw.set(a.compaction_warn);
     alertCritSw.set(a.compaction_crit);
-    alertWarnSw.disabled = !a.enabled;
-    alertCritSw.disabled = !a.enabled;
+    for (const key of WARNINGS) warningSwitches[key].set(a[key]);
+    for (const sw of alertSwitches) sw.disabled = !a.enabled;
     if (document.activeElement !== dailyBudgetInput) dailyBudgetInput.value = String(a.daily_budget_usd);
     if (document.activeElement !== quotaLowInput) quotaLowInput.value = String(a.quota_low_pct);
 

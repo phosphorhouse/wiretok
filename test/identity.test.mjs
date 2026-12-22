@@ -214,3 +214,48 @@ export async function runIdentitySuite(check) {
     }
   });
 }
+
+/** The same facts in a real page: a line, its request, hiding it, and the switch. */
+export async function exerciseIdentity(browser) {
+  const srv = await startServer({ port: 0, dbPath: path.join(sandbox, 'identity-browser.sqlite'), enableSyncLoop: false, quiet: true });
+  const page = await browser.newPage({ viewport: { width: 375, height: 812 }, reducedMotion: 'reduce', serviceWorkers: 'block' });
+  page.setDefaultTimeout(8000);
+  const errors = [];
+  page.on('pageerror', (err) => errors.push(err.message));
+  try {
+    const now = Date.now();
+    insertRequestBatch(srv.db, Array.from({ length: 4 }, (_, i) => ({
+      dedup_key: `swap-${i}`, created_at: new Date(now - i * 60_000).toISOString(), source_tool: 'omniroute', account_id: 'harbour',
+      session_id: 'omr:night', provider: 'relay', model_id: 'glm-5.2', status_code: 200, input_tokens: 10, output_tokens: 5,
+      meta_json: JSON.stringify({ requested_model: 'claude-opus-5-6' }),
+    })));
+    const base = `http://127.0.0.1:${srv.ports[0]}/#`;
+    const strip = page.getByTestId('warnings');
+    const line = strip.getByText(/claude-opus-5-6 was asked for, but glm-5\.2 is on record/);
+    await page.goto(`${base}/overview`);
+    await line.click();
+    await page.getByTestId('request-identity').getByText(/from another maker/).waitFor();
+    assert.equal(await page.locator('.nav-count').textContent(), '1');
+    await page.goto(`${base}/forensics`);
+    const card = page.getByTestId('identity-card');
+    await card.getByText('To look at: 1.', { exact: false }).waitFor();
+    await card.getByTestId('identity-route').locator('summary').press('Enter');
+    await card.getByText(/not read from the answer/).waitFor();
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    await page.goto(`${base}/overview`);
+    await strip.getByTestId('warning-hide').press('Enter');
+    await line.waitFor({ state: 'hidden' });
+    await strip.getByTestId('warning-undo').press('Enter');
+    await line.waitFor();
+    await page.goto(`${base}/settings?tab=context`);
+    await page.locator('#sw-warn-model').click();
+    await page.waitForFunction(async () => (await (await fetch('/api/settings')).json()).alerts?.warn_model === false);
+    await page.goto(`${base}/overview`);
+    await page.getByTestId('kpi-row').waitFor();
+    await strip.waitFor({ state: 'hidden' });
+    assert.deepEqual(errors, []);
+  } finally {
+    await page.close();
+    await srv.close();
+  }
+}
