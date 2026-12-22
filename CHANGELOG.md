@@ -2,6 +2,17 @@
 
 All notable changes to Wiretok are documented in this file.
 
+## [Unreleased]
+
+### Added
+- **Model check:** Judges every stored answer by the form of its ID, the model asked for and the model on record, per tool, account, provider and model. It says when a route changes and when there is no evidence. Nothing is sent. `GET /api/identity`.
+- **Warnings:** Quota, another model, cost jumps and failing agents as lines on Overview, each kind with its own switch, each line can be hidden. `GET /api/warnings`, `POST /api/warnings/hide`.
+
+### Changed
+- **Much less work:** The dashboard answers from totals per quarter hour that the database keeps up to date, instead of reading every request again. Pages ask only when something changed, unchanged answers come back as `304`, and hidden desktop windows are really put to sleep.
+- The first start after the update builds these totals once in the background. The database grows by about a tenth.
+- The daily budget and low quota settings now lead to a warning. Before, they were saved without effect.
+
 ## [0.4.0] - 2026-12-07
 
 ### Added

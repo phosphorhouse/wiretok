@@ -44,6 +44,39 @@ Open **Check-in** on Overview. In this example, Dune's last request failed with 
 - **To investigate a bill:** expand a row, then choose **View Requests**. The log and its exports use the same time range, account, tool, session and model. Probes, duplicate hops and fixed subscription fees are excluded from the summary. Unknown charges stay unknown. With ten successful requests, Check-in compares the first five with the last five where the measurements are available. A cost warning requires both a doubling of mean list cost per request and a rise of at least 25% in list cost per token. These changes are clues, not proof of cause.
 - **To check quota:** expand a window for its last reading and pace. Estimates use the change in reported percentage over time, never token counts. They require a known reset, at least three readings and two drops spanning at least 15 minutes within the last two hours. A gap over 30 minutes, a refill or a new reset breaks the series. Readings older than 15 minutes have no forecast. The local history keeps one reading per minute per window and prunes readings older than a day on writes. Codex reports a single local stream, so account switches can affect its estimate.
 
+## Is this the model I asked for?
+
+**Model check**, at the top of SSE Lab, looks at the answers that are already stored. It never sends a request. Two facts count: the form of the ID that came with an answer, and whether the model on record is the one that was asked for. Every tool, account, provider and model gets its own line with the reasons in plain words, and each request shows its own reasons under **Requests**.
+
+| Result | What it means |
+|---|---|
+| **Fits** | The answer ID has the form this maker uses. A good sign, not proof: IDs and names can be copied. |
+| **Through a router** | The ID, or a missing thinking signature, shows that a router or converter stood in between. That alone is no reason to worry. |
+| **Other model / Other version** | The log itself says that a different model was used than the one asked for. |
+| **Changed** | At least 20 answers had one ID form, then at least 5 in a row had another. |
+| **No evidence** | The log holds nothing to judge by. |
+
+How much can be seen depends on the tool:
+
+- **Claude Code** logs the answer ID, the request ID, the model name from the answer, and whether thinking came signed. The signature is noticed, not verified or stored.
+- **Codex** logs the answer ID, but its model name is the one it asked for.
+- **OmniRoute** logs the requested model and often an ID, which can be its own.
+- **The Tee Proxy** sees everything that passes through it.
+- **Antigravity, OpenCode, Cherry Studio, Hermes and SillyTavern** log no answer ID, so Wiretok says "no evidence".
+
+A model that is swapped by someone who also copies the ID form and the name cannot be found this way. For a closer look, use the probes in SSE Lab. They do send requests, and only when you start them.
+
+## Warnings
+
+A few lines at the top of Overview, no pop-ups. Select one to see what is behind it, or hide it with the cross.
+
+- **Quota runs out:** used up, low, or likely to end before its reset.
+- **Another model answers:** three or more mismatches within a day, or a changed ID form. Router model groups never warn.
+- **Costs jump:** today is at least three times a usual day and 1.5 times the highest of the last 30 days, or passes your daily limit. The jump needs five earlier days with costs.
+- **An agent keeps failing:** the last five or more requests of a session failed, the newest within the last hour.
+
+Each kind has a switch in **Settings → Context & Alerts**.
+
 <p align="center">
   <img src="./docs/assets/mini-hud-preview.webp" alt="Wiretok expanded HUD with a fictional Codex session, cache reuse and quota bars" width="410" />
   <br />
@@ -214,6 +247,10 @@ node --no-warnings bin/wiretok.mjs web --port 19840      # Launch local dashboar
 Bir satırı açarak aynı hesap, araç, oturum ve modeldeki ilk ve son beş başarılı isteği karşılaştırın. **İstekleri gör** ile o aralığın kayıtlarına gidin. Deneme istekleri, yinelenen kayıtlar ve sabit abonelik ücretleri özete katılmaz. Bilinmeyen ücret sıfır sayılmaz. Maliyet uyarısı için istek başına ortalama liste tutarının en az iki katına çıkması ve token başına liste tutarının en az %25 artması gerekir.
 
 Kota tahmini token sayısına değil, kalan yüzdeye dayanır. Sıfırlama zamanı bilinmeli ve son iki saatte en az 15 dakikaya yayılan üç ölçümde en az iki düşüş görülmelidir. Kota artışı, yeni dönem veya 30 dakikayı aşan kesinti seriyi baştan başlatır. Son ölçüm 15 dakikadan eskiyse tahmin gösterilmez. Her kota penceresi için dakikada bir ölçüm tutulur ve yeni kayıt sırasında bir günden eski ölçümler silinir. Codex tek bir yerel akış bildirdiğinden hesap değişiklikleri tahmini etkileyebilir.
+
+**Model kontrolü:** SSE Laboratuvarı'nın en üstünde, zaten kayıtlı olan yanıtlara bakar ve hiçbir istek göndermez. Yanıt kimliğinin biçimi ile istenen ve kayıtlı model adlarını karşılaştırır, sonucu araç, hesap, sağlayıcı ve model başına gerekçesiyle gösterir. **Uyumlu** iyi bir işarettir ama kanıt değildir, çünkü kimlikler ve adlar kopyalanabilir. **Yönlendirici üzerinden** tek başına endişe nedeni değildir. Antigravity, OpenCode, Cherry Studio, Hermes ve SillyTavern yanıt kimliği kaydetmediği için sonuç **Kanıt yok** olur.
+
+**Uyarılar:** Genel Bakış'ın en üstünde birkaç satır olarak görünür, açılır pencere yoktur. Biten veya yenilenmeden önce bitecek kota, istenenden başka bir model, sıçrayan harcama ve art arda başarısız olan ajan için uyarır. Her satırı çarpı ile gizleyebilir, her türü **Ayarlar → Bağlam ve Uyarılar** bölümünden kapatabilirsiniz.
 
 **Genel Bakış** ekranında bir oturum seçerek değerlerini sabitleyin. **Modeller** veya **Ayarlar** bölümünde belirlediğiniz sınır, aracın bildirdiği sınırdan önceliklidir. İkisi de yoksa kalibrasyon, araç varsayılanı veya model kataloğu kullanılır. Antigravity için özel bir sınır yoksa kalibrasyon veya 512K varsayılanı kullanılır. Sınır bilinmiyorsa yüzde gösterilmez.
 
