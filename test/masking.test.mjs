@@ -308,7 +308,7 @@ export async function runMaskingSuite(check) {
 
   await check('Secrets go whatever type or place they have, counters stay', async () => {
     const strange = `ghp_${'CanaryHiddenFieldTestLoremIpsumDolor'}`;
-    const secret = { one_time_token: 783403, accessToken: 761904, pin: 4711, api_key: 815, auth_tokens: [99887], [strange]: 1, deep: { [strange]: { refresh_token: 55443 } } };
+    const secret = { admin_token: 482073, personal_token: 334455, one_time_token: 783403, accessToken: 761904, pin: 4711, api_key: 815, auth_tokens: [99887], [strange]: 1, deep: { [strange]: { refresh_token: 55443 } } };
     const counters = { input_tokens: 101, token_count: 102, totalTokenCount: 103, max_tokens: 104, tokens: { input: 105 }, time_first_token_ms: 106, input_cost_per_token: 108, cached_token_count: 109, tokens_per_sec: 107 };
     const file = await store('number-secrets', (db) => {
       insertRequestBatch(db, requests(1, {}));
@@ -318,7 +318,7 @@ export async function runMaskingSuite(check) {
       const { meta } = parse(await read('local', 'requests/1')).request;
       assert.deepEqual({ ...meta, deep: undefined }, { ...counters, deep: undefined, '[REDACTED]': 1 });
       for (const text of [await read('local', 'requests/1'), await read('local', 'export?format=json'), cli(file, 'requests', '--era', 'all', '--json')]) {
-        assert.deepEqual(shows(text, ['783403', '761904', '4711', '815,', '99887', '55443', 'CanaryHidden']), []);
+        assert.deepEqual(shows(text, ['482073', '334455', '783403', '761904', '4711', '815,', '99887', '55443', 'CanaryHidden']), []);
       }
     });
   });
@@ -379,6 +379,34 @@ export async function runMaskingSuite(check) {
     const expected = { requests: models, sessions: models, prices: { atlas: 17.25, 'weights.gguf': 9, [madeByOld[owner]]: 3 }, leaks: false };
     assert.deepEqual(snapshot(), expected);
     assert.deepEqual(snapshot(), expected, 'opening it again changes nothing');
+  });
+
+  await check('A shared export holds listed fields only', async () => {
+    const note = 'Quarterly contract with SampleCustomer';
+    const file = await store('shared-export', (db) => {
+      insertRequestBatch(db, [
+        ...requests(1, { status: `failed: ${note}` }), ...requests(1, { status: 'ok', effort: note, agent_name: note, combo_name: note, endpoint: note, completed_at: note }), ...requests(1, { status: 'error:429' }),
+      ].map((row) => ({ ...row, account_id: 'person@share.test' })));
+      upsertQuotaSnapshots(db, [{ account_id: 'person@share.test', source_tool: 'omniroute', window_key: '5h', provider: 'demo', remaining_pct: 9, status: note, reset_at: note, captured_at: new Date().toISOString(), raw_json: { note } }]);
+      upsertAccountIntel(db, [{ account_id: 'person@share.test', source_tool: 'omniroute', metadata_json: { note } }]);
+      updateAccount(db, 'person@share.test', { display_name: note, group_name: note });
+    });
+    await withPhone(file, async (read) => {
+      const local = await read('local', 'export?format=json');
+      for (const text of [local, await read('local', 'export?format=csv'), await read('phone', 'export?format=json'), await read('phone', 'export?format=csv'), cli(file, 'export', '--format', 'json'), cli(file, 'export', '--format', 'csv')]) {
+        assert.deepEqual(shows(text, ['SampleCustomer', 'Quarterly', 'person@']), []);
+      }
+      const { byAccount: [account], requests: rows, byModel, bySource, kpis } = parse(local);
+      assert.deepEqual(rows.map((row) => row.status).sort(), ['error', 'error:429', 'ok']);
+      assert.equal(account.account_id, 'p***n@share.test');
+      assert.deepEqual([account.quotas[0].raw_json, account.quotas[0].meta_json, account.metadata_json], [null, null, null]);
+      assert.deepEqual([account.quotas[0].remaining_pct, account.quotas[0].window_key, account.quotas[0].status], [9, '5h', 'error']);
+      assert.deepEqual([kpis.requests, byModel[0].model_id, bySource[0].source_tool, rows[0].input_tokens], [3, 'claude-opus-5-6', 'omniroute', 100]);
+      const open = parse(await read('local', 'export?format=json&privacyMask=0'));
+      const names = (value) => [Object.keys(value), ...['byAccount', 'byModel', 'bySource', 'requests'].map((part) => Object.keys(value[part][0]).filter((name) => !['account_id_masked', 'auth_type'].includes(name)))];
+      assert.deepEqual(names(parse(local)), names(open), 'the format stays the same');
+      assert.equal((await read('local', 'export?format=csv')).split('\n')[0].split(',').length, 39);
+    });
   });
 
   await check('What is saved without a change stays as it was, and null means empty', async () => {

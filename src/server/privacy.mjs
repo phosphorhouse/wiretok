@@ -256,9 +256,13 @@ export function restoreShown(body, stored, cover, field = '') {
 
 const ID_FIELD = /(?:^|[-_])(?:ids?|key|hash|fingerprint)$|I[dD]s?$|^(?:session|account|parent|root|self)$|model|^(?:answered|asked|request_ids)$/;
 const PRIVATE_FIELD = new RegExp(SECRET_NAME, 'i');
-/** `input_token_count: 5` is a number we want, `one_time_token: 1234` and `password: 1234` are not. */
-const COUNTER = /(?:in|out)put|prompt|completion|cache|reason|think|candidate|total|max|min|avg|per|first|context|token_?(?:count|limit|rate|budget|usage|cost)/i;
-const isCounter = (field) => /token/i.test(field) && COUNTER.test(field) && !/access|auth|refresh|session|secret|bearer|api|one.?time/i.test(field);
+/** Numbers that Wiretok and the providers call a token something. Any other number with such a name may be a login. */
+const COUNTERS = new Set(`token_count token_limit token_budget token_threshold token_cost token_cost_usd token_frames token_frame_count
+  input_token_count output_token_count cached_token_count reasoning_token_count tool_token_count total_token_count
+  prompt_token_count candidates_token_count thoughts_token_count cached_content_token_count tool_use_prompt_token_count
+  first_token_ms time_first_token_ms time_to_first_token time_to_first_token_ms model_auto_compact_token_limit
+  input_cost_per_token output_cost_per_token cache_read_input_token_cost cache_creation_input_token_cost`.replaceAll('_', '').split(/\s+/));
+const isCounter = (field) => COUNTERS.has(field.replace(/[-_]/g, '').toLowerCase());
 const isSecret = (field, value) => value !== null && typeof value !== 'boolean' && PRIVATE_FIELD.test(field) && !(typeof value === 'number' && isCounter(field));
 /** What a tool or a provider sent along. Its field names are not ours and can be private too. */
 const FOREIGN = /^(?:meta|headers|attribution|raw|extra)$|_json$/;
@@ -406,3 +410,26 @@ function onlyListed(value) {
 
 /** An answer for a paired phone: only listed fields, and those masked. */
 export const forPairedViewer = (value) => onlyListed(maskPrivate(value));
+
+/* ------------------------------------------------------------- Exports that are made to be shared */
+
+const PARTS = new Set('filters kpis rolling5h perRequestStats byAccount byModel bySource requests quotas merged_hop'.split(' '));
+const NAMES = new Set('account_id account_id_masked account_email session_id parent_session_id model_id modelId model_raw raw_model provider source_tool sourceTool workspace'.split(' '));
+const CODES = new Set('era plan_type detected_plan effort service_tier window_key speed_confidence pricing_status endpoint_mode verdict'.split(' '));
+const TIME = /_at$|^(?:from|to|since|window_start|window_reset)$/;
+const STATUS = /^(?:(?:error:)?\d{3}|ok|success|succeeded|completed?|error|failed|failure|timeout|cancell?ed|aborted|incomplete|pending|running|unknown)$/i;
+
+/** For a masked export: masked names, codes, times and numbers. Every other field stays, but it is empty. */
+export function forSharing(value, name = '') {
+  if (typeof value === 'string') {
+    if (name === 'title') return '';
+    if (name === 'status') return STATUS.test(value) ? value : 'error';
+    if (CODES.has(name)) return /^[\w.:+-]{0,40}$/.test(value) ? value : null;
+    if (TIME.test(name)) return /^[\dT :.Z+-]*$/.test(value) ? value : null;
+    return NAMES.has(name) ? value : null;
+  }
+  if (!value || typeof value !== 'object') return value;
+  if (name && !PARTS.has(name)) return null;
+  if (Array.isArray(value)) return value.map((item) => forSharing(item, name));
+  return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, forSharing(item, key)]));
+}
