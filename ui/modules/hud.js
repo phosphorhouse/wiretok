@@ -1,7 +1,7 @@
 /* Floating HUD: Micro Pill (default) -> Compact Strip -> Expanded Card.
  * Runs standalone in /hud.html (browser popup or Tauri always-on-top window)
  * and as a docked pill inside the main console. */
-import { el, setText, clear } from './dom.js';
+import { el, setText, clear, debounce } from './dom.js';
 import { icon } from '../icons.js';
 import { getFirst, post, openStream } from './api.js';
 import { state, setPrefs, t, subscribe, broadcast, onBroadcast, resolvedTheme } from './store.js';
@@ -286,18 +286,29 @@ export function mountHud(root, { embedded = false, onOpenDashboard } = {}) {
   if (!embedded) {
     loadLive();
     loadAccounts();
-    const liveTimer = setInterval(() => !document.hidden && loadLive(), 5000);
-    const acctTimer = setInterval(() => !document.hidden && loadAccounts(), 60000);
+    const load = () => {
+      if (document.hidden) return;
+      loadLive();
+      loadAccounts();
+    };
+    const liveSoon = debounce(() => !document.hidden && loadLive(), 300);
+    let connected = false;
+    const liveTimer = setInterval(() => !connected && liveSoon(), 5000);
+    const timer = setInterval(load, 60000);
+    document.addEventListener('visibilitychange', load);
     const stop = openStream({
+      onState: (live) => {
+        connected = live;
+      },
       onEvent: (type, payload) => {
-        if (type === 'context' || type === 'sync') loadLive();
+        if (type === 'sync' || type === 'ingest') liveSoon();
         if (type === 'status' && typeof payload.collectionPaused === 'boolean') {
           state.paused = payload.collectionPaused;
           render();
         }
       },
     });
-    cleanups.push(() => clearInterval(liveTimer), () => clearInterval(acctTimer), stop);
+    cleanups.push(() => clearInterval(liveTimer), () => clearInterval(timer), () => document.removeEventListener('visibilitychange', load), stop);
   }
   cleanups.push(
     subscribe((keys) => {

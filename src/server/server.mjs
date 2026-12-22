@@ -624,6 +624,27 @@ export async function startServer(opts = {}) {
     });
   }
 
+  const bootId = Date.now().toString(36);
+  const ownChanges = db.prepare('SELECT total_changes() AS n');
+  const otherChanges = db.prepare('PRAGMA data_version');
+
+  /**
+   * Answer a page's repeated question with 304 while nothing was written by anyone.
+   * The minute is part of the tag because some answers contain a moving time window.
+   */
+  function sendIfChanged(req, res, build) {
+    const others = otherChanges.get().data_version;
+    const tag = () => `"${[bootId, others, ownChanges.get().n, Math.floor(Date.now() / 60000), syncPaused ? 1 : 0, activeTee ? 1 : 0].join('-')}"`;
+    if (req.headers['if-none-match'] === tag()) {
+      res.writeHead(304, { ...SECURITY_HEADERS, 'Cache-Control': 'no-store' });
+      res.end();
+      return;
+    }
+    // Taken afterwards: building an answer may save totals, which is no news for the page.
+    const body = build();
+    sendJson(res, 200, body, { ETag: tag() });
+  }
+
   function buildSyncStatus(settings = dbApi.getSettings(db)) {
     const disabled = new Set((settings.disabled_sources || []).map((s) => String(s).toLowerCase()));
     const detectedMap =
@@ -1057,7 +1078,7 @@ export async function startServer(opts = {}) {
 
       if (method === 'GET' && pathname === '/api/check-in') {
         const params = reqUrl.searchParams;
-        sendJson(res, 200, getCheckIn(db, {
+        sendIfChanged(req, res, () => getCheckIn(db, {
           hours: params.get('hours'), after: params.get('after'), sinceRow: params.get('sinceRow'),
           privacy: !loopback || params.get('privacyMask') !== '0',
         }));
@@ -1074,11 +1095,12 @@ export async function startServer(opts = {}) {
         const days = filters.days ?? 371;
         const timeZone = reqUrl.searchParams.get('timeZone')?.slice(0, 80);
         const view = reqUrl.searchParams.get('view') === 'dashboard' ? 'dashboard' : undefined;
+        sendIfChanged(req, res, () => {
         const ov = dbApi.getOverview(db, { ...filters, days, timeZone, view });
         const settings = dbApi.getSettings(db);
         const activeSessions = ov.activeSessions || ov.activeContextSessions || [];
         const recentSessions = ov.recentSessions || [];
-        sendJson(res, 200, {
+        return {
           syncPaused,
           teeProxy: teeStatus({ includeUpstream: loopback }),
           ...ov,
@@ -1089,6 +1111,7 @@ export async function startServer(opts = {}) {
             recentSessions,
             activeContextSessions: ov.activeContextSessions || activeSessions,
           }),
+        };
         });
         return;
       }
@@ -1188,13 +1211,14 @@ export async function startServer(opts = {}) {
         const settings = dbApi.getSettings(db);
         const effectivePrivacy =
           !loopback || (filters.privacyMask !== undefined ? filters.privacyMask : settings.privacyMask);
+        sendIfChanged(req, res, () => {
         const live =
           typeof dbApi.getLiveContext === 'function'
             ? dbApi.getLiveContext(db, { ...filters, privacyMask: effectivePrivacy })
             : fallbackLiveContext(db, { ...filters, privacyMask: effectivePrivacy });
         const activeSessions = live.activeSessions || live.sessions || [];
         const recentSessions = live.recentSessions || [];
-        sendJson(res, 200, {
+        return {
           sessions: activeSessions,
           activeSessions,
           recentSessions,
@@ -1205,6 +1229,7 @@ export async function startServer(opts = {}) {
           fxUsdTry: live.fxUsdTry ?? settings.fxUsdTry,
           privacyMask: effectivePrivacy,
           updatedAt: live.updatedAt || new Date().toISOString(),
+        };
         });
         return;
       }
@@ -1216,8 +1241,7 @@ export async function startServer(opts = {}) {
           filters.privacyMask = true;
           filters.maskAccountIdDirectly = true;
         }
-        const compared = dbApi.compareAccounts(db, filters);
-        sendJson(res, 200, { ok: true, ...compared });
+        sendIfChanged(req, res, () => ({ ok: true, ...dbApi.compareAccounts(db, filters) }));
         return;
       }
 

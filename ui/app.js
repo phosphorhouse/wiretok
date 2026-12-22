@@ -304,13 +304,22 @@ async function loadLive() {
 
 async function loadOverview() {
   try {
-    const ov = await get('/api/overview', { ...filterParams(), timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone });
+    const ov = await get('/api/overview', { ...filterParams(), view: 'dashboard', timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone });
     if (state.data.overviewError) setData('overviewError', null);
     setData('overview', ov);
-    if (state.prefs.era === 'all') setData('heat', ov.heatmap || ov.timeseries || []);
+    if (state.prefs.era === 'all') setHeat(ov.timeseries || []);
   } catch (err) {
     setData('overviewError', err.message);
   }
+}
+
+/** The calendar has a year of cells, so it is only drawn again when a day really changed. */
+let heatSeen = '';
+function setHeat(days) {
+  const seen = JSON.stringify(days);
+  if (seen === heatSeen && state.data.heat) return;
+  heatSeen = seen;
+  setData('heat', days);
 }
 
 let heatLoadedAt = 0;
@@ -318,9 +327,9 @@ async function loadHeat(force = false) {
   if (state.prefs.era === 'all') return;
   if (!force && Date.now() - heatLoadedAt < 300000 && state.data.heat) return;
   try {
-    const ov = await get('/api/overview', { timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone, privacyMask: state.prefs.privacy ? 1 : 0 });
+    const ov = await get('/api/overview', { view: 'dashboard', timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone, privacyMask: state.prefs.privacy ? 1 : 0 });
     heatLoadedAt = Date.now();
-    setData('heat', ov.heatmap || ov.timeseries || []);
+    setHeat(ov.timeseries || []);
     return ov;
   } catch {
     // intentional: preserve previous heatmap until next background poll succeeds
@@ -345,12 +354,25 @@ async function refreshAll() {
   loadHeat();
 }
 
-const refreshSoon = debounce(() => {
-  loadOverview();
-  loadLive();
-  loadAccounts();
-  if (current.instance && current.instance.onSync) current.instance.onSync();
-}, 1200);
+/* While agents work, a sync ends every few seconds. Contexts follow at once, the sums
+ * behind them at most every REST_MS. A page nobody sees asks nothing until it is shown. */
+const REST_MS = 6000;
+let refreshedAt = 0;
+let refreshTimer = 0;
+function refreshSoon() {
+  if (document.hidden || refreshTimer) return;
+  refreshTimer = setTimeout(() => {
+    refreshTimer = 0;
+    if (document.hidden) return;
+    refreshedAt = Date.now();
+    loadOverview();
+    if (current.id === 'accounts' || dockHud) loadAccounts();
+    if (current.instance && current.instance.onSync) current.instance.onSync();
+  }, Math.max(1200, refreshedAt + REST_MS - Date.now()));
+}
+const liveSoon = debounce(() => {
+  if (!document.hidden) loadLive();
+}, 300);
 
 async function syncNow() {
   if (state.syncing) return;
@@ -402,8 +424,8 @@ function startStream() {
       if (type === 'sync') {
         setStatus({ lastSyncAt: payload.syncedAt || payload.ts || new Date().toISOString(), syncing: false });
         refreshSoon();
+        liveSoon();
       }
-      if (type === 'context') loadLive();
       if (type === 'status') {
         setStatus({
           paused: Boolean(payload.collectionPaused ?? payload.syncPaused ?? state.paused),
@@ -412,7 +434,10 @@ function startStream() {
       }
       if (type === 'alert' && payload.message) toast(payload.message, payload.level === 'critical' ? 'err' : 'warn', { timeout: 8000 });
       if (type === 'settings') loadSettings();
-      if (type === 'ingest') refreshSoon();
+      if (type === 'ingest') {
+        refreshSoon();
+        liveSoon();
+      }
       if (current.instance && current.instance.onEvent) current.instance.onEvent(type, payload);
     },
   });
@@ -574,10 +599,16 @@ renderDock();
 route();
 refreshAll().then(loadSettings);
 startStream();
-setInterval(() => !document.hidden && loadLive(), 8000);
-setInterval(() => !document.hidden && (loadOverview(), loadHealth()), 45000);
-setInterval(() => !document.hidden && loadAccounts(), 60000);
-setInterval(renderSync, 30000);
+// The stream announces every change. These timers only move clocks along and catch a lost stream.
+setInterval(() => !document.hidden && !state.streamLive && loadLive(), 8000);
+setInterval(() => {
+  if (document.hidden) return;
+  loadLive();
+  loadOverview();
+  loadHealth();
+  loadAccounts();
+}, 60000);
+setInterval(() => !document.hidden && renderSync(), 30000);
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden) refreshAll();
 });

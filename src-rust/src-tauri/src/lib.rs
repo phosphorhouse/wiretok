@@ -102,6 +102,8 @@ fn navigate_windows_to_loopback(app: &AppHandle, status: &StartupStatus) {
         if let Some(hud_win) = app.get_webview_window("hud") {
             let _ = hud::position_hud_initial(app, HudMode::Pill);
             let _ = hud_win.navigate(hud_url);
+            let shown = hud_win.is_visible().unwrap_or(false);
+            let _ = hud::set_shown(&hud_win, shown);
         }
     }
 }
@@ -170,12 +172,24 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            if let WindowEvent::CloseRequested { api, .. } = event {
-                let label = window.label();
-                if label == "main" || label == "hud" {
+            let Some(win) = window.app_handle().get_webview_window(window.label()) else {
+                return;
+            };
+            match event {
+                WindowEvent::CloseRequested { api, .. } => {
                     api.prevent_close();
-                    let _ = window.hide();
+                    let _ = hud::set_shown(&win, false);
                 }
+                // Minimizing and restoring arrive as a resize. Let the page rest meanwhile.
+                WindowEvent::Resized(_) if win.is_visible().unwrap_or(false) => {
+                    let page: &tauri::Webview = win.as_ref();
+                    let _ = if win.is_minimized().unwrap_or(false) {
+                        page.hide()
+                    } else {
+                        page.show()
+                    };
+                }
+                _ => {}
             }
         })
         .invoke_handler(tauri::generate_handler![

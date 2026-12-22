@@ -8,6 +8,7 @@ import {
   listModels, listRequests, openDatabase, refreshUsageIndex, sourceCounts, updateAccount,
 } from '../src/db/index.mjs';
 import { readUsage } from '../src/db/usage-index.mjs';
+import { startServer } from '../src/server/server.mjs';
 
 /** Matches every workspace, but is a filter the totals do not know, so plain SQL answers. */
 const PLAIN = { workspace: '%' };
@@ -172,6 +173,35 @@ export async function runUsageIndexSuite(check) {
       assert.equal(tree.latest_ttft_ms, newest?.ttft_ms ?? null);
       assert.equal(tree.unbilled_requests, rows.filter((r) => r.pricing_status === 'unknown').length);
       assert.equal(tree.unpriced_requests, rows.filter((r) => ['unknown', 'reported'].includes(r.pricing_status)).length);
+    }
+  });
+
+  await withDb('An unchanged page costs nothing, and every writer is noticed', async (db, file) => {
+    insertRequestBatch(db, sampleEvents(50, now));
+    const server = await startServer({ port: 0, dbPath: file, enableSyncLoop: false, quiet: true });
+    const other = new DatabaseSync(file);
+    try {
+      const ask = async (route, tag) => fetch(`http://127.0.0.1:${server.ports[0]}${route}`, tag ? { headers: { 'If-None-Match': tag } } : {});
+      for (const route of ['/api/overview?view=dashboard', '/api/context-live', '/api/accounts/compare', '/api/check-in']) {
+        // The minute belongs to the tag, so a test that crosses one asks again.
+        let first, again;
+        for (let i = 0; i < 2 && again?.status !== 304; i++) {
+          first = await ask(route);
+          assert.equal(first.status, 200);
+          again = await ask(route, first.headers.get('etag'));
+        }
+        assert.equal(again.status, 304, route);
+        assert.equal(await again.text(), '');
+        other.exec('UPDATE requests SET output_tokens = output_tokens + 1 WHERE id = 1');
+        assert.equal((await ask(route, first.headers.get('etag'))).status, 200, `${route} after another process wrote`);
+      }
+      const whole = await (await ask('/api/overview')).json();
+      const page = await (await ask('/api/overview?view=dashboard')).json();
+      for (const key of ['kpis', 'byModel', 'bySource', 'timeseries', 'perRequestStats']) assert.deepEqual(page[key], whole[key], key);
+      assert.ok(whole.swarmTrees && whole.byAccount && whole.heatmap && !page.swarmTrees, 'scripts still get the full answer');
+    } finally {
+      other.close();
+      await server.close();
     }
   });
 }

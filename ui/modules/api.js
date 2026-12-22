@@ -25,6 +25,10 @@ function buildUrl(path, params) {
   return url;
 }
 
+/** Last answer per path. The server says 304 while nothing was written, and the page then
+ *  gets the very same object back, so it has nothing to draw. */
+const lastAnswers = new Map();
+
 export async function api(path, { method = 'GET', body, params, timeoutMs = 20000 } = {}) {
   const url = buildUrl(path, params);
   const rel = `${url.pathname}${url.search}`;
@@ -39,18 +43,24 @@ export async function api(path, { method = 'GET', body, params, timeoutMs = 2000
     init.headers['Content-Type'] = 'application/json';
     init.body = JSON.stringify(body);
   }
+  const last = method === 'GET' ? lastAnswers.get(path) : null;
+  const known = last?.rel === rel ? last : null;
+  if (known) init.headers['If-None-Match'] = known.tag;
   let res;
   try {
     res = await fetch(rel, { ...init, signal: init.signal || (AbortSignal.timeout ? AbortSignal.timeout(timeoutMs) : undefined) });
   } catch (err) {
     throw new ApiError(err && err.name === 'TimeoutError' ? 'timeout' : 'network', 0, null);
   }
+  if (known && res.status === 304) return known.data;
   const text = await res.text();
   const data = safeJson(text, null);
   if (!res.ok || (data && data.ok === false)) {
     const msg = (data && (data.detail || data.error || data.title)) || res.statusText || 'request failed';
     throw new ApiError(String(msg), res.status, data);
   }
+  const tag = res.headers.get('etag');
+  if (method === 'GET' && tag && data) lastAnswers.set(path, { rel, tag, data });
   return data ?? {};
 }
 
