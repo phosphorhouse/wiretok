@@ -2335,6 +2335,13 @@ export function buildFilterClause(filters = {}, tableAlias = '') {
     params.push(String(sessionId));
   }
 
+  if (filters.checkInRow) {
+    // SQLite row-value IS also matches the unassigned (NULL session) group.
+    clauses.push(`(${pfx}account_id, ${pfx}source_tool, ${pfx}session_id, ${pfx}model_id) IS
+      (SELECT account_id, source_tool, session_id, model_id FROM requests WHERE id = ?)`);
+    params.push(Number(filters.checkInRow));
+  }
+
   const statusFilter = filters.status ? String(filters.status).trim().toLowerCase() : '';
   if (statusFilter && statusFilter !== 'all') {
     if (statusFilter === 'ok' || statusFilter === 'success') {

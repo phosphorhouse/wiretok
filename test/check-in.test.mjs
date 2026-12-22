@@ -2,8 +2,10 @@ import { sandbox } from './isolated-home.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { openDatabase, closeDatabase, upsertQuotaSnapshots, upsertQuotaSnapshot } from '../src/db/index.mjs';
+import { openDatabase, closeDatabase, insertRequestBatch, listRequests, upsertQuotaSnapshots, upsertQuotaSnapshot } from '../src/db/index.mjs';
+import { startServer } from '../src/server/server.mjs';
 import { runSyncAll } from '../src/collectors/index.mjs';
+import { getCheckIn } from '../src/db/check-in.mjs';
 import { quotaOutlook } from '../src/db/quota-outlook.mjs';
 
 export async function runCheckInSuite(check) {
@@ -66,5 +68,80 @@ export async function runCheckInSuite(check) {
       const rows = quotaOutlook(db, now);
       assert.deepEqual(rows.map(r => [r.source, r.samples, r.eta]), [['codex', 3, at(10)]]);
     }
+  });
+
+  const turn = { source_tool: 'codex', session_id: 'orchard-run', account_id: 'orchard',
+    model_id: 'gpt-6-astra', input_tokens: 1000, output_tokens: 10, plan_type: 'api',
+    created_at: at(-3), title: 'Private title', workspace: 'private-path' };
+
+  await withDb('Check-in excludes replayed hops, probes, future rows and events through the checkpoint', db => {
+    insertRequestBatch(db, [
+      { ...turn, dedup_key: 'marked', created_at: at(-5) },
+      { ...turn, dedup_key: 'fresh', billed_cost_usd: 0.125 },
+      { ...turn, dedup_key: 'future', created_at: at(1) },
+      { ...turn, dedup_key: 'probe', is_probe: 1 },
+      { ...turn, dedup_key: 'hop', merged_into_id: 2 },
+      { ...turn, dedup_key: 'missing', model_id: 'future-id' },
+    ]);
+    upsertQuotaSnapshot(db, sample(-1, 0));
+    const report = getCheckIn(db, { after: at(-5), now });
+    assert.deepEqual([report.requests, report.billed, report.unknown, report.tokens], [2, 0.125, 1, 2020]);
+    assert.doesNotMatch(JSON.stringify(report), /orchard|Private title|private-path/);
+    assert.equal(report.quotas[0].state, 'exhausted');
+    assert.equal(getCheckIn(db, { after: report.to, now: now + 1 }).requests, 0);
+    assert.equal(getCheckIn(db, { after: at(-15000), now }).clipped, true);
+    assert.equal(getCheckIn(db, { hours: 'junk', now }).from, at(-360));
+  });
+
+  await withDb('Check-in ranks outstanding failures, separates recovery and opens the same request group', db => {
+    insertRequestBatch(db, [
+      { ...turn, dedup_key: 'recovered', status_code: 503, created_at: at(-4) },
+      { ...turn, dedup_key: 'success' },
+      { ...turn, dedup_key: 'other', model_id: 'gpt-6-sol' },
+      { ...turn, dedup_key: 'older', session_id: null, created_at: at(-80) },
+      { ...turn, dedup_key: 'failure', session_id: null, status: 'error:429', billed_cost_usd: 0.3 },
+      { ...turn, dedup_key: 'peer', account_id: 'birch', session_id: null },
+    ]);
+    const { groups, from, to, errors } = getCheckIn(db, { now, hours: 1, privacy: false });
+    assert.equal(errors, 2);
+    assert.equal(groups.length, 4);
+    assert.deepEqual([groups[0].account, groups[0].lastFailed, groups[0].code, groups[0].errorCost], ['orchard', true, 429, 0.3]);
+    assert.equal(groups.find(g => g.requests === 2).lastFailed, false);
+    assert.deepEqual(listRequests(db, { checkInRow: groups[0].id, from, to }).items.map(r => r.dedup_key), ['failure']);
+  });
+
+  await withDb('Check-in compares the first and last five successful turns of one model only', db => {
+    const events = Array.from({ length: 10 }, (_, i) => ({ ...turn, dedup_key: `turn-${i}`, created_at: at(i - 15),
+      input_tokens: i < 5 ? 500 : 8000, cache_write_tokens: 500, cache_read_tokens: i < 5 ? 9000 : 1500,
+      ttft_ms: i < 5 ? 500 : 3500, latency_ms: 5000 }));
+    insertRequestBatch(db, [...events, { ...turn, dedup_key: 'other-model', model_id: 'gpt-6-sol' },
+      { ...turn, dedup_key: 'ignored', status_code: 500 }]);
+    const report = getCheckIn(db, { now });
+    const group = report.groups.find(g => g.model === turn.model_id);
+    assert.deepEqual(group.cache, [90, 15]);
+    assert.deepEqual(group.ttft, [500, 3500]);
+    assert.ok(group.list[1] > group.list[0]);
+    assert.equal(report.groups.find(g => g.requests === 1).cache, null);
+  });
+
+  await check('Check-in HTTP drill-down and export share the same bounded group and masked account', async () => {
+    const srv = await startServer({ port: 0, dbPath: path.join(sandbox, 'check-in.sqlite'), enableSyncLoop: false, quiet: true });
+    const read = async url => {
+      const res = await fetch(`http://127.0.0.1:${srv.ports[0]}/api/${url}`);
+      assert.equal(res.status, 200);
+      return res.json();
+    };
+    try {
+      insertRequestBatch(srv.db, [{ ...turn, dedup_key: 'in' }, { ...turn, dedup_key: 'out', created_at: at(-120) },
+        { ...turn, dedup_key: 'neighbor', session_id: 'orchard-other' }]);
+      const report = await read('check-in?hours=1');
+      assert.equal(report.groups.length, 2);
+      assert.doesNotMatch(JSON.stringify(report), /orchard|Private title|private-path/);
+      const { groups, from, to } = await read('check-in?hours=1&privacyMask=0');
+      const match = groups.find(g => g.session === turn.session_id);
+      const scope = new URLSearchParams({ checkInRow: match.id, from, to });
+      assert.deepEqual((await read(`requests?${scope}`)).rows.map(r => r.dedup_key), ['in']);
+      assert.equal((await read(`export?${scope}`)).exported_requests, 1);
+    } finally { await srv.close(); }
   });
 }

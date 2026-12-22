@@ -21,6 +21,7 @@ import {
   maskWorkspacePath,
 } from '../contracts.mjs';
 import * as dbApi from '../db/index.mjs';
+import { getCheckIn } from '../db/check-in.mjs';
 import { deleteForensicsMeta, getForensicCaptureById, listForensicsMeta, upsertForensicsMeta } from '../db/queries.mjs';
 import {
   COLLECTORS,
@@ -280,6 +281,7 @@ function parseFilters(searchParams) {
     'source',
     'workspace',
     'sessionId',
+    'checkInRow',
     'q',
     'search',
     'status',
@@ -1056,6 +1058,15 @@ export async function startServer(opts = {}) {
         sseHub.closeLanClients();
         const status = await lanAuth.disable();
         sendJson(res, 200, { ok: true, ...status });
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/check-in') {
+        const params = reqUrl.searchParams;
+        sendJson(res, 200, getCheckIn(db, {
+          hours: params.get('hours'), after: params.get('after'),
+          privacy: !loopback || params.get('privacyMask') !== '0',
+        }));
         return;
       }
 
