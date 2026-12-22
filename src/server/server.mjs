@@ -79,6 +79,8 @@ const NEEDS_TOTALS = new Set([
   '/api/overview', '/api/requests', '/api/accounts', '/api/accounts/compare', '/api/models',
   '/api/sync/status', '/api/identity', '/api/warnings',
 ]);
+/** How long a page waits for them after an upgrade, before it gets the slower answer from plain SQL. */
+const TOTALS_WAIT_MS = 2500;
 const SSE_HEARTBEAT_MS = 15000;
 const SSE_MAX_CLIENTS = 16;
 const ALLOWED_METHODS_HEADER = 'GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS';
@@ -1001,7 +1003,9 @@ export async function startServer(opts = {}) {
         return;
       }
 
-      if (method === 'GET' && NEEDS_TOTALS.has(pathname)) await totalsReady();
+      if (method === 'GET' && NEEDS_TOTALS.has(pathname)) {
+        await Promise.race([totalsReady(), new Promise((resolve) => { setTimeout(resolve, TOTALS_WAIT_MS).unref(); })]);
+      }
 
       // Health endpoint (redacts upstream URL for non-loopback clients)
       if (method === 'GET' && pathname === '/api/health') {

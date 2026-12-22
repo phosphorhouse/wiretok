@@ -24,7 +24,7 @@ const MAX_ZONES = 2;
 const STEP = 40;
 const STEP_MS = 80;
 /** Bump when a slot stores or judges something differently; every slot is then built again. */
-const FORMAT = '3';
+const FORMAT = '4';
 
 /** Columns whose change makes a slot stale. */
 const TRACKED = [
@@ -55,7 +55,7 @@ const AT = Object.fromEntries([...WHOLE, ...BROKEN].map((key, i) => [key, i]));
 const SAMPLES = ['cost', 'ttft', 'tps', 'latency', 'reasoning'];
 
 /** True for a time that has a certain place. The CASE keeps text like 'now' away from strftime(). */
-const placedSql = (col) => `CASE WHEN ${col} >= '2020-01-01T00:00:00.000Z' AND ${col}
+const placedSql = (col) => `CASE WHEN ${col} >= '2020-01-01T00:00:00.000Z' AND ${col} < '9999' AND ${col}
   GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9].[0-9][0-9][0-9]Z'
   AND substr(${col}, 12, 2) < '24' THEN strftime('%Y-%m-%dT%H:%M:%fZ', ${col}) IS ${col} ELSE 0 END`;
 const PLACED = placedSql('created_at');
@@ -358,12 +358,13 @@ export function refreshUsageIndex(db, limit = STEP) {
     if (performance.now() - started > STEP_MS && limit <= STEP) break;
   }
   const blocked = { left: stale.length, blocked: true };
+  const { timeout } = db.prepare('PRAGMA busy_timeout').get();
   try {
     db.exec('PRAGMA busy_timeout = 0; BEGIN IMMEDIATE');
   } catch {
     return blocked; // busy: another process is writing
   } finally {
-    db.exec('PRAGMA busy_timeout = 5000');
+    db.exec(`PRAGMA busy_timeout = ${timeout}`);
   }
   try {
     // Somebody wrote while the parts were added up: they may be old, so the next step does them again.
@@ -434,7 +435,8 @@ function openZone(db, timeZone) {
 
   zone.unsaved = new Map(staleSlots(db, STEP).map((slot) => [slot, buildSlot(db, slot)]));
   let seen = zone.seen;
-  for (const { slot, rev } of db.prepare('SELECT slot, rev FROM usage_slots WHERE rev > ?').all(zone.seen)) {
+  // An unsaved slot also makes its day forget: after a rollback it may carry a number that was passed over here.
+  for (const { slot, rev } of db.prepare('SELECT slot, rev FROM usage_slots WHERE rev > ? OR rev = 0').all(zone.seen)) {
     const date = zone.dayOf(slot * SLOT_MS);
     let day = zone.days.get(date);
     if (!day) zone.days.set(date, (day = { date, first: slot, last: slot, part: null }));
@@ -457,11 +459,9 @@ function readDay(db, zone, day, first = day.first, last = day.last) {
   // What is not saved may still be taken back, so it is never kept in memory.
   const whole = !parts.length && first <= day.first && last >= day.last;
   if (whole && day.part) return day.part;
-  if (day.first <= day.last) {
-    const rows = db.prepare('SELECT slot, cells FROM usage_slots WHERE slot BETWEEN ? AND ? AND rev > 0')
-      .all(Math.max(first, day.first), Math.min(last, day.last));
-    for (const { slot, cells } of rows) if (mine(slot)) parts.push([slot, decode(cells) ?? buildSlot(db, slot)]);
-  }
+  const rows = db.prepare('SELECT slot, cells FROM usage_slots WHERE slot BETWEEN ? AND ? AND rev > 0')
+    .all(Math.max(first, day.first), Math.min(last, day.last));
+  for (const { slot, cells } of rows) if (mine(slot)) parts.push([slot, decode(cells) ?? buildSlot(db, slot)]);
   const part = mergeParts(parts.sort((a, b) => a[0] - b[0]).map(([, p]) => p));
   if (whole) day.part = part;
   return part;
@@ -476,6 +476,7 @@ export function warmUsageIndex(db, timeZone, limit = 5) {
   }) ?? 0;
 }
 
+const toIso = (ms) => (Number.isNaN(ms) ? null : new Date(ms).toISOString());
 const UTC_ISO = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
 /** Filters that the index does not know are answered by the plain SQL in queries.mjs. */
 const OTHER_FILTERS = [
@@ -502,7 +503,8 @@ export function readUsage(db, filters = {}, timeZone = lastZone(db)) {
   if ((from && !UTC_ISO.test(from)) || (to && !UTC_ISO.test(to))) return null;
   const fromMs = from ? Date.parse(from) : -Infinity;
   const toMs = to ? Date.parse(to) : Infinity;
-  if (Number.isNaN(fromMs) || Number.isNaN(toMs)) return null;
+  // SQL compares text, so only a date that really exists means the same here.
+  if ((from && toIso(fromMs) !== from) || (to && toIso(toMs) !== to)) return null;
 
   const read = (zone) => readPeriod(db, zone, filters, { from, to, fromMs, toMs, timeZone });
   try {
@@ -521,16 +523,10 @@ function readPeriod(db, zone, filters, { from, to, fromMs, toMs, timeZone }) {
   const edge = (start, end) => {
     if (start <= end) days.push({ date: zone.dayOf(start), part: buildPart(rowsBetween(db, start, end, true)) });
   };
-  const iso = (ms) => new Date(ms).toISOString();
-  if (from && fromMs % SLOT_MS) edge(from, iso(Math.min(toMs, first * SLOT_MS - 1)));
-  const dates = new Map(zone.days);
-  for (const slot of zone.unsaved.keys()) {
-    const date = zone.dayOf(slot * SLOT_MS);
-    if (!dates.has(date)) dates.set(date, { date, first: Infinity, last: -Infinity });
-  }
-  for (const day of dates.values()) days.push({ date: day.date, part: readDay(db, zone, day, first, last) });
+  if (from && fromMs % SLOT_MS) edge(from, toIso(Math.min(toMs, first * SLOT_MS - 1)));
+  for (const day of zone.days.values()) days.push({ date: day.date, part: readDay(db, zone, day, first, last) });
   if (to && (toMs + 1) % SLOT_MS && !(from && fromMs % SLOT_MS && first > last + 1)) {
-    edge(iso(Math.max(fromMs, (last + 1) * SLOT_MS)), to);
+    edge(toIso(Math.max(fromMs, (last + 1) * SLOT_MS)), to);
   }
   days.push(...unplacedDays(db, filters.from ? String(filters.from).trim() : '', to, timeZone));
 
