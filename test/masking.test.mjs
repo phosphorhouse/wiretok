@@ -349,16 +349,19 @@ export async function runMaskingSuite(check) {
     const last = winHome('LastOwner', 'last.gguf');
     const folder = ['C:', 'models', 'atlas', 'weights.gguf'].join('\\');
     // What the version before stored for these names.
-    const madeByOld = { [owner]: 'cusersoldownermodelsqwen.gguf', [last]: 'cuserslastownerlast.gguf' };
+    const dated = winHome('DateOwner', 'models', 'qwen-20250514-high');
+    // The ingest route applied the rule twice, so this one lost its date as well.
+    const madeByOld = { [owner]: 'cusersoldownermodelsqwen.gguf', [last]: 'cuserslastownerlast.gguf', [dated]: 'cusersdateownermodelsqwen' };
     const file = await store('old-model-names', (db) => {
       insertRequestBatch(db, [
         ...requests(3, { model: owner, session_id: 'old' }), ...requests(1, { model: 'atlas', session_id: 'normal' }), ...requests(1, { model: folder, model_id: 'atlas', session_id: 'runner' }),
         ...requests(1, { model: 'weights.gguf', session_id: 'other' }), ...requests(1, { model: 'x@y.test', model_id: 'gpt-5', session_id: 'mail' }),
-        ...requests(1, {}).flatMap((row) => Array.from({ length: 5001 }, (_, i) => ({ ...row, dedup_key: `filler:${i}`, model: `a-${i}@20250514` }))), ...requests(1, { model: last, session_id: 'last' }),
+        ...requests(1, {}).flatMap((row) => Array.from({ length: 5001 }, (_, i) => ({ ...row, dedup_key: `filler:${i}`, model: `a-${i}@20250514` }))), ...requests(1, { model: last, session_id: 'last' }), ...requests(1, { model: dated, session_id: 'dated' }),
       ].map((row) => ({ ...row, model_id: row.model_id === 'claude-opus-5-6' ? undefined : row.model_id })));
       for (const [raw, id] of Object.entries(madeByOld)) db.prepare('UPDATE requests SET model_id = ? WHERE model_raw = ?').run(id, raw);
       db.prepare('UPDATE sessions SET primary_model_id = ? WHERE session_id = ?').run(madeByOld[owner], 'old');
       db.prepare('UPDATE sessions SET primary_model_id = ? WHERE session_id = ?').run(madeByOld[last], 'last');
+      db.prepare('UPDATE sessions SET primary_model_id = ? WHERE session_id = ?').run(madeByOld[dated], 'dated');
       for (const [id, price] of [['atlas', 17.25], ['weights.gguf', 9], ['priced-private', 3]]) updateModel(db, id, { input_per_1m: price });
       db.prepare("UPDATE models SET model_id = ? WHERE model_id = 'priced-private'").run(madeByOld[owner]);
       db.exec("DELETE FROM meta WHERE key = 'v05_model_ids'");
@@ -369,13 +372,13 @@ export async function runMaskingSuite(check) {
         const pairs = (sql) => Object.fromEntries(db.prepare(sql).all().map((row) => Object.values(row)));
         return {
           requests: pairs("SELECT session_id, model_id FROM requests WHERE session_id != 'plain'"), sessions: pairs("SELECT session_id, primary_model_id FROM sessions WHERE session_id != 'plain'"),
-          prices: pairs("SELECT model_id, input_per_1m FROM models WHERE source = 'custom'"), leaks: /oldowner|lastowner/i.test(exportData(db, {}, 'csv')),
+          prices: pairs("SELECT model_id, input_per_1m FROM models WHERE source = 'custom'"), leaks: /oldowner|lastowner|dateowner/i.test(exportData(db, {}, 'csv')),
         };
       } finally {
         closeDatabase(db, file);
       }
     };
-    const models = { old: 'qwen.gguf', normal: 'atlas', runner: 'atlas', other: 'weights.gguf', mail: 'gpt-5', last: 'last.gguf' };
+    const models = { old: 'qwen.gguf', normal: 'atlas', runner: 'atlas', other: 'weights.gguf', mail: 'gpt-5', last: 'last.gguf', dated: 'qwen' };
     const expected = { requests: models, sessions: models, prices: { atlas: 17.25, 'weights.gguf': 9, [madeByOld[owner]]: 3 }, leaks: false };
     assert.deepEqual(snapshot(), expected);
     assert.deepEqual(snapshot(), expected, 'opening it again changes nothing');
@@ -385,9 +388,9 @@ export async function runMaskingSuite(check) {
     const note = 'Quarterly contract with SampleCustomer';
     const file = await store('shared-export', (db) => {
       insertRequestBatch(db, [
-        ...requests(1, { status: `failed: ${note}` }), ...requests(1, { status: 'ok', effort: note, agent_name: note, combo_name: note, endpoint: note, completed_at: note }), ...requests(1, { status: 'error:429' }),
+        ...requests(1, { status: `failed: ${note}` }), ...requests(1, { status: 'ok', provider: note, effort: note, agent_name: note, combo_name: note, endpoint: note, completed_at: note }), ...requests(1, { status: 'error:429' }),
       ].map((row) => ({ ...row, account_id: 'person@share.test' })));
-      upsertQuotaSnapshots(db, [{ account_id: 'person@share.test', source_tool: 'omniroute', window_key: '5h', provider: 'demo', remaining_pct: 9, status: note, reset_at: note, captured_at: new Date().toISOString(), raw_json: { note } }]);
+      upsertQuotaSnapshots(db, [{ account_id: 'person@share.test', source_tool: 'omniroute', window_key: '5h', provider: note, remaining_pct: 9, status: note, reset_at: note, captured_at: new Date().toISOString(), raw_json: { note } }]);
       upsertAccountIntel(db, [{ account_id: 'person@share.test', source_tool: 'omniroute', metadata_json: { note } }]);
       updateAccount(db, 'person@share.test', { display_name: note, group_name: note });
     });
@@ -445,9 +448,18 @@ export async function runMaskingSuite(check) {
       // The answer to "masking off" is the first open one. A page keeps it for its next save.
       const opened = parse(await (await send('settings', { privacy_mask: false })).text());
       assert.deepEqual(opened.context_window_overrides, both);
+      // The other spelling of a setting goes through the same check.
+      const saveShown = async () => (await send('settings?privacyMask=1', { contextWindowOverrides: parse(await read('local', 'settings?privacyMask=1')).context_window_overrides })).status;
+      const overrides = async () => parse(await read('local', 'settings?privacyMask=0')).context_window_overrides;
+      assert.deepEqual([await saveShown(), await overrides()], [409, both]);
+      const single = { 'ft:alpha@org.test': 4096, ordinary: 8192 };
+      await send('settings?privacyMask=0', { context_window_overrides: single });
+      assert.deepEqual([await saveShown(), await overrides()], [200, single]);
       updateAccount(db, people[0], { display_name: null, daily_budget_usd: null, monthly_fee_usd: null, email_or_label: 'mail' });
       const emptied = accounts().find((row) => row.account_id === people[0]);
       assert.deepEqual([emptied.display_name, emptied.daily_budget_usd, emptied.monthly_fee_usd, emptied.monthly_budget_usd, emptied.group_name, emptied.email_or_label], ['', 0, 0, 120, 'Team', 'mail']);
+      for (const plan_type of ['api', 'subscription']) updateAccount(db, people[1], { plan_type });
+      assert.equal(accounts().find((row) => row.account_id === people[1]).monthly_fee_usd, 20, 'a change of the plan keeps the fee');
     });
   });
 

@@ -2852,10 +2852,8 @@ export function updateAccount(db, accountId, patch = {}) {
   // A missing field stays as it is, null empties it.
   const amount = (value, before) => (value === undefined ? before : Number(value ?? 0));
   const text = (value, before) => (value === undefined ? before : String(value ?? '').trim());
-  const monthlyFee = amount(
-    patch.monthly_fee_usd !== undefined ? patch.monthly_fee_usd : patch.subscription_fee_usd,
-    planChanged && planType !== 'subscription' ? 0 : current.monthly_fee_usd
-  );
+  // The fee stays when the plan changes. It only counts while the plan is a subscription.
+  const monthlyFee = amount(patch.monthly_fee_usd !== undefined ? patch.monthly_fee_usd : patch.subscription_fee_usd, current.monthly_fee_usd);
   const dailyBudget = amount(patch.daily_budget_usd, current.daily_budget_usd);
   const monthlyBudget = amount(patch.monthly_budget_usd, current.monthly_budget_usd);
   const emailOrLabel = text(patch.email_or_label, current.email_or_label);
@@ -4832,5 +4830,5 @@ export function exportData(db, filters = {}, format = 'json', cover = maskPrivat
     bySource: overview.bySource,
     requests: items,
   };
-  return JSON.stringify(privacyMask ? forSharing(cover(data)) : data, null, 2);
+  return JSON.stringify(privacyMask ? cover(forSharing(data)) : data, null, 2);
 }
