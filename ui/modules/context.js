@@ -1,9 +1,8 @@
 /* Context window model + the 3-segment card shared by Overview and the HUD. */
 import { el, setText } from './dom.js';
 import { icon } from '../icons.js';
-import { springNumber } from './motion.js';
 import { t } from './store.js';
-import { fmtCtxTokens, fmtWindow, fmtPct, fmtSpeed, fmtInt, fmtMs, harnessName, shortModel, levelFor } from './format.js';
+import { fmtCost, fmtCtxTokens, fmtWindow, fmtPct, fmtSpeed, fmtInt, fmtMs, harnessName, shortModel, levelFor } from './format.js';
 import { badge, attachTip } from './ui.js';
 import { toast } from './toasts.js';
 
@@ -31,6 +30,10 @@ export function normalizeSession(s) {
     peak: n(s.peak_context_tokens) ?? used,
     peakPct: n(s.peak_utilization_pct),
     requests: n(s.total_requests),
+    listCost: n(s.total_api_list_cost_usd),
+    meteredCost: n(s.total_billed_cost_usd),
+    unpriced: n(s.unpriced_requests),
+    unbilled: n(s.unbilled_requests),
     ttft: n(s.latest_ttft_ms),
     window: windowSize,
     nominal: n(s.nominal_context_window),
@@ -90,11 +93,18 @@ export function contextCard({ compact = false, actions } = {}) {
   const head = el('div', { class: 'ctx-top' }, el('h2', { class: 'ctx-label' }, t('ctx.title')), title, modelBadge, tierBadge, actions || null);
 
   const usedNum = el('span', { 'data-testid': 'ctx-used-pct' });
-  const used = el('div', { class: 'ctx-used' }, usedNum, el('small', null, t('ctx.used')));
+  const usedLabel = el('small', null, t('ctx.used'));
+  const used = el('div', { class: 'ctx-used' }, usedNum, usedLabel);
+  const listCost = el('strong', { 'data-testid': 'session-list-cost' });
+  const meteredCost = el('strong', { 'data-testid': 'session-metered-cost' });
+  const costs = compact ? null : el('div', { class: 'ctx-costs' },
+    el('div', null, el('span', null, t('ctx.listCost')), listCost),
+    el('div', null, el('span', null, t('ctx.billedCost')), meteredCost));
   const usedTokens = el('b');
   const windowTokens = el('b');
   const windowBadge = el('span', { class: 'badge', tabIndex: 0 });
-  const total = el('div', { class: 'ctx-total' }, el('span', null, usedTokens, ' ', t('ctx.of'), ' ', windowTokens, ' ', t('unit.tokens')), windowBadge);
+  const limit = el('span', null, ' ', t('ctx.of'), ' ', windowTokens);
+  const total = el('div', { class: 'ctx-total' }, el('span', null, usedTokens, limit, ' ', t('unit.tokens')), windowBadge);
   attachTip(windowBadge, () => t('ctx.windowTip'));
 
   const sInstr = el('i', { class: 's-instr' });
@@ -162,14 +172,20 @@ export function contextCard({ compact = false, actions } = {}) {
       );
 
   const emptyNote = el('p', { class: 't-3 fs-sm', hidden: true }, t('ctx.empty'));
-  const root = el('div', { class: 'ctx-card', 'data-testid': 'context-card' }, head, el('div', { class: 'ctx-stat' }, used, total), barNode, legend, notice, foot, emptyNote, metaStrip);
+  const readings = el('div', { class: 'ctx-stat' }, compact ? [used, total] : [el('div', null, used, total), costs]);
+  const root = el('div', { class: 'ctx-card', 'data-testid': 'context-card' }, head, readings, barNode, legend, notice, foot, emptyNote, metaStrip);
 
   root.update = (s) => {
     const has = Boolean(s && s.window > 0);
     emptyNote.hidden = has;
-    for (const node of [legend, foot, barNode]) node.style.opacity = has ? '1' : '0.45';
+    setText(emptyNote, t(s ? 'ctx.missingLimit' : 'ctx.empty'));
+    limit.hidden = barNode.hidden = legend.hidden = !has;
+    readings.hidden = foot.hidden = !s;
+    if (metaStrip) metaStrip.hidden = !s;
+    if (!has) barNode.removeAttribute('aria-valuenow');
     if (!s) {
       setText(title, t('ctx.noSession'));
+      title.removeAttribute('title');
       setText(usedNum, '--');
       setText(usedTokens, '--');
       setText(windowTokens, '--');
@@ -190,11 +206,19 @@ export function contextCard({ compact = false, actions } = {}) {
     title.title = s.title;
     const pctDigits = s.pct > 0 && s.pct < 10 ? 1 : 0;
     const winSize = s.window;
-    springNumber(usedNum, s.pct, (v) => `${Math.max(0, v).toFixed(pctDigits).replace(/\.0$/, '')}%`);
-    springNumber(usedTokens, s.used, (v) => fmtCtxTokens(v, winSize));
+    const lvl = levelFor(s.pct, s.warn, s.crit);
+    root.dataset.level = has ? lvl : 'unknown';
+    setText(usedNum, has ? fmtPct(s.pct, pctDigits) : '--');
+    const label = s.pct >= 100 ? 'ctx.full' : lvl === 'ok' ? 'ctx.used' : `ctx.${lvl}`;
+    setText(usedLabel, t(has ? label : 'ctx.window.unknown'));
+    setText(usedTokens, fmtCtxTokens(s.used, winSize));
     setText(windowTokens, fmtWindow(winSize));
-    windowBadge.hidden = !s.windowSource;
-    setText(windowBadge, `${fmtWindow(s.window)} ${windowSourceLabel(s.windowSource)}`);
+    if (costs) {
+      setText(listCost, fmtCost(s.listCost, s.unpriced, s.requests));
+      setText(meteredCost, fmtCost(s.meteredCost, s.unbilled, s.requests));
+    }
+    windowBadge.hidden = !has || !s.windowSource;
+    setText(windowBadge, windowSourceLabel(s.windowSource));
     windowBadge.className = 'badge ' + (s.windowSource === 'calibrated' ? 'accent' : s.windowSource === 'override' ? 'cyan' : '');
 
     const modelText = [harnessName(s.source), shortModel(s.model), s.effort].filter((x) => x && x !== '--').join(' · ');
@@ -208,10 +232,10 @@ export function contextCard({ compact = false, actions } = {}) {
     const b = Math.min(1 - a, Math.max(0, s.conv / w));
     barNode.style.setProperty('--a', a.toFixed(4));
     barNode.style.setProperty('--b', b.toFixed(4));
-    barNode.setAttribute('aria-valuenow', s.pct.toFixed(1));
+    if (has) barNode.setAttribute('aria-valuenow', Math.min(100, s.pct).toFixed(1));
     tickWarn.style.left = `${s.warn}%`;
     tickCrit.style.left = `${s.crit}%`;
-    const hasTarget = s.compactTarget !== null && s.compactTarget > 0 && w > 0;
+    const hasTarget = s.compactTarget !== null && s.compactTarget > 0 && has;
     const tPct = hasTarget ? (s.compactTargetPct ?? (s.compactTarget / w) * 100) : null;
     tickTarget.hidden = !(hasTarget && tPct > 0 && tPct <= 100);
     if (!tickTarget.hidden) {
@@ -237,16 +261,13 @@ export function contextCard({ compact = false, actions } = {}) {
       copyCompactBtn.className = 'btn btn-sm copy-compact-btn ' + (s.overCompactTarget ? 'btn-danger' : 'btn-ghost');
     }
 
-    springNumber(legendVals.instr, s.instr, (v) => fmtCtxTokens(v, winSize));
-    springNumber(legendVals.conv, s.conv, (v) => fmtCtxTokens(v, winSize));
-    springNumber(legendVals.free, s.free, (v) => fmtCtxTokens(v, winSize));
+    for (const key of ['instr', 'conv', 'free']) setText(legendVals[key], fmtCtxTokens(s[key], winSize));
 
     notice.hidden = !s.compacted;
     setText(noticeText, t('ctx.compacted'));
     noticeCount.hidden = !s.compactions;
     setText(noticeCount.lastChild, t('ctx.compactions', { n: s.compactions }));
 
-    const lvl = levelFor(s.pct, s.warn, s.crit);
     etaChip.hidden = !(s.eta !== null && s.growth > 0);
     etaChip.className = 'badge ' + (lvl === 'crit' ? 'coral' : lvl === 'warn' ? 'amber' : '');
     setText(etaChip.lastChild, t('ctx.eta', { n: s.eta ?? '--', g: fmtCtxTokens(s.growth, winSize) }));

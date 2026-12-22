@@ -9,7 +9,7 @@ import { sparkline, heatmap, hbars } from '../charts.js';
 import { card, segmented, badge, button, bar, setBar, emptyState, skeletonLines, iconButton, attachTip, hideTip, kvList } from '../ui.js';
 import { toast } from '../toasts.js';
 import {
-  fmtTokens, fmtInt, fmtPct, fmtMoney, fmtMult, fmtRelative, fmtMs, fmtSpeed,
+  fmtTokens, fmtInt, fmtPct, fmtMoney, fmtCost, fmtMult, fmtRelative, fmtMs, fmtSpeed,
   harnessName, shortModel, levelFor, HARNESS_IDS,
 } from '../format.js';
 
@@ -85,26 +85,30 @@ function mount(root, ctx) {
 
   /* ---------------- burn rate */
   const burnMetrics = {};
-  const burnDefs = [
+  function metricGrid(defs) {
+    return el('div', { class: 'metric-grid' }, defs.map(([key, label]) => {
+      const value = el('div', { class: key === 'ttft' ? 'm-value burn-timing' : 'm-value' }, '--');
+      burnMetrics[key] = value;
+      return el('div', { class: 'metric' }, el('div', { class: 'm-label', title: label }, label), value);
+    }));
+  }
+  const burnGrid = metricGrid([
     ['tokens5h', t('burn.tokens5h')],
     ['rate', t('burn.rate')],
     ['cost5h', t('burn.cost5h')],
     ['req5h', t('burn.requests5h')],
+  ]);
+  const periodGrid = metricGrid([
     ['savings', t('burn.cacheSavings')],
     ['ttft', t('timing4.burnLabel')],
-  ];
-  const burnGrid = el(
-    'div',
-    { class: 'metric-grid' },
-    burnDefs.map(([k, label]) => {
-      const v = el('div', { class: k === 'ttft' ? 'm-value burn-timing' : 'm-value' }, '--');
-      burnMetrics[k] = v;
-      return el('div', { class: 'metric' }, el('div', { class: 'm-label', title: label }, label), v);
-    })
-  );
+  ]);
   const savingsBar = bar(0, 'cyan');
   const savingsNote = el('div', { class: 'gauge-top' });
-  const burnCard = card({ title: t('burn.title'), sub: t('burn.sub'), body: [burnGrid, el('hr', { class: 'divider' }), el('div', { class: 'gauge' }, savingsNote, savingsBar)], cls: 'span-4' });
+  const burnCard = card({
+    title: t('burn.title'), cls: 'span-4',
+    body: [burnGrid, el('hr', { class: 'divider' }), el('h3', { class: 'section-label' }, t('burn.period')),
+      periodGrid, el('div', { class: 'gauge mt-8' }, savingsNote, savingsBar)],
+  });
 
   /* ---------------- top models + sources */
   const modelsSlot = el('div');
@@ -112,9 +116,11 @@ function mount(root, ctx) {
   const sourcesSlot = el('div');
   const sourcesCard = card({ title: t('overview.bySource'), body: sourcesSlot, cls: 'span-5' });
 
+  const stale = el('p', { class: 'notice span-12', role: 'status', hidden: true }, t('overview.stale'));
   const grid = el(
     'div',
     { class: 'grid' },
+    stale,
     el('div', { class: 'span-12 ctx-split' }, hero, sessionsCard),
     el('div', { class: 'span-12' }, kpiRow),
     el('div', { class: 'span-12' }, harnessCard),
@@ -129,7 +135,7 @@ function mount(root, ctx) {
   let syncStatus = null;
 
   /* ---------------- renderers */
-  function renderContext() {
+  function renderContext(selectionOnly = false) {
     const live = state.data.live;
     if (!live) {
       ctxCard.update(null);
@@ -150,6 +156,13 @@ function mount(root, ctx) {
     backLive.hidden = !isPinned;
     viewReqs.disabled = !current;
 
+    if (selectionOnly) {
+      for (const btn of sessionList.querySelectorAll('button')) {
+        btn.setAttribute('aria-pressed', String(btn.dataset.session === current?.id));
+      }
+      return;
+    }
+    const focusId = sessionList.contains(document.activeElement) ? document.activeElement.dataset.session : null;
     clear(sessionList);
     const shown = all.slice(0, Math.max(state.prefs.recentLimit, active.length));
     if (!shown.length) {
@@ -169,6 +182,7 @@ function mount(root, ctx) {
             {
               type: 'button',
               class: 'session-item',
+              dataset: { session: s.id },
               'aria-pressed': current && current.id === s.id ? 'true' : 'false',
               title: s.title,
               onclick: () => setPrefs({ pinnedSession: s.id }),
@@ -184,6 +198,10 @@ function mount(root, ctx) {
           )
         )
       );
+    }
+    if (focusId) {
+      const buttons = sessionList.querySelectorAll('button');
+      Array.from(buttons).find(btn => btn.dataset.session === focusId)?.focus({ preventScroll: true });
     }
   }
 
@@ -214,19 +232,23 @@ function mount(root, ctx) {
       requests: p50 != null ? `p50 TTFT ${fmtMs(p50)}` : avg != null ? t('kpi.sub.ttft', { v: fmtMs(avg) }) : t('kpi.sub.period'),
       tokens: t('kpi.sub.io', { i: fmtTokens(k.inputTokens), o: fmtTokens(k.outputTokens) }),
       cache: t('kpi.sub.cacheRead', { v: fmtTokens(k.cacheReadTokens) }),
-      list: t('kpi.sub.avgReq', { v: fmtMoney(k.avgCostPerRequestUsd) }),
-      paid: Number(k.subscriptionFeesUsd) > 0 ? t('kpi.sub.subs', { v: fmtMoney(k.subscriptionFeesUsd) }) : t('kpi.sub.metered'),
-      mult: values.mult ? t('kpi.sub.mult') : t('kpi.sub.multNone'),
+      list: k.unpriced_requests ? t('cost.missing', { n: fmtInt(k.unpriced_requests) }) : t('kpi.sub.avgReq', { v: fmtMoney(k.avgCostPerRequestUsd) }),
+      paid: k.unbilled_requests ? t('cost.missing', { n: fmtInt(k.unbilled_requests) }) : Number(k.subscriptionFeesUsd) > 0 ? t('kpi.sub.subs', { v: fmtMoney(k.subscriptionFeesUsd) }) : t('kpi.sub.metered'),
+      mult: k.unpriced_requests ? t('cost.incomplete') : values.mult ? t('kpi.sub.mult') : t('kpi.sub.multNone'),
     };
     const series = (ov.timeseries || []).slice(-30);
     for (const [key, node] of Object.entries(kpiNodes)) {
       const v = values[key];
-      if (v === null || v === undefined) setText(node.value, '--');
-      else springNumber(node.value, v, node.def.fmt);
+      const missing = key === 'list' ? k.unpriced_requests : key === 'paid' ? k.unbilled_requests : 0;
+      setText(node.value, missing === values.requests && missing > 0 ? t('wire4.unknown') : v == null ? '--' : node.def.fmt(v));
       setText(node.sub, subs[key]);
-      if (node.def.spark && node.sparkSig !== series.length + ':' + (series.at(-1)?.date || '')) {
-        node.sparkSig = series.length + ':' + (series.at(-1)?.date || '');
-        node.sparkSlot.replaceChildren(sparkline(series.map((d) => d[node.def.spark]), { cls: node.def.tone || '' }));
+      node.sub.classList.toggle('t-amber', missing > 0);
+      if (!node.def.spark) continue;
+      const points = series.map(d => d[node.def.spark]);
+      const pointKey = points.join(',');
+      if (node.renderedPoints !== pointKey) {
+        node.renderedPoints = pointKey;
+        node.sparkSlot.replaceChildren(sparkline(points, { cls: node.def.tone || '' }));
       }
     }
   }
@@ -291,9 +313,10 @@ function mount(root, ctx) {
     const k = ov.kpis || {};
     springNumber(burnMetrics.tokens5h, r.tokens, (v) => fmtTokens(v));
     springNumber(burnMetrics.rate, r.burn_rate_tok_min, (v) => `${fmtTokens(v)}/min`);
-    springNumber(burnMetrics.cost5h, r.api_list_cost_usd, (v) => fmtMoney(v));
+    setText(burnMetrics.cost5h, fmtCost(r.api_list_cost_usd, r.unpriced_requests, r.requests));
     springNumber(burnMetrics.req5h, r.requests, fmtInt);
-    springNumber(burnMetrics.savings, k.cacheSavingsUsd, (v) => fmtMoney(v, { compact: true }));
+    setText(burnMetrics.savings, fmtCost(k.cacheSavingsUsd, k.unpriced_requests, k.totalRequests));
+    savingsNote.hidden = savingsBar.hidden = Boolean(k.unpriced_requests);
     setText(burnMetrics.ttft, `${fmtMs(k.p50_ttft_ms ?? k.p50TtftMs)} · ${fmtSpeed(k.p50_tps ?? k.p50Tps)}`);
     burnMetrics.ttft.title = t('timing4.burnScope');
     const list = Number(k.apiListCostUsd) || 0;
@@ -313,7 +336,7 @@ function mount(root, ctx) {
     const models = (ov.byModel || []).slice().sort((a, b) => (b.total_tokens || 0) - (a.total_tokens || 0)).slice(0, 8);
     modelsSlot.replaceChildren(
       models.length
-        ? hbars(models.map((m) => ({ label: shortModel(m.display_name || m.model_id), value: m.total_tokens, display: `${fmtTokens(m.total_tokens)} · ${fmtMoney(m.api_list_cost_usd, { compact: true })}` })))
+        ? hbars(models.map((m) => ({ label: shortModel(m.display_name || m.model_id), value: m.total_tokens, display: `${fmtTokens(m.total_tokens)} · ${fmtCost(m.api_list_cost_usd, m.unpriced_requests, m.requests)}` })))
         : emptyState(t('empty.noData'))
     );
     const sources = (ov.bySource || []).slice().sort((a, b) => (b.total_tokens || 0) - (a.total_tokens || 0)).slice(0, 8);
@@ -324,7 +347,12 @@ function mount(root, ctx) {
     );
   }
 
+  function renderStatus() {
+    stale.hidden = !state.data.overviewError && !state.data.liveError;
+  }
+
   function renderAll() {
+    renderStatus();
     renderContext();
     renderKpis();
     renderHarnesses();
@@ -339,7 +367,10 @@ function mount(root, ctx) {
 
   return {
     update(keys) {
-      if (keys.some((k) => k === 'data.live' || k === 'prefs.pinnedSession' || k === 'status.paused' || k === 'prefs.recentLimit')) renderContext();
+      if (keys.includes('data.overviewError') || keys.includes('data.liveError')) renderStatus();
+      if (keys.some((k) => k === 'prefs.currency' || k === 'data.settings' || k === 'data.live' || k === 'prefs.pinnedSession' || k === 'status.paused' || k === 'prefs.recentLimit')) {
+        renderContext(keys.length === 1 && keys[0] === 'prefs.pinnedSession');
+      }
       if (keys.includes('prefs.recentLimit')) countSeg.set(String(state.prefs.recentLimit));
       if (keys.some((k) => k === 'data.overview' || k === 'prefs.currency')) {
         renderKpis();

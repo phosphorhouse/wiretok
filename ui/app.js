@@ -37,6 +37,8 @@ function fillIcons(root = document) {
 const navItems = VIEWS.map((v) => {
   const label = el('span', { class: 'nav-label' });
   const a = el('a', { class: 'nav-item', href: `#/${v.id}`, dataset: { view: v.id }, 'data-testid': `nav-${v.id}` }, icon(v.icon, { size: 18 }), label, el('kbd', { class: 'nav-key', 'aria-hidden': 'true' }, v.key));
+  a.shortLabel = el('span', { class: 'nav-short', 'aria-hidden': 'true' });
+  a.appendChild(a.shortLabel);
   a.labelNode = label;
   navRoot.appendChild(a);
   return a;
@@ -111,10 +113,16 @@ if (/Mac|iPhone|iPad/.test(navigator.platform || '')) setText($('#palette-kbd'),
 
 function renderChrome() {
   const p = state.prefs;
+  $('#sidebar').setAttribute('aria-label', t('nav.primary'));
+  $('#nav').setAttribute('aria-label', t('nav.sections'));
+  eraSeg.setAttribute('aria-label', t('header.timeframe'));
+  themeSeg.setAttribute('aria-label', t('header.theme'));
+  langSeg.setAttribute('aria-label', t('header.language'));
   for (const a of navItems) {
     const label = t('nav.' + a.dataset.view);
     setText(a.labelNode, label);
-    a.removeAttribute('aria-label');
+    setText(a.shortLabel, t('nav.short.' + a.dataset.view));
+    a.setAttribute('aria-label', label);
     a.title = label;
   }
   eraSeg.setLabels([t('era.live'), t('era.7d'), t('era.30d'), t('era.all')]);
@@ -282,13 +290,14 @@ async function loadSettings() {
 async function loadLive() {
   try {
     const live = await getFirst(['/api/live-context', '/api/context-live'], { recentLimit: state.prefs.recentLimit, privacyMask: state.prefs.privacy ? 1 : 0 });
+    if (state.data.liveError) setData('liveError', false);
     setData('live', live);
     if (typeof live.collectionPaused === 'boolean' && live.collectionPaused !== state.paused) setStatus({ paused: live.collectionPaused });
     if (dockHud) dockHud.feed({ live });
     checkAlerts(live);
     return live;
   } catch {
-    // intentional: keep last good live-context snapshot across transient poll hiccups
+    setData('liveError', true);
     return null;
   }
 }
@@ -296,6 +305,7 @@ async function loadLive() {
 async function loadOverview() {
   try {
     const ov = await get('/api/overview', { ...filterParams(), timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone });
+    if (state.data.overviewError) setData('overviewError', null);
     setData('overview', ov);
     if (state.prefs.era === 'all') setData('heat', ov.heatmap || ov.timeseries || []);
   } catch (err) {

@@ -1146,9 +1146,26 @@ try {
           assert.ok(await modes.count() >= 2, 'Expected a choice of forensic modes');
           assert.deepEqual(await modes.evaluateAll(buttons => buttons
             .filter(b => b.scrollWidth > b.clientWidth + 2).map(b => b.textContent)), []);
+          const checkMobileWidth = async () => {
+            assert.ok(await mobile.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `Overflow on ${mobile.url()}`);
+          };
+          await checkMobileWidth();
+          await mobile.getByTestId('nav-settings').click();
+          await mobile.getByTestId('seg-settings-tab').getByRole('button').nth(1).click();
+          for (const id of ['inp-override-key', 'inp-override-size', 'inp-compact-pattern']) {
+            const field = mobile.locator(`#${id}`);
+            await field.waitFor();
+            assert.ok((await field.boundingBox()).width > 160, `Cramped mobile input: ${id}`);
+          }
+          await checkMobileWidth();
+          const overviewLink = mobile.getByTestId('nav-overview');
+          const box = await overviewLink.boundingBox();
+          assert.ok(box && box.y >= 0 && box.y + box.height <= 812, 'Mobile navigation must be in reach');
+          await overviewLink.click();
+          await mobile.getByTestId('ctx-hero').waitFor();
           await mobile.close();
 
-          const page = await browser.newPage({ locale: 'en-US', viewport: { width: 1920, height: 1200 } });
+          const page = await browser.newPage({ locale: 'tr-TR', viewport: { width: 1920, height: 1200 } });
           await page.goto(`${base}/#/overview`, { waitUntil: 'domcontentloaded' });
           const heading = page.getByRole('heading', { level: 1 });
           await page.getByRole('heading', { name: 'Overview', exact: true }).waitFor();
@@ -1158,11 +1175,17 @@ try {
           await page.getByRole('button', { name: 'TR', exact: true }).click();
           await page.getByRole('heading', { name: 'Genel Bakış', exact: true }).waitFor();
           assert.equal(await html.getAttribute('lang'), 'tr');
+          await page.getByRole('button', { name: 'İstekleri gör' }).waitFor();
           await page.getByRole('button', { name: 'EN', exact: true }).click();
           assert.equal(await heading.textContent(), 'Overview');
 
+          // The view remounts asynchronously after the chrome changes language.
+          await page.getByRole('button', { name: 'View Requests' }).waitFor();
           const sessionButtons = page.getByTestId('sessions-rail').locator('li button');
-          await sessionButtons.first().click();
+          await sessionButtons.first().press('Enter');
+          assert.ok(await sessionButtons.first().evaluate(b => b === document.activeElement));
+          assert.match(await page.getByTestId('session-list-cost').textContent(), /\$[0-9]/);
+          assert.match(await page.getByTestId('session-metered-cost').textContent(), /\$[0-9]/);
           assert.equal(await sessionButtons.first().getAttribute('aria-pressed'), 'true');
           assert.deepEqual(await sessionButtons.evaluateAll(buttons => buttons.filter(b =>
             b.querySelector('.session-main').getBoundingClientRect().right >
@@ -1173,6 +1196,14 @@ try {
           assert.deepEqual(await kpis.evaluateAll(values => values.filter(el =>
             el.getBoundingClientRect().height > parseFloat(getComputedStyle(el).lineHeight) * 1.55
           ).map(el => el.textContent)), []);
+          const eras = page.getByTestId('seg-era').getByRole('button');
+          const stale = page.getByText('Could not refresh usage.', { exact: false });
+          await page.route('**/api/overview?*', route => route.fulfill({ status: 503, body: '{}' }));
+          await eras.nth(1).click();
+          await stale.waitFor();
+          await page.unroute('**/api/overview?*');
+          await eras.last().click();
+          await stale.waitFor({ state: 'hidden' });
           await page.getByRole('button', { name: 'View Requests' }).click();
           const chip = page.getByTestId('req-session-chip');
           await chip.waitFor();

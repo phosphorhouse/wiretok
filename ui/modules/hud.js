@@ -5,7 +5,7 @@ import { el, setText, clear } from './dom.js';
 import { icon } from '../icons.js';
 import { getFirst, post, openStream } from './api.js';
 import { state, setPrefs, t, subscribe, broadcast, onBroadcast, resolvedTheme } from './store.js';
-import { springNumber, reducedMotion } from './motion.js';
+import { reducedMotion } from './motion.js';
 import { normalizeSession, contextCard, copyCompactCommand } from './context.js';
 import { fmtCtxTokens, fmtWindow, fmtSpeed, fmtPct, fmtCountdown, shortModel, harnessName, levelFor } from './format.js';
 import { bar, setBar } from './ui.js';
@@ -154,9 +154,10 @@ export function mountHud(root, { embedded = false, onOpenDashboard } = {}) {
     const lvl = session ? levelFor(session.pct, session.warn, session.crit) : 'idle';
     const running = Boolean(session && (session.running || activeIds.has(session.id)));
     dot.className = `dot ${state.paused ? 'idle' : lvl === 'crit' ? 'crit' : lvl === 'warn' ? 'warn' : 'ok'}${running && !state.paused ? ' live' : ''}`;
+    miniBar.hidden = !session?.window;
     if (session) {
       const digits = session.pct > 0 && session.pct < 10 ? 1 : 0;
-      springNumber(pctText, session.pct, (v) => `${Math.max(0, v).toFixed(digits).replace(/\.0$/, '')}%`);
+      setText(pctText, session.window ? fmtPct(session.pct, digits) : '--');
       setText(tokText, `${fmtCtxTokens(session.used, session.window)}/${fmtWindow(session.window)}`);
       const w = session.window || 1;
       const a = Math.min(1, Math.max(0, session.instr / w));

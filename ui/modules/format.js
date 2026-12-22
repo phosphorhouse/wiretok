@@ -28,6 +28,32 @@ function trimZeros(s) {
   return s.includes('.') ? s.replace(/\.?0+$/, '') : s;
 }
 
+const BINARY_K_WINDOWS = new Set([16, 32, 64, 128, 256, 512, 1024, 2048]);
+const BINARY_M_WINDOWS = new Set([1, 2, 4, 8, 16]);
+const MIN_WINDOW = 1024;
+const MAX_WINDOW = 100_000_000;
+
+/** Parse window strings like "200K", "512K", "1M", "524288" into an integer token count. */
+export function parseWindowTokens(raw) {
+  const cleaned = String(raw ?? '').trim().replace(/[,\s_]+/g, '');
+  if (!cleaned) return null;
+  const match = /^(\d+(?:\.\d+)?)([kKmM])?$/.exec(cleaned);
+  if (!match) return null;
+  const num = Number(match[1]);
+  if (!Number.isFinite(num) || num <= 0) return null;
+  const suffix = match[2] ? match[2].toLowerCase() : '';
+  let tokens;
+  if (suffix === 'k') {
+    tokens = BINARY_K_WINDOWS.has(num) ? num * 1024 : Math.round(num * 1000);
+  } else if (suffix === 'm') {
+    tokens = BINARY_M_WINDOWS.has(num) ? num * 1048576 : Math.round(num * 1000000);
+  } else {
+    tokens = Math.round(num);
+  }
+  if (!Number.isFinite(tokens) || tokens < MIN_WINDOW || tokens > MAX_WINDOW) return null;
+  return tokens;
+}
+
 const BINARY_WINDOWS = new Set([16384, 32768, 65536, 131072, 262144, 524288, 1048576, 2097152, 4194304, 8388608]);
 
 export function isBinaryWindow(value) {
@@ -86,6 +112,13 @@ export function fxRate() {
   return Number(d.settings?.fx_usd_try || d.settings?.fxUsdTry || d.overview?.fxUsdTry || 0) || 0;
 }
 
+/** A missing price is neither a zero rate nor a complete subtotal. */
+export function fmtCost(usd, missing, requests) {
+  if (!missing) return fmtMoney(usd, { compact: true });
+  if (missing === requests) return t('wire4.unknown');
+  return t('cost.partial', { v: fmtMoney(usd, { compact: true }) });
+}
+
 /** Money in the preferred currency. Falls back to USD when no FX rate is known. */
 export function fmtMoney(usd, { compact = false } = {}) {
   const v = num(usd);
@@ -99,7 +132,7 @@ export function fmtMoney(usd, { compact = false } = {}) {
     const sym = useTry ? '₺' : '$';
     return sym + fmtTokens(amount);
   }
-  const digits = abs > 0 && abs < 1 ? 3 : 2;
+  const digits = abs > 0 && abs < 0.001 ? Math.min(8, 1 - Math.floor(Math.log10(abs))) : abs > 0 && abs < 1 ? 3 : 2;
   try {
     return new Intl.NumberFormat(locale(), { style: 'currency', currency, minimumFractionDigits: digits, maximumFractionDigits: digits }).format(amount);
   } catch {
@@ -202,10 +235,10 @@ export function harnessName(id, { knownOnly = false } = {}) {
   return Object.hasOwn(HARNESS_NAMES, id) ? HARNESS_NAMES[id] : (!knownOnly && id ? String(id) : '--');
 }
 
-/** Short model badge: strips provider prefixes, date suffixes, and -preview tags. */
+/** Short model badge: strips provider prefixes, and date suffixes. */
 export function shortModel(id) {
   if (!id) return '--';
-  return String(id).replace(/^models\//, '').replace(/-\d{8}$/, '').replace(/-preview$/, '');
+  return String(id).replace(/^models\//, '').replace(/-\d{8}$/, '');
 }
 
 export function levelFor(pct, warn = 65, crit = 80) {

@@ -5,27 +5,21 @@ import { get, post, patch } from '../api.js';
 import { state, t, setData, eraParams } from '../store.js';
 import { card, badge, button, emptyState, skeletonLines, toggleRow } from '../ui.js';
 import { toast } from '../toasts.js';
-import { fmtTokens, fmtInt, fmtMoney, fmtWindow } from '../format.js';
+import { fmtTokens, fmtInt, fmtMoney, fmtWindow, parseWindowTokens } from '../format.js';
 
 /** "200K" / "1M" / "524288" -> number, or null when empty, NaN when invalid. */
 export function parseWindow(text) {
-  const s = String(text || '').trim().toUpperCase().replace(/[\s,_]/g, '');
-  if (!s) return null;
-  const m = s.match(/^(\d+(?:\.\d+)?)([KM]?)$/);
-  if (!m) return NaN;
-  const base = Number(m[1]);
-  const binaryK = [32, 64, 128, 256, 512, 1024, 2048].includes(base);
-  const value = m[2] === 'M' ? base * 1024 * 1024 : m[2] === 'K' ? base * (binaryK ? 1024 : 1000) : base;
-  return value >= 1024 && value <= 100 * 1024 * 1024 ? Math.round(value) : NaN;
+  if (!String(text ?? '').trim()) return null;
+  return parseWindowTokens(text) ?? NaN;
 }
 
 function price(v) {
   const x = Number(v);
-  if (!Number.isFinite(x) || x <= 0) return '--';
+  if (v == null || !Number.isFinite(x) || x < 0) return '--';
   return fmtMoney(x);
 }
 
-function mount(root) {
+function mount(root, ctx) {
   let models = null;
   let query = '';
   let usedOnly = false;
@@ -75,7 +69,7 @@ function mount(root) {
       const res = await patch('/api/settings', { context_window_overrides: next });
       setData('settings', { ...(state.data.settings || {}), ...(res || {}), context_window_overrides: res?.context_window_overrides || next });
       toast(value === null ? t('models.overrideCleared') : t('models.overrideSaved'), 'ok');
-      renderTable();
+      ctx.refresh();
     } catch (err) {
       toast(t('error.generic', { e: err.message }), 'err');
       if (input) input.focus();
@@ -90,7 +84,7 @@ function mount(root) {
       inputmode: 'numeric',
       placeholder: t('models.overridePlaceholder'),
       'aria-label': `${t('models.override')}: ${m.model_id}`,
-      value: current ? fmtWindow(current) : '',
+      value: current ? String(current) : '',
       style: { width: '96px' },
     });
     const commit = () => {
@@ -105,8 +99,11 @@ function mount(root) {
       saveOverride(m.model_id, parsed, input);
     };
     input.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') commit();
-      if (e.key === 'Escape') input.value = current ? fmtWindow(current) : '';
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        input.blur(); // change commits once, including keyboard edits
+      }
+      if (e.key === 'Escape') input.value = current ? String(current) : '';
     });
     input.addEventListener('change', commit);
     return input;

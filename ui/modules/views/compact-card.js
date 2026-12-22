@@ -548,7 +548,7 @@ export function createCompactBudgetsCard({ currentSettings, saveSettings, parseW
       el('div', { class: 'row' }, el('span', { class: 'section-label' }, t('settings.compact.presets')), presetButtons),
       el(
         'div',
-        { class: 'row mt-14', style: { alignItems: 'flex-end' } },
+        { class: 'row limit-form mt-14' },
         el('label', { class: 'field grow', for: 'inp-compact-pattern' }, el('span', null, t('settings.compact.patternLabel')), patInput),
         el('label', { class: 'field', for: 'inp-compact-tokens' }, el('span', null, t('settings.compact.tokensLabel')), tokInput),
         addBtn

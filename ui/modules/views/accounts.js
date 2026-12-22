@@ -5,7 +5,7 @@ import { getFirst, patch } from '../api.js';
 import { state, t, setData, filterParams } from '../store.js';
 import { card, badge, button, iconButton, bar, emptyState, skeletonLines, confidenceBadge, segmented } from '../ui.js';
 import { toast, modal } from '../toasts.js';
-import { fmtTokens, fmtInt, fmtPct, fmtMoney, fmtMult, fmtCountdown, harnessName, shortModel } from '../format.js';
+import { fmtTokens, fmtInt, fmtPct, fmtMoney, fmtCost, fmtMult, fmtCountdown, harnessName, shortModel } from '../format.js';
 
 const n = (v) => (v === null || v === undefined || v === '' ? null : Number(v));
 
@@ -123,7 +123,10 @@ function mount(root, ctx) {
           effective_paid_usd: list.reduce((s, a) => s + Number(a.effective_paid_usd ?? a.billed_cost_usd ?? 0), 0),
         }
       : null);
-    setText(totals, tot ? t('accounts.totals', { n: fmtInt(tot.account_count), v: fmtMoney(tot.api_list_cost_usd, { compact: true }), p: fmtMoney(tot.effective_paid_usd ?? tot.billed_cost_usd, { compact: true }) }) : '');
+    const missing = list.reduce((sum, a) => sum + (a.unpriced_requests || 0), 0);
+    const unbilled = list.reduce((sum, a) => sum + (a.unbilled_requests || 0), 0);
+    const requests = list.reduce((sum, a) => sum + a.total_requests, 0);
+    setText(totals, tot ? t('accounts.totals', { n: fmtInt(tot.account_count), v: fmtCost(tot.api_list_cost_usd, missing, requests), p: fmtCost(tot.effective_paid_usd ?? tot.billed_cost_usd, unbilled, requests) }) : '');
     compareBtn.disabled = selected.size < 2;
     setText(compareBtn.lastChild, selected.size >= 2 ? t('accounts.compareN', { n: selected.size }) : t('accounts.compare'));
     clearBtn.hidden = selected.size === 0;
@@ -166,15 +169,15 @@ function mount(root, ctx) {
       el(
         'div',
         { class: 'metric-grid' },
-        metric(t('accounts.apiList'), fmtMoney(a.api_list_cost_usd, { compact: true })),
-        metric(t('accounts.paid'), fmtMoney(a.effective_paid_usd ?? a.billed_cost_usd, { compact: true })),
+        metric(t('accounts.apiList'), fmtCost(a.api_list_cost_usd, a.unpriced_requests, a.total_requests)),
+        metric(t('accounts.paid'), fmtCost(a.effective_paid_usd ?? a.billed_cost_usd, a.unbilled_requests, a.total_requests)),
         metric(t('accounts.mult'), fmtMult(a.list_value_multiplier), 't-accent'),
         metric(t('accounts.cacheHit'), fmtPct(a.cache_hit_pct, 1)),
         metric(t('accounts.burn'), a.burn_rate_tok_min ? `${fmtTokens(a.burn_rate_tok_min)}/min` : '--'),
         metric(t('accounts.tokens'), fmtTokens(a.total_tokens))
       ),
       tops.length
-        ? el('div', { class: 'stack', style: { gap: '4px' } }, el('span', { class: 'section-label' }, t('accounts.topModels')), tops.map((m) => el('div', { class: 'hbar-top' }, el('span', { class: 'hbar-name' }, shortModel(m.model_id)), el('span', { class: 'hbar-val' }, `${fmtTokens(m.total_tokens)} · ${fmtMoney(m.api_list_cost_usd, { compact: true })}`))))
+        ? el('div', { class: 'stack', style: { gap: '4px' } }, el('span', { class: 'section-label' }, t('accounts.topModels')), tops.map((m) => el('div', { class: 'hbar-top' }, el('span', { class: 'hbar-name' }, shortModel(m.model_id)), el('span', { class: 'hbar-val' }, `${fmtTokens(m.total_tokens)} · ${fmtCost(m.api_list_cost_usd, m.unpriced_requests, m.requests)}`))))
         : null
     );
   }
@@ -209,8 +212,8 @@ function mount(root, ctx) {
       [t('accounts.plan'), (a) => planLabel(a)],
       [t('accounts.quota5h'), (a) => (n(a.quota_5h_remaining_pct) === null ? '--' : t('accounts.used', { p: fmtPct(100 - a.quota_5h_remaining_pct) }))],
       [t('accounts.quota7d'), (a) => (n(a.quota_7d_remaining_pct) === null ? '--' : t('accounts.used', { p: fmtPct(100 - a.quota_7d_remaining_pct) }))],
-      [t('accounts.apiList'), (a) => fmtMoney(a.api_list_cost_usd)],
-      [t('accounts.paid'), (a) => fmtMoney(a.effective_paid_usd ?? a.billed_cost_usd)],
+      [t('accounts.apiList'), (a) => fmtCost(a.api_list_cost_usd, a.unpriced_requests, a.total_requests)],
+      [t('accounts.paid'), (a) => fmtCost(a.effective_paid_usd ?? a.billed_cost_usd, a.unbilled_requests, a.total_requests)],
       [t('accounts.mult'), (a) => fmtMult(a.list_value_multiplier)],
       [t('accounts.cacheHit'), (a) => fmtPct(a.cache_hit_pct, 1)],
       [t('accounts.burn'), (a) => (a.burn_rate_tok_min ? `${fmtTokens(a.burn_rate_tok_min)}/min` : '--')],

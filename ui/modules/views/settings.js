@@ -8,16 +8,12 @@ import {
 } from '../ui.js';
 import { toast, confirmDialog } from '../toasts.js';
 import {
-  fmtBytes, fmtRelative, fmtDateTime, fmtInt, harnessName, HARNESS_IDS, fmtWindow,
+  fmtBytes, fmtRelative, fmtDateTime, fmtInt, harnessName, HARNESS_IDS, parseWindowTokens,
 } from '../format.js';
 import { createCompactBudgetsCard } from './compact-card.js';
 
 const TABS = ['collection', 'context', 'appearance', 'maintenance'];
 const POLL_PRESETS_MS = [2000, 4000, 6000, 10000, 15000, 30000, 60000, 120000, 300000];
-const BINARY_K_WINDOWS = new Set([16, 32, 64, 128, 256, 512, 1024, 2048]);
-const BINARY_M_WINDOWS = new Set([1, 2, 4, 8, 16]);
-const MIN_WINDOW = 1024;
-const MAX_WINDOW = 100_000_000;
 
 function isSafeKey(k) {
   return k !== '__proto__' && k !== 'constructor' && k !== 'prototype';
@@ -31,27 +27,6 @@ function safePlainMap(raw) {
     out[k] = v;
   }
   return out;
-}
-
-/** Parse window strings like "200K", "512K", "1M", "524288" into an integer token count. */
-function parseWindowTokens(raw) {
-  const cleaned = String(raw ?? '').trim().replace(/[,\s_]+/g, '');
-  if (!cleaned) return null;
-  const match = /^(\d+(?:\.\d+)?)([kKmM])?$/.exec(cleaned);
-  if (!match) return null;
-  const num = Number(match[1]);
-  if (!Number.isFinite(num) || num <= 0) return null;
-  const suffix = match[2] ? match[2].toLowerCase() : '';
-  let tokens;
-  if (suffix === 'k') {
-    tokens = BINARY_K_WINDOWS.has(num) ? num * 1024 : Math.round(num * 1000);
-  } else if (suffix === 'm') {
-    tokens = BINARY_M_WINDOWS.has(num) ? num * 1048576 : Math.round(num * 1000000);
-  } else {
-    tokens = Math.round(num);
-  }
-  if (!Number.isFinite(tokens) || tokens < MIN_WINDOW || tokens > MAX_WINDOW) return null;
-  return tokens;
 }
 
 function formatPollOption(ms) {
@@ -604,7 +579,7 @@ function mount(root, ctx, params = {}) {
       const editInput = el('input', {
         type: 'text',
         class: 'input mono',
-        value: fmtWindow(val),
+        value: String(val),
         'aria-label': `${t('settings.ctx.colTokens')}: ${key}`,
       });
       const saveRow = async () => {
@@ -691,7 +666,7 @@ function mount(root, ctx, params = {}) {
       noticeBox(t('settings.ctx.precedenceNote'), { info: true }),
       el(
         'div',
-        { class: 'row mt-14', style: { alignItems: 'flex-end' } },
+        { class: 'row limit-form mt-14' },
         el('label', { class: 'field grow', for: 'inp-override-key' }, el('span', null, t('settings.ctx.keyLabel')), overrideKeyInput),
         el('label', { class: 'field', for: 'inp-override-size' }, el('span', null, t('settings.ctx.sizeLabel')), overrideSizeInput),
         addOverrideBtn

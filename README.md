@@ -54,7 +54,13 @@ No cloud sync. No binary patches. Zero npm runtime packages.
 - **Event-Driven Watcher (`fs.watch`) & Backfill:** Replaces fixed polling with debounced non-recursive directory watching and adaptive idle backoff (`3s -> 15s -> 60s -> 120s` when no UI clients are attached). Includes idempotent UPDATE-only `backfill-timing` (with automatic SQLite backup) and `doctor [--fix]` for UTF-8 BOM detection/repair.
 - **Native Rust Hook (`wiretok-hook.exe`, `277 KB`):** Optional zero-tokio lifecycle hook covering all 6 Antigravity hook events (`p50` ~`7.9ms` direct) with automatic fallback to `capture.mjs`, zero tool-argument logging, and compact-policy parity (`Off` by default).
 - **SSE Lab v2 (Waterfall, ITL, Model Tests & A/B Duel):** Adds per-frame `timeline` inspection, phase `waterfall` (`connect`/`wait`/`TTFR`/`reasoning`/`TTFA`/`decode`), inter-token latency (`ITL`) jitter charts with `>= 2s` stall markers, buffered fake-stream detection, 7 built-in + custom **Model Tests** (Expected vs. Actual cards), paired **A/B Endpoint Duel** (`1..5` runs), zero-secret saved profiles, redacted JSON/Markdown export, live loopback-only stream preview, and Tee Proxy routing snippets.
-- **Full Localization & Lighter Binaries:** `806` translated keys across `EN | TR | 中文` (automated parity + icon completeness check in `npm test`), symmetric `3x3` Maintenance grid, and fat-LTO Windows binaries (`Wiretok.exe` `4.22 MB`, `wiretok-scan.exe` `290 KB`, `wiretok-hook.exe` `277 KB`).
+- **Full Localization & Lighter Binaries:** English by default, with Turkish and Chinese available in Settings (automated parity + icon completeness check in `npm test`), symmetric `3x3` Maintenance grid, and fat-LTO Windows binaries (`Wiretok.exe` `4.22 MB`, `wiretok-scan.exe` `290 KB`, `wiretok-hook.exe` `277 KB`).
+
+### Reading the dashboard
+
+- Select a session in **Overview** to pin its readings. An override in **Models** or **Settings → Context & Alerts** takes precedence over the tool’s reported limit. Without either, Wiretok falls back to calibration, harness defaults or the catalog. Antigravity uses checkpoint calibration or its 512K default unless overridden. An unknown limit shows the token count without a percentage.
+- Session list cost uses the model’s API rates. Metered cost uses reported charges when available, otherwise an estimate. Fixed subscription fees belong to period totals, not individual sessions. Missing quotes show as unknown or partial rather than borrowing a similar model’s rates.
+- Cached input and reasoning are counted once. Cache share is reads divided by all input, including cache writes. The activity calendar groups requests by the browser’s local date.
 
 ## Highlights from v0.3
 
@@ -177,7 +183,7 @@ The core runtime uses native Node 22+ APIs (`node:sqlite`, `node:http`, `node:cr
 ## CLI Quick Reference
 
 ```bash
-node --no-warnings bin/wiretok.mjs status --era live     # Summary tokens, cache hit %, list vs. paid cost
+node --no-warnings bin/wiretok.mjs status --era live     # Summary tokens, cache hit %, list vs. estimated spend
 node --no-warnings bin/wiretok.mjs live                  # Active 3-segment context, 512K headroom & compaction ETA
 node --no-warnings bin/wiretok.mjs accounts --era all    # Per-account usage, quotas & plan comparison
 node --no-warnings bin/wiretok.mjs sync --all            # Incremental sync across all local harnesses
@@ -197,7 +203,11 @@ node --no-warnings bin/wiretok.mjs web --port 19840      # Launch local dashboar
 
 **Wiretok**, Antigravity 2.0, OpenCode, Claude Code, Codex CLI, OmniRoute, 9Router, Cherry Studio, Grok Build (eski Cursor), GitHub Copilot CLI, SillyTavern ve Hermes Agent kullanımlarınızı tamamen yerel olarak (`127.0.0.1`) izleyen sıfır bağımlılıklı bağlam penceresi, token, önbellek, hız ve maliyet konsoludur. Hiçbir OAuth/API anahtarını okumaz, uygulama ikililerine dokunmaz ve yasaklanma riski oluşturmaz.
 
-`v0.4` sürümüyle birlikte Antigravity `GENERIC` araç dönüşleri ve `PreToolUse`/`PostToolUse` zamanlaması, `180 sn` üstü uyku TTFT uç değer temizliği, `OmniRoute`/`Cherry Studio` bekleme ve akıl yürütme süre ayrımı, `SillyTavern` dal kopyası tekilleştirme, olay tabanlı `fs.watch` izleyici, yedekli `backfill-timing` ve `doctor --fix` (UTF-8 BOM kontrolü), `277 KB` yerel Rust `wiretok-hook.exe` kancası ve gelişmiş SSE Lab v2 (aşama waterfall, ITL gecikme grafiği, sahte akış tespiti, Beklenen/Alınan model testleri, A/B düello, anahtarsız profil kaydı, temizlenmiş JSON/Markdown dışa aktarım) eklendi. `Wiretok.exe` `4.22 MB` ve `EN | TR | 中文` arayüzü `806` çeviri anahtarıyla sunuluyor (`auto-compact` varsayılan olarak kapalıdır).
+`v0.4` sürümüyle birlikte Antigravity `GENERIC` araç dönüşleri ve `PreToolUse`/`PostToolUse` zamanlaması, `180 sn` üstü uyku TTFT uç değer temizliği, `OmniRoute`/`Cherry Studio` bekleme ve akıl yürütme süre ayrımı, `SillyTavern` dal kopyası tekilleştirme, olay tabanlı `fs.watch` izleyici, yedekli `backfill-timing` ve `doctor --fix` (UTF-8 BOM kontrolü), `277 KB` yerel Rust `wiretok-hook.exe` kancası ve gelişmiş SSE Lab v2 (aşama waterfall, ITL gecikme grafiği, sahte akış tespiti, Beklenen/Alınan model testleri, A/B düello, anahtarsız profil kaydı, temizlenmiş JSON/Markdown dışa aktarım) eklendi. `Wiretok.exe` `4.22 MB` boyutundadır. Arayüz varsayılan olarak İngilizce açılır. Ayarlardan Türkçe veya Çince seçebilirsiniz (`auto-compact` varsayılan olarak kapalıdır).
+
+**Genel Bakış** ekranında bir oturum seçerek değerlerini sabitleyin. **Modeller** veya **Ayarlar** bölümünde belirlediğiniz sınır, aracın bildirdiği sınırdan önceliklidir. İkisi de yoksa kalibrasyon, araç varsayılanı veya model kataloğu kullanılır. Antigravity için özel bir sınır yoksa kalibrasyon veya 512K varsayılanı kullanılır. Sınır bilinmiyorsa yüzde gösterilmez.
+
+Oturumun liste tutarı API tarifesine göre hesaplanır. Kullanım tutarı için varsa sağlayıcının bildirdiği ücret, yoksa tahmin kullanılır. Sabit abonelik ücretleri yalnızca dönem toplamına eklenir. Eksik fiyatlar bilinmeyen veya kısmi tutar olarak gösterilir. Önbelleğe alınan girdi ve akıl yürütme tokenları bir kez sayılır. Önbellek oranı, okunan tokenların yazmalar dahil tüm girdiye oranıdır. Takvim tarayıcının yerel saat dilimini kullanır.
 
 </details>
 

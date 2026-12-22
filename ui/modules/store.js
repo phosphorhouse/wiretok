@@ -8,7 +8,7 @@ const LANGS = ['en', 'tr', 'zh-CN'];
 
 const DEFAULT_PREFS = {
   theme: 'system',
-  lang: detectLang(),
+  lang: 'en',
   density: 'auto',
   currency: 'USD',
   privacy: true,
@@ -22,13 +22,6 @@ const DEFAULT_PREFS = {
   showRawHops: false,
   showProbes: false,
 };
-
-function detectLang() {
-  const nav = (navigator.language || 'en').toLowerCase();
-  if (nav.startsWith('tr')) return 'tr';
-  if (nav.startsWith('zh')) return 'zh-CN';
-  return 'en';
-}
 
 function loadPrefs() {
   let stored = null;
