@@ -41,9 +41,10 @@ function plainName(name) {
     before = plain;
     plain = plain.replace(/-(xhigh|high|medium|low|minimal|max|thinking|standard|latest|preview|request|antigravity)$/, '');
   }
-  return plain;
+  return plain.replace(/(\d)\.(?=\d)/g, '$1-'); // 4.5 and 4-5 are the same version
 }
-const extends_ = (a, b) => a.startsWith(b) && /^[-.@]/.test(a.slice(b.length));
+/** An alias and its dated release are one model. "-mini" or ".2" after the name is another one. */
+const releaseOf = (a, b) => a.startsWith(b) && /^[-@](\d{3}|\d{4}|\d{6}|\d{8}|\d{4}-\d{2}-\d{2})$/.test(a.slice(b.length));
 
 /** 'same', 'version' (same maker, other model), 'maker', or null when a name is unknown. */
 export function compareNames(asked, answered) {
@@ -51,7 +52,7 @@ export function compareNames(asked, answered) {
   if (makers.some((m) => !m || m === 'other')) return null;
   if (makers[0] !== makers[1]) return 'maker';
   const [a, b] = [plainName(asked), plainName(answered)];
-  return a === b || extends_(a, b) || extends_(b, a) ? 'same' : 'version';
+  return a === b || releaseOf(a, b) || releaseOf(b, a) ? 'same' : 'version';
 }
 
 function parseMeta(value) {
