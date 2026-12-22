@@ -35,7 +35,7 @@ import {
 import { LEGACY_PLACEHOLDER, CATALOG_WINDOW, catalogWindows } from './catalog.mjs';
 import { prepareQuotaHistory } from './quota-outlook.mjs';
 import { hasAnswer, judgeRequest } from '../forensics/passive-judge.mjs';
-import { HAS_TIMING_SQL, mostExpensiveFirst, readUsage } from './usage-index.mjs';
+import { dayFormatter, HAS_TIMING_SQL, mostExpensiveFirst, readUsage } from './usage-index.mjs';
 import { getUsdTry } from '../pricing/fx.mjs';
 
 const SYNC_CURSOR_COLS = `
@@ -4396,22 +4396,11 @@ export function getOverview(db, filters = {}) {
   // fixed offset. Format each interval once even on dense usage histories.
   let dayExpression = 'date(created_at)';
   if (!usage && filters.timeZone && filters.timeZone !== 'UTC' && typeof db.function === 'function') {
-    let calendar;
     try {
-      calendar = new Intl.DateTimeFormat('sv-SE', { timeZone: filters.timeZone });
-    } catch (error) {
-      if (!(error instanceof RangeError)) throw error;
-    }
-    if (calendar) {
-      const days = new Map();
-      db.function('wiretok_day', (iso) => {
-        const ms = Date.parse(iso);
-        if (!Number.isFinite(ms)) return null;
-        const interval = Math.floor(ms / 900000);
-        if (!days.has(interval)) days.set(interval, calendar.format(ms));
-        return days.get(interval);
-      });
+      db.function('wiretok_day', dayFormatter(filters.timeZone));
       dayExpression = 'wiretok_day(created_at)';
+    } catch (error) {
+      if (!(error instanceof RangeError)) throw error; // unknown time zone name
     }
   }
   const tsRows = usage
