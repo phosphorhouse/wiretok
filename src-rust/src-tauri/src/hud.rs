@@ -206,28 +206,33 @@ pub fn resize_hud_mode(app: &AppHandle, mode: HudMode) -> Result<HudBounds, Stri
     })
 }
 
+/// Show or hide a window together with its page. Hiding only the window leaves WebView2
+/// believing that it is on screen, so the page would keep polling and animating in the tray.
+pub fn set_shown(win: &WebviewWindow, shown: bool) -> Result<(), String> {
+    let page: &tauri::Webview = win.as_ref();
+    let result = if shown {
+        win.show().and_then(|()| page.show())
+    } else {
+        win.hide().and_then(|()| page.hide())
+    };
+    result.map_err(|e| e.to_string())
+}
+
 pub fn show_hud_window(app: &AppHandle) -> Result<(), String> {
     let win = hud_window(app)?;
-    win.show().map_err(|e| e.to_string())?;
-    Ok(())
+    set_shown(&win, true)
 }
 
 pub fn hide_hud_window(app: &AppHandle) -> Result<(), String> {
     let win = hud_window(app)?;
-    win.hide().map_err(|e| e.to_string())?;
-    Ok(())
+    set_shown(&win, false)
 }
 
 pub fn toggle_hud_window(app: &AppHandle) -> Result<bool, String> {
     let win = hud_window(app)?;
     let visible = win.is_visible().unwrap_or(false);
-    if visible {
-        win.hide().map_err(|e| e.to_string())?;
-        Ok(false)
-    } else {
-        win.show().map_err(|e| e.to_string())?;
-        Ok(true)
-    }
+    set_shown(&win, !visible)?;
+    Ok(!visible)
 }
 
 pub fn set_hud_topmost(app: &AppHandle, enabled: bool) -> Result<(), String> {
@@ -240,7 +245,7 @@ pub fn focus_main_window(app: &AppHandle) -> Result<(), String> {
         .get_webview_window("main")
         .ok_or_else(|| "Main window is unavailable".to_string())?;
     let _ = win.unminimize();
-    win.show().map_err(|e| e.to_string())?;
+    set_shown(&win, true)?;
     let _ = win.set_focus();
     Ok(())
 }

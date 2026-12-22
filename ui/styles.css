@@ -541,17 +541,18 @@
   .dot.ok { background: var(--accent); color: var(--accent); }
   .dot.warn { background: var(--amber); color: var(--amber); }
   .dot.crit { background: var(--coral); color: var(--coral); }
+  /* A still ring. An endless pulse would keep the graphics card drawing all day. */
   .dot.live::after {
     content: '';
     position: absolute;
-    inset: -4px;
+    inset: -3px;
     border-radius: 50%;
     border: 1.5px solid currentColor;
-    animation: beacon 1.8s var(--ease-out) infinite;
+    opacity: 0.45;
+    animation: beacon 0.9s var(--ease-out);
   }
   @keyframes beacon {
-    0% { opacity: 0.7; transform: scale(0.5); }
-    80%, 100% { opacity: 0; transform: scale(1.35); }
+    0% { opacity: 0.9; transform: scale(0.5); }
   }
   .sync-btn {
     display: inline-flex; align-items: center; gap: 7px;

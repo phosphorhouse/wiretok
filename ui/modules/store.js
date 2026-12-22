@@ -95,14 +95,17 @@ export function setPrefs(patch, { broadcast = true } = {}) {
   return saved;
 }
 
+/** Publish new data. The same object again means that nothing changed. */
 export function setData(key, value) {
+  if (state.data[key] === value) return;
   state.data[key] = value;
   emit(['data.' + key]);
 }
 
 export function setStatus(patch) {
+  const changed = Object.keys(patch).filter((k) => state[k] !== patch[k]);
   Object.assign(state, patch);
-  emit(Object.keys(patch).map((k) => 'status.' + k));
+  if (changed.length) emit(changed.map((k) => 'status.' + k));
 }
 
 export function broadcast(message) {
@@ -190,7 +193,8 @@ export function eraParams() {
   const era = state.prefs.era;
   const days = era === 'live' ? 1 : era === '7d' ? 7 : era === '30d' ? 30 : 0;
   if (!days) return {};
-  return { from: new Date(Date.now() - days * 86400000).toISOString() };
+  // Whole minutes, so that asking again soon is the same question.
+  return { from: new Date(Math.floor(Date.now() / 60000) * 60000 - days * 86400000).toISOString() };
 }
 
 export function filterParams(extra = {}) {
