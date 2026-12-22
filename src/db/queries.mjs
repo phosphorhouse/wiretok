@@ -1149,8 +1149,9 @@ const UPSERT_QUOTA_SQL = `
     raw_json = excluded.raw_json,
     meta_json = excluded.meta_json,
     updated_at = excluded.updated_at
-  -- Only replace a dated reading with another dated reading.
-  WHERE COALESCE(julianday(excluded.captured_at), -1) >= COALESCE(julianday(quota_snapshots.captured_at), -1)
+  -- Only a current source snapshot can be undated. Replayed history always has a timestamp.
+  WHERE excluded.captured_at = ''
+    OR julianday(excluded.captured_at) >= COALESCE(julianday(quota_snapshots.captured_at), -1)
     OR julianday(quota_snapshots.captured_at) > julianday(excluded.updated_at)
 `;
 

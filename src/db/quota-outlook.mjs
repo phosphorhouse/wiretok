@@ -6,12 +6,20 @@ const DAY = 1440 * MINUTE;
  * last measurement per minute, without copying headers or raw provider data. */
 export function prepareQuotaHistory(db, now) {
   db.prepare('DELETE FROM quota_readings WHERE captured_ms < ?').run(now - DAY);
+  const restart = db.prepare(`DELETE FROM quota_readings
+    WHERE source_tool = ? AND account_id = ? AND provider = ? AND model_id = ? AND window_key = ?`);
   const save = db.prepare(`INSERT INTO quota_readings
     (source_tool, account_id, provider, model_id, window_key, minute, captured_ms, reset_ms, remaining_pct)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT DO UPDATE SET captured_ms = excluded.captured_ms, reset_ms = excluded.reset_ms,
       remaining_pct = excluded.remaining_pct WHERE excluded.captured_ms >= quota_readings.captured_ms`);
   return ({ source, account, provider, model, window, captured, reset, remaining }) => {
+    // A changed but undated snapshot supersedes the last known balance, not
+    // its timestamp. Start a new series rather than projecting a stale balance.
+    if (captured === '') {
+      restart.run(source, account, provider, model, window);
+      return;
+    }
     const ms = Date.parse(captured);
     const resetMs = Date.parse(reset);
     if (!Number.isFinite(ms) || ms < now - DAY || ms > now || account === 'unknown') return;

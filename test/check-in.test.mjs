@@ -111,10 +111,17 @@ export async function runCheckInSuite(check) {
       db.exec('DELETE FROM sync_cursors; DELETE FROM quota_readings');
       await sync();
       assert.equal(quotaOutlook(db, now)[0].samples, 4);
+      add.run(7, at(90), null);
+      await sync();
+      add.run(8, at(90), at(-1));
+      add.run(7, at(90), null);
+      await sync();
+      assert.equal(db.prepare('SELECT remaining_pct FROM quota_snapshots').get().remaining_pct, 7);
+      assert.deepEqual(quotaOutlook(db, now), []);
     } finally { source.close(); }
   });
 
-  await withDb('Undated OmniRoute imports never outrank dated observations', async db => {
+  await withDb('Undated OmniRoute state updates legacy snapshots without inventing a forecast', async db => {
     const dbPath = path.join(sandbox, 'omni-undated.sqlite');
     const source = new DatabaseSync(dbPath);
     try {
@@ -128,11 +135,19 @@ export async function runCheckInSuite(check) {
       };
       assert.equal(await sync(1), 95);
       assert.deepEqual(quotaOutlook(db, Date.now()), []);
+      // Older versions stamped undated snapshots with the local sync time.
+      db.prepare('UPDATE quota_snapshots SET captured_at = ?').run(at(-1));
+      source.exec('UPDATE provider_quota_state SET tokens_used = 100');
+      assert.equal(await sync(1), 0);
+      assert.equal(db.prepare('SELECT is_exhausted FROM quota_snapshots').get().is_exhausted, 1);
+      assert.deepEqual(quotaOutlook(db, Date.now()), []);
       source.prepare('UPDATE provider_quota_state SET tokens_used = 40, updated_at = ?').run(at(-5));
       assert.equal(await sync(1), 60);
-      source.exec('UPDATE provider_quota_state SET tokens_used = 50, updated_at = NULL');
-      assert.equal(await sync(0), 60);
       assert.equal(quotaOutlook(db, now)[0].remaining, 60);
+      source.exec('UPDATE provider_quota_state SET tokens_used = 50, updated_at = NULL');
+      assert.equal(await sync(1), 50);
+      assert.equal(await sync(0), 50);
+      assert.deepEqual(quotaOutlook(db, now), []);
     } finally { source.close(); }
   });
 
