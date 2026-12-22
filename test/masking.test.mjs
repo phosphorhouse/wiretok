@@ -350,18 +350,22 @@ export async function runMaskingSuite(check) {
     const folder = ['C:', 'models', 'atlas', 'weights.gguf'].join('\\');
     // What the version before stored for these names.
     const dated = winHome('DateOwner', 'models', 'qwen-20250514-high');
+    const query = 'https://relay.example.test/qwen-20250514-high?region=west';
+    // Not private, and the client named the model itself. The old rule makes the same ID from this name by chance.
+    const chance = ['qwen', '3-20250514-high'].join('\\');
     // The ingest route applied the rule twice, so this one lost its date as well.
-    const madeByOld = { [owner]: 'cusersoldownermodelsqwen.gguf', [last]: 'cuserslastownerlast.gguf', [dated]: 'cusersdateownermodelsqwen' };
+    const madeByOld = { [owner]: 'cusersoldownermodelsqwen.gguf', [last]: 'cuserslastownerlast.gguf', [dated]: 'cusersdateownermodelsqwen', [query]: 'qwen-20250514-highregionwest' };
     const file = await store('old-model-names', (db) => {
       insertRequestBatch(db, [
         ...requests(3, { model: owner, session_id: 'old' }), ...requests(1, { model: 'atlas', session_id: 'normal' }), ...requests(1, { model: folder, model_id: 'atlas', session_id: 'runner' }),
         ...requests(1, { model: 'weights.gguf', session_id: 'other' }), ...requests(1, { model: 'x@y.test', model_id: 'gpt-5', session_id: 'mail' }),
-        ...requests(1, {}).flatMap((row) => Array.from({ length: 5001 }, (_, i) => ({ ...row, dedup_key: `filler:${i}`, model: `a-${i}@20250514` }))), ...requests(1, { model: last, session_id: 'last' }), ...requests(1, { model: dated, session_id: 'dated' }),
+        ...requests(1, {}).flatMap((row) => Array.from({ length: 5001 }, (_, i) => ({ ...row, dedup_key: `filler:${i}`, model: `a-${i}@20250514` }))), ...requests(1, { model: last, session_id: 'last' }), ...requests(1, { model: dated, session_id: 'dated' }), ...requests(1, { model: query, session_id: 'query' }), ...requests(1, { model: chance, model_id: 'qwen3', session_id: 'chance' }),
       ].map((row) => ({ ...row, model_id: row.model_id === 'claude-opus-5-6' ? undefined : row.model_id })));
       for (const [raw, id] of Object.entries(madeByOld)) db.prepare('UPDATE requests SET model_id = ? WHERE model_raw = ?').run(id, raw);
       db.prepare('UPDATE sessions SET primary_model_id = ? WHERE session_id = ?').run(madeByOld[owner], 'old');
       db.prepare('UPDATE sessions SET primary_model_id = ? WHERE session_id = ?').run(madeByOld[last], 'last');
       db.prepare('UPDATE sessions SET primary_model_id = ? WHERE session_id = ?').run(madeByOld[dated], 'dated');
+      db.prepare('UPDATE sessions SET primary_model_id = ? WHERE session_id = ?').run(madeByOld[query], 'query');
       for (const [id, price] of [['atlas', 17.25], ['weights.gguf', 9], ['priced-private', 3]]) updateModel(db, id, { input_per_1m: price });
       db.prepare("UPDATE models SET model_id = ? WHERE model_id = 'priced-private'").run(madeByOld[owner]);
       db.exec("DELETE FROM meta WHERE key = 'v05_model_ids'");
@@ -378,7 +382,7 @@ export async function runMaskingSuite(check) {
         closeDatabase(db, file);
       }
     };
-    const models = { old: 'qwen.gguf', normal: 'atlas', runner: 'atlas', other: 'weights.gguf', mail: 'gpt-5', last: 'last.gguf', dated: 'qwen' };
+    const models = { old: 'qwen.gguf', normal: 'atlas', runner: 'atlas', other: 'weights.gguf', mail: 'gpt-5', last: 'last.gguf', dated: 'qwen', query: 'qwen', chance: 'qwen3' };
     const expected = { requests: models, sessions: models, prices: { atlas: 17.25, 'weights.gguf': 9, [madeByOld[owner]]: 3 }, leaks: false };
     assert.deepEqual(snapshot(), expected);
     assert.deepEqual(snapshot(), expected, 'opening it again changes nothing');
@@ -409,6 +413,22 @@ export async function runMaskingSuite(check) {
       const names = (value) => [Object.keys(value), ...['byAccount', 'byModel', 'bySource', 'requests'].map((part) => Object.keys(value[part][0]).filter((name) => !['account_id_masked', 'auth_type'].includes(name)))];
       assert.deepEqual(names(parse(local)), names(open), 'the format stays the same');
       assert.equal((await read('local', 'export?format=csv')).split('\n')[0].split(',').length, 39);
+    });
+  });
+
+  await check('A masked export names the same accounts and sessions as the page', async () => {
+    const people = ['person@same.test', 'p***n@same.test'];
+    const file = await store('same-names', (db) => insertRequestBatch(db, people.flatMap((account_id, i) => requests(1, { account_id, session_id: `${account_id}-run`, input_tokens: 101 * (i + 1) }))));
+    await withPhone(file, async (read) => {
+      const names = (rows) => rows.map((row) => [Number(row.input_tokens), row.account_id, row.session_id].join(' ')).sort();
+      const page = names(parse(await read('local', 'requests')).rows.filter((row) => row.session_id.includes('-run')));
+      assert.equal(new Set(page.map((line) => line.split(' ')[1])).size, 2);
+      for (const from of ['local', 'phone']) {
+        assert.deepEqual(names(parse(await read(from, 'export?format=json')).requests), page, `JSON ${from}`);
+        const [head, ...lines] = (await read(from, 'export?format=csv')).split('\n').map((line) => line.split(','));
+        assert.deepEqual(names(lines.map((line) => Object.fromEntries(head.map((name, i) => [name, line[i]])))), page, `CSV ${from}`);
+        assert.equal(parse(await read(from, 'export?format=json')).requests[0].meta_json, null);
+      }
     });
   });
 

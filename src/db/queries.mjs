@@ -4828,7 +4828,9 @@ export function exportData(db, filters = {}, format = 'json', cover = maskPrivat
     byAccount: overview.byAccount,
     byModel: overview.byModel,
     bySource: overview.bySource,
-    requests: items,
+    // The key stays for a paired phone as well, and the copy keeps the note which values are labels already.
+    requests: privacyMask ? items.map((row) => ({ ...row, meta_json: null })) : items,
   };
-  return JSON.stringify(privacyMask ? cover(forSharing(data)) : data, null, 2);
+  // Masking comes first: forSharing() drops that note, and a label that is masked again can name another account.
+  return JSON.stringify(privacyMask ? forSharing(cover(data)) : data, null, 2);
 }

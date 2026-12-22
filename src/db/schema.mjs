@@ -15,6 +15,7 @@ import {
   normalizeModelId,
   unmaskedModelId,
 } from '../contracts.mjs';
+import { maskStoredName } from '../server/privacy.mjs';
 import {
   ensurePreV03Backup,
   ensurePreV04Backup,
@@ -253,9 +254,11 @@ function repairPrivateModelIds(db, now) {
   db.exec('SAVEPOINT repair_model_ids');
   try {
     for (const { model_id: old, model_raw: raw } of rows) {
-      // Events that came through the ingest route went through the rule twice.
+      // Any other name can match an ID by chance that somebody chose.
+      if (maskStoredName(raw) === raw && !/^[a-z]:\\/i.test(raw)) continue;
+      // The rule runs again when a request is stored, so new requests get the second result.
       const once = unmaskedModelId(raw);
-      const id = old === once ? normalizeModelId(raw) : normalizeModelId(normalizeModelId(raw));
+      const id = normalizeModelId(normalizeModelId(raw));
       if (id === old || (old !== once && old !== unmaskedModelId(once))) continue;
       moveRequests.run(id, old, raw);
       followRequests.run(old, id, raw);
