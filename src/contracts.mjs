@@ -5,6 +5,7 @@
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { maskStoredName } from './server/privacy.mjs';
 
 const __contractsDir = path.dirname(fileURLToPath(import.meta.url));
 export const VERSION = '0.5.0';
@@ -286,13 +287,11 @@ export function isSafeObjectKey(key) {
  */
 export function normalizeModelId(rawModel) {
   if (!rawModel || typeof rawModel !== 'string') return 'unknown';
-  let m = rawModel.trim().toLowerCase();
+  // The punctuation goes below, and a user name or a key could no longer be recognised in the rest.
+  let m = maskStoredName(rawModel).trim().toLowerCase();
   if (!m || m === 'auto' || m === 'unknown') return m || 'unknown';
   // Strip common provider prefixes like "google/", "anthropic/", "openai/", "vertex/", "kr/", etc.
-  if (m.includes('/')) {
-    const parts = m.split('/');
-    m = parts[parts.length - 1];
-  }
+  m = m.split(/[\\/]/).at(-1);
   // Map Antigravity internal variants & reasoning effort suffixes to canonical pricing IDs
   const aliases = {
     'gemini-pro-orchestrator': 'gemini-4-carbon',
