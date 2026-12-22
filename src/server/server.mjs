@@ -1097,7 +1097,7 @@ export async function startServer(opts = {}) {
         });
         sendIfChanged(req, res, () => (pathname === '/api/identity'
           ? { ok: true, days: 30, routes: dbApi.readIdentity(db).map(({ key, ...route }) => show(route)) }
-          : { ok: true, warnings: dbApi.readWarnings(db, settings.alerts).map(show) }));
+          : { ok: true, warnings: dbApi.readWarnings(db, settings.alerts, { timeZone: reqUrl.searchParams.get('timeZone') || undefined }).map(show) }));
         return;
       }
       if (method === 'POST' && pathname === '/api/warnings/hide') {

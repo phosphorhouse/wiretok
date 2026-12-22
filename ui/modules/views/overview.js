@@ -1,5 +1,6 @@
 /* Overview: context window hero, recent sessions, KPI bento, harness bar, heatmap, burn rate, top models. */
 import { checkIn } from './check-in.js';
+import { warningStrip } from '../warnings.js';
 import { el, clear, setText } from '../dom.js';
 import { icon } from '../../icons.js';
 import { get, post } from '../api.js';
@@ -119,10 +120,12 @@ function mount(root, ctx) {
 
   const stale = el('p', { class: 'notice span-12', role: 'status', hidden: true }, t('overview.stale'));
   const briefing = checkIn({ navigate: ctx.navigate, hero });
+  const warnings = warningStrip(ctx);
   const grid = el(
     'div',
     { class: 'grid' },
     stale,
+    warnings.root,
     briefing.root,
     el('div', { class: 'span-12 ctx-split' }, hero, sessionsCard),
     el('div', { class: 'span-12' }, kpiRow),
@@ -371,6 +374,7 @@ function mount(root, ctx) {
   return {
     update(keys) {
       briefing.update(keys);
+      warnings.update(keys);
       if (keys.includes('data.overviewError') || keys.includes('data.liveError')) renderStatus();
       if (keys.some((k) => k === 'prefs.currency' || k === 'data.settings' || k === 'data.live' || k === 'prefs.pinnedSession' || k === 'status.paused' || k === 'prefs.recentLimit')) {
         renderContext(keys.length === 1 && keys[0] === 'prefs.pinnedSession');

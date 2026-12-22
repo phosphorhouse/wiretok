@@ -1,7 +1,7 @@
 /* Wiretok service worker: caches the static shell only. /api/* is always network-only. */
 'use strict';
 
-const CACHE_NAME = 'wiretok-shell-v0.4.0-check-in';
+const CACHE_NAME = 'wiretok-shell-v0.4.0-warnings';
 const SHELL_ASSETS = [
   '/',
   '/index.html',
@@ -28,6 +28,8 @@ const SHELL_ASSETS = [
   '/modules/hud-page.js',
   '/modules/views/overview.js',
   '/modules/views/check-in.js',
+  '/modules/views/identity.js',
+  '/modules/warnings.js',
   '/modules/views/accounts.js',
   '/modules/views/requests.js',
   '/modules/views/forensics.js',

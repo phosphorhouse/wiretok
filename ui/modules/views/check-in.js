@@ -164,15 +164,12 @@ export function checkIn(ctx) {
   function render() {
     if (!report) return;
     const r = report;
-    const first = r.quotas[0];
-    const urgent = first && ['risk', 'exhausted'].includes(first.state);
     setText(period, r.clipped ? tally('last', 168) : r.marked ? t('check.since', { time: when(r.from) }) : picker.selectedOptions[0].textContent);
     status.replaceChildren(
       signal(r.requests ? `${t('kpi.paid')} ${spend(r)}` : t('check.quiet')),
       ...(r.errors ? [signal(tally('errors', r.errors), 'bad')] : []),
       ...(r.attention ? [signal(tally('review', r.attention), 'warn')] : []),
-      peak,
-      ...(urgent ? [el('span', { class: 'check-risk' }, `${first.account} · `, quotaSignal(first))] : []));
+      peak);
     setText(timestamp, [r.clipped && t('check.clipped'), r.late && tally('late', r.late),
       t('check.window', { start: fmtDateTime(r.from), end: fmtDateTime(r.to) })].filter(Boolean).join(' '));
     if (body.hidden) return;

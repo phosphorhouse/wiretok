@@ -1,4 +1,5 @@
 /* SSE Lab: guided endpoint verification probes, passive stream capture, local Tee proxy, and capture history. */
+import { identityCard } from './identity.js';
 import { endpointProfiles } from './forensics-profiles.js';
 import { createComparisons } from './forensics-compare.js';
 import { wireInspector } from './forensics-wire.js';
@@ -707,7 +708,8 @@ function mount(root, ctx, initialParams = {}) {
     testId: 'lab-history-card',
   });
 
-  const layout = el('div', { class: 'stack' }, topRow, endpointCard, probeCard, comparisons.tests, comparisons.duel, passiveGrid, verdictCard, historyCard);
+  const identity = identityCard(ctx);
+  const layout = el('div', { class: 'stack' }, identity.root, topRow, endpointCard, probeCard, comparisons.tests, comparisons.duel, passiveGrid, verdictCard, historyCard);
   root.appendChild(layout);
 
   /* ---------------- visibility & state renderers */
@@ -1043,7 +1045,10 @@ function mount(root, ctx, initialParams = {}) {
 
   return {
     update(keys) {
-      if (keys.includes('prefs.privacy')) loadHistory({ silent: true });
+      if (keys.includes('prefs.privacy')) {
+        loadHistory({ silent: true });
+        identity.load();
+      }
     },
     setParams(nextParams = {}) {
       if (modes.includes(nextParams.mode)) {
@@ -1053,6 +1058,7 @@ function mount(root, ctx, initialParams = {}) {
       }
     },
     onSync() {
+      identity.load();
       loadHistory({ silent: true });
       loadTeeStatus();
     },
@@ -1066,6 +1072,7 @@ function mount(root, ctx, initialParams = {}) {
     destroy() {
       destroyed = true;
       historySeq += 1;
+      identity.destroy();
       guided.destroy();
       profiles.destroy();
       comparisons.destroy();

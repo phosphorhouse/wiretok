@@ -1,4 +1,5 @@
 /* Requests log: filterable dense telemetry table, CSV/JSON export, and slide-over Request Inspector. */
+import { requestEvidence } from './identity.js';
 import { el, clear, setText, safeJson, debounce } from '../dom.js';
 import { icon } from '../../icons.js';
 import { get, downloadUrl } from '../api.js';
@@ -824,6 +825,7 @@ function mount(root, ctx, initialParams = {}) {
       { class: 'stack' },
       el('div', { class: 'row' }, headerBadges, el('span', { class: 'grow' }), filterSessionBtn),
       overviewSec,
+      requestEvidence(req.identity),
       tokensSec,
       cacheSec,
       timingSec,
@@ -906,6 +908,7 @@ function mount(root, ctx, initialParams = {}) {
   syncSelectOptions();
   renderSessionChip();
   loadRequests();
+  if (initialParams.requestId) openInspector({ id: initialParams.requestId });
 
   return {
     update(keys) {
@@ -950,6 +953,7 @@ function mount(root, ctx, initialParams = {}) {
       modelSelect.value = filters.model;
       renderSessionChip();
       if (changed) resetPageAndLoad();
+      if (nextParams.requestId) openInspector({ id: nextParams.requestId });
     },
     onSync() {
       loadRequests({ silent: true });
