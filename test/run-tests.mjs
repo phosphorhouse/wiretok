@@ -261,6 +261,31 @@ await runCheck('security', 'Plugin manifest, hooks.json & sidecar.json update-pr
   return `Sidecar target verified -> ${path.relative(ROOT_DIR, resolvedServer)}`;
 });
 
+await runCheck('security', 'Desktop pages may call exactly the commands they use', () => {
+  const tauriDir = path.join(ROOT_DIR, 'src-rust', 'src-tauri');
+  const read = (...parts) => fs.readFileSync(path.join(...parts), 'utf8');
+  const called = (text) => [...text.matchAll(/nvoke\(\s*['"]([a-z_]+)['"]/g)].map((m) => m[1]);
+  const capability = (name) => {
+    try {
+      return JSON.parse(read(tauriDir, 'capabilities', name));
+    } catch (err) {
+      throw new Error(`capabilities/${name} cannot be read: ${err.message}`);
+    }
+  };
+  const allowed = (name) =>
+    capability(name).permissions.filter((p) => p.startsWith('allow-')).map((p) => p.slice(6).replaceAll('-', '_'));
+  const same = (actual, expected, label) => assert.deepEqual([...new Set(actual)].sort(), [...new Set(expected)].sort(), label);
+
+  const dashboard = called(read(ROOT_DIR, 'ui', 'app.js') + read(ROOT_DIR, 'ui', 'modules', 'hud.js'));
+  const startPage = called(read(tauriDir, 'dist', 'index.html'));
+  assert.ok(dashboard.length && startPage.length, 'the calls are found');
+  same(allowed('default.json'), dashboard, 'dashboard and mini window');
+  same(allowed('startup.json'), startPage, 'start page');
+  same([...read(tauriDir, 'build.rs').matchAll(/"([a-z]+(?:_[a-z]+)+)"/g)].map((m) => m[1]), [...dashboard, ...startPage], 'build.rs');
+  assert.equal(capability('startup.json').remote, undefined, 'start commands stay inside the app');
+  return `${dashboard.length} dashboard and ${startPage.length} start page calls`;
+});
+
 await runCheck('security', 'Release builder keeps local paths out of binaries and ships only archives', () => {
   const tauriToml = fs.readFileSync(path.join(ROOT_DIR, 'src-rust', 'src-tauri', 'Cargo.toml'), 'utf8');
   const tauriDep = tauriToml.split(/\r?\n/).find((line) => /^tauri\s*=/.test(line)) || '';
