@@ -23,7 +23,7 @@ const ADDRESSES = [
   ['private=work@example.test', 'work@'], ['privacy%dept@example.test', 'dept@'], ['comma,name@example.test', 'name@'], ['árvíz@árvíz.test', 'árvíz@'],
   // Spellings that no reviewer has tried yet
   ['person&#64;example.test', 'person'], ['person&#x40;example&period;test', 'person'], ['person＠example.test', 'person'],
-  ['person\\u0040example.test', 'person'], [twice(twice('person@example.test')), 'person'], ['person (at) example (dot) test', 'person'],
+  ['person\\u0040example.test', 'person'], [Array.from({ length: 20 }).reduce(encodeURIComponent, 'person@example.test'), 'person'], ['person (at) example (dot) test', 'person'],
   ["'quoted name'@example.test", 'quoted'], ['“curly name”@example.test', 'curly'], ['person(home)@example.test', 'person', 'home'],
   ['person@[IPv6:2001:db8::1]', 'person'], ['first/last@example.test', 'first', 'last@'], ['person @ example.test', 'person'],
   ['per\u200bson@example.test', 'per\u200bson', 'person'], ['Work for longmailbox@', 'longmailbox'], ['person@localhost', 'person'],
@@ -37,7 +37,7 @@ const KEYS = [
   [`bAsIc ${base64('user:pass')}`, base64('user:pass')], ['Authorization: Digest username="me", response="beefcafe"', 'beefcafe'],
   ['Cookie: theme=dark; session=abcdefgh', 'abcdefgh'], [`glpat-${'abcdefgh'.repeat(3)}`, 'abcdefgh'], ['/callback#access_token=clearvalue', 'clearvalue'],
   ['see /v1/models?token=clearvalue&x=1', 'clearvalue', 'x=1'], ['OPENAI_API_KEY=justletters', 'justletters'], ['password: hunter', 'hunter'],
-  ['relay.test/v1?key=clearvalue', 'clearvalue'], ['postgres://me:pa/ss@db.test/x', 'pa/ss', 'ss@'], ['{"client_secret":"clearvalue"}', 'clearvalue'],
+  ['relay.test/v1?key=clearvalue', 'clearvalue'], ['postgres://me:pa/ss@db.test/x', 'pa/ss', 'ss@'], ['{"client_secret":"clearvalue"}', 'clearvalue'], ['%22password%22%3A%20%22clearvalue%22', 'clearvalue'],
   ['send key=clearvalue now', 'clearvalue'], ['tool --api-key clearvalue run', 'clearvalue'], ['curl -u me:clearvalue host', 'clearvalue'],
   ['login --password "clear value"', 'clear value'], ['x-api-key: clearvalue', 'clearvalue'], [`${'123456789'}:${'AAHk3jD8s'}Lq0ZxYvBn4mWe7RtUi2Op`, 'AAHk3'], ['aB3dE5fG7hJ9kL1mN3pQ5rS7tU9v', 'aB3dE5'], [['BEGIN', 'END'].map((word) => `-----${word} PRIVATE ${'KEY'}-----`).join('\nabcdef\n'), 'abcdef'],
 ];

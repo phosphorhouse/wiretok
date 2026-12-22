@@ -27,7 +27,7 @@ const percent = (bytes) => {
 /** Undo URL, HTML and JSON spellings, also several on top of each other, and look-alike characters. */
 function decode(text) {
   let plain = text;
-  for (let round = 0; round < 8; round += 1) {
+  for (let round = 0; round < 50; round += 1) {
     const before = plain;
     if (plain.includes('%')) plain = plain.replace(/(?:%[0-9a-f]{2})+/gi, percent);
     if (plain.includes('&')) {
@@ -91,7 +91,7 @@ const KNOWN_KEY = /(?<![A-Za-z0-9])(?:(?:sk|rk|pk)[-_][\w-]{10,}|(?:gh[a-z]|gith
 const PEM = /-----BEGIN [^-]*KEY[^-]*-----[\s\S]*?(?:-----END [^-]*-----|$)/g;
 const SECRET_NAME = String.raw`secret|passw|passphrase|pwd|credential|authoriz|cookie|bearer|jwt|(?:api|private|access|signing|encryption|client|auth)[-_ ]?key|(?<![a-z])(?:auth|pat)(?![a-z])|token(?!s|i[sz])`;
 const HEADER = /\b((?:proxy-)?authorization|(?:set-)?cookie)(["']?\s*[:=]\s*)[^\r\n]+/gi;
-const NAMED = new RegExp(String.raw`((?:${SECRET_NAME}|_key|(?<![a-z])key(?=["']?\s*=))[\w.-]{0,60}["']?\s*(?:=>|[:=])\s*)("[^"]*"|'[^']*'|[^\s"',;&}]+)`, 'gi');
+const NAMED = new RegExp(String.raw`((?:${SECRET_NAME}|_key|(?<![a-z])key(?=["']?\s*=))[\w.-]{0,60}["']?\s*(?:=>|[:=])\s*)(\[REDACTED\]|"[^"]*"|'[^']*'|[^\s"',;&}]+)`, 'gi');
 /** curl -u me:pass, --api-key value */
 const OPTION = new RegExp(String.raw`(?<!\S)(--?[\w-]{0,40}(?:${SECRET_NAME})[\w-]{0,40}\s+|(?:-u|--user)[\s=]+(?=\S+:))(\[REDACTED\]|"[^"]*"|'[^']*'|\S+)`, 'gi');
 const LOGIN = /\b(Bearer|Basic|Digest|Negotiate)(\s+)([\w.~+/-]{4,}=*)/gi;
