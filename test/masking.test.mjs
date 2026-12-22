@@ -323,6 +323,43 @@ export async function runMaskingSuite(check) {
     });
   });
 
+  await check('A model name made from a private one does not bring it back', async () => {
+    const names = [winHome('ModelPrivate', 'models', 'qwen.gguf'), 'https://relay.example.test/model?key=privatequeryfixture', 'someone.private@example.test', winHome('ModelPrivate'), `sk-proj-${'privatekey'.repeat(3)}`];
+    for (const model of names) assert.doesNotMatch(normalizeModelId(model), /modelprivate|privatequery|someone|privatekey/, model);
+    for (const [model, id] of [['kr/claude-opus-4@20250514', 'claude-opus-420250514'], ['Gemini 4 Neon (High)', 'gemini-4-neon'], ['@cf/meta/llama-3.1-8b', 'llama-3.1-8b'], ['xai-grok-4-fast-reasoning', 'xai-grok-4-fast-reasoning'],
+      ['hf-internal-testing-tiny', 'hf-internal-testing-tiny'], ['openrouter/x/y:free', 'yfree'], ['gpt-6-astra-2026-12-01', 'gpt-6-astra-2026-12-01']]) {
+      assert.equal(normalizeModelId(model), id);
+      assert.equal(normalizeModelId(id), id, 'twice is the same');
+      assert.equal(maskPrivate({ model_id: id }).model_id, id, 'an ordinary model stays readable');
+    }
+    const file = await store('model-names', (db) => { for (const model of names) insertRequestBatch(db, requests(2, { model, model_id: undefined })); });
+    const hidden = ['odelPrivate', 'modelprivate', 'privatequery', 'someone', 'privatekey'];
+    await withPhone(file, async (read) => {
+      for (const who of ['local', 'phone']) {
+        for (const route of ['requests', 'sessions', 'models', 'overview', 'warnings', 'export?format=json', 'export?format=csv']) assert.deepEqual(shows(await read(who, route), hidden), [], `${who} ${route}`);
+        const { rows } = parse(await read(who, 'requests'));
+        for (const { model_id: id } of rows) assert.ok(parse(await read(who, `requests?modelId=${encodeURIComponent(id)}`)).total >= 2, id);
+      }
+    });
+    for (const command of ['requests', 'models', 'live']) assert.deepEqual(shows(cli(file, command, '--era', 'all'), hidden), [], command);
+  });
+
+  await check('Model names stored by an older version are repaired once, others stay', async () => {
+    const raw = winHome('OldOwner', 'models', 'qwen.gguf');
+    const file = await store('old-model-names', (db) => {
+      insertRequestBatch(db, [...requests(3, { model: raw, model_id: undefined, session_id: 'old' }), ...requests(2, { model: 'claude-opus-4@20250514', model_id: undefined }), ...requests(1, { model: 'x@y.test', model_id: 'gpt-5' })]);
+      db.exec("UPDATE requests SET model_id = 'cusersoldownermodelsqwen.gguf' WHERE model_raw LIKE '%OldOwner%'; UPDATE sessions SET primary_model_id = 'cusersoldownermodelsqwen.gguf' WHERE session_id = 'old'; DELETE FROM meta WHERE key = 'v05_model_ids'");
+    });
+    const db = openDatabase(file);
+    try {
+      const count = db.prepare('SELECT model_id, COUNT(*) AS n FROM requests GROUP BY model_id ORDER BY model_id').all().map((row) => [row.model_id, row.n]);
+      assert.deepEqual(count, [['claude-opus-420250514', 2], ['gpt-5', 1], ['qwen.gguf', 3]]);
+      assert.doesNotMatch(exportData(db, {}) + JSON.stringify(listRequests(db, { privacyMask: true })), /oldowner/i);
+    } finally {
+      closeDatabase(db, file);
+    }
+  });
+
   await check('The live stream and the plain inspection follow the same rule', async () => {
     const file = await store('stream', () => {});
     await withPhone(file, async (read, { ports }) => {
