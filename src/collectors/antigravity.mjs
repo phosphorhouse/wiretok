@@ -14,11 +14,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   HOOK_EVENTS_LOG,
-  SEED_MODELS,
 } from '../contracts.mjs';
 import {
   ANTIGRAVITY_DEFAULT_CONTEXT_WINDOW,
   computeSpeedMetrics,
+  contextWindows,
   debugLog,
   emptyResult,
   exists,
@@ -496,16 +496,7 @@ export function collectAntigravity(db, opts = {}) {
   const milestoneIso = opts.milestoneAt || getMeta(db, 'milestone_at') || null;
   const milestoneMs = milestoneIso ? Date.parse(milestoneIso) : null;
   const known = knownModelSet(db);
-  const ctxWindow = new Map(SEED_MODELS.map((m) => [m.model_id, m.context_window]));
-  try {
-    if (db) {
-      for (const r of db.prepare('SELECT model_id, context_window FROM models LIMIT 50000').all()) {
-        if (r.context_window) ctxWindow.set(r.model_id, r.context_window);
-      }
-    }
-  } catch (err) {
-    debugLog(err, 'collectAntigravity:models');
-  }
+  const ctxWindow = contextWindows(db);
 
   // Opt-in only: never attribute stale Gemini CLI email to Antigravity 2.0 by default
   const useGeminiCliEmail =

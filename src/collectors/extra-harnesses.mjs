@@ -12,9 +12,9 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import { SEED_MODELS } from '../contracts.mjs';
 import {
   computeSpeedMetrics,
+  contextWindows,
   debugLog,
   emptyResult,
   exists,
@@ -39,20 +39,6 @@ import {
   toIso,
   walkFiles,
 } from './util.mjs';
-
-function ctxMap(db) {
-  const m = new Map(SEED_MODELS.map((x) => [x.model_id, x.context_window]));
-  try {
-    if (db) {
-      for (const r of db.prepare('SELECT model_id, context_window FROM models LIMIT 50000').all()) {
-        if (r.context_window) m.set(r.model_id, r.context_window);
-      }
-    }
-  } catch (err) {
-    debugLog(err, 'extra:ctxMap');
-  }
-  return m;
-}
 
 function milestoneOf(db, opts) {
   const iso = opts.milestoneAt || getMeta(db, 'milestone_at') || null;
@@ -104,7 +90,7 @@ export function collectCherryStudio(db, opts = {}) {
       return res;
     }
     const known = knownModelSet(db);
-    const ctx = ctxMap(db);
+    const ctx = contextWindows(db);
     const milestoneMs = milestoneOf(db, opts);
     const maxRows = opts.maxRows ?? 200000;
     const cols = tableColumns(src, 'ai_usage_record');
@@ -334,7 +320,7 @@ export function collectCursor(db, opts = {}) {
       return res;
     }
     const known = knownModelSet(db);
-    const ctx = ctxMap(db);
+    const ctx = contextWindows(db);
     const milestoneMs = milestoneOf(db, opts);
     const ckey = 'cursor:disk_kv';
     const cur = getCursor(db, ckey);
@@ -529,7 +515,7 @@ export function collectCopilotCli(db, opts = {}) {
     return res;
   }
   const known = knownModelSet(db);
-  const ctx = ctxMap(db);
+  const ctx = contextWindows(db);
   const milestoneMs = milestoneOf(db, opts);
   // 0.4.0 used the resolved catalog ID in shutdown keys. Match those rows by
   // source identity, even if a new catalog now resolves the same raw name differently.
@@ -743,7 +729,7 @@ export function collectSillyTavern(db, opts = {}) {
     return res;
   }
   const known = knownModelSet(db);
-  const ctx = ctxMap(db);
+  const ctx = contextWindows(db);
   const milestoneMs = milestoneOf(db, opts);
   let files = 0;
   let changed = 0;
@@ -924,7 +910,7 @@ export function collectHermes(db, opts = {}) {
     return res;
   }
   const known = knownModelSet(db);
-  const ctx = ctxMap(db);
+  const ctx = contextWindows(db);
   const milestoneMs = milestoneOf(db, opts);
 
   for (const root of roots) {

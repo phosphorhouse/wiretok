@@ -256,4 +256,16 @@ export async function runUsageSuite(check) {
       assert.deepEqual(days.map(d => [d.requests, d.unpriced_requests]), [[1, 1], [2, 1]]);
     }
   });
+
+  await withDb('Requests and sessions ignore a legacy placeholder window during offline collection', async (db) => {
+    db.exec(`INSERT INTO models(model_id,source,updated_at) VALUES ('no-spec','lmspeed','old')`);
+    const ingestFile = path.join(sandbox, 'usage-fixture.jsonl');
+    fs.writeFileSync(ingestFile, JSON.stringify({ ...base, model_id: 'no-spec', input_tokens: 200000 }) + '\n');
+    const result = await runSyncAll(db, { sources: ['ingest'], ingestFile, useRustScanner: false });
+    assert.deepEqual(result.errors, []);
+    const row = listRequests(db).items[0];
+    assert.equal(row.context_tokens, 200000);
+    assert.equal(row.context_pct, null);
+    assert.equal(listSessions(db).items[0].utilization_pct, null);
+  });
 }

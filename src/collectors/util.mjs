@@ -12,6 +12,7 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
+import { catalogWindows } from '../db/catalog.mjs';
 import { getLocalSourcePaths, SEED_MODELS } from '../contracts.mjs';
 
 export const ANTIGRAVITY_DEFAULT_CONTEXT_WINDOW = 524288;
@@ -590,6 +591,16 @@ export function parseJsonSafe(s) {
 /* ------------------------------------------------------------------ */
 
 export { resolveModel, splitEffort } from '../contracts.mjs';
+
+export function contextWindows(db) {
+  const windows = new Map(SEED_MODELS.map(m => [m.model_id, m.context_window]));
+  try {
+    if (db) for (const row of catalogWindows(db)) windows.set(row.model_id, row.context_window);
+  } catch (err) {
+    debugLog(err, 'contextWindows');
+  }
+  return windows;
+}
 
 export function knownModelSet(db) {
   const set = new Set(SEED_MODELS.map((m) => m.model_id));

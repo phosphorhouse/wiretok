@@ -8,9 +8,9 @@
  *   - call_logs            : incremental by timestamp (duration, tokens_compressed, combo_name, ...); joined to usage_history
  *   - provider_quota_state / quota_snapshots : -> quota rows for wiretok quota_snapshots
  */
-import { SEED_MODELS } from '../contracts.mjs';
 import {
   computeSpeedMetrics,
+  contextWindows,
   debugLog,
   emptyResult,
   endpointModeFromId,
@@ -173,7 +173,7 @@ export function collectOmniroute(db, opts = {}) {
     const milestoneIso = opts.milestoneAt || getMeta(db, 'milestone_at') || null;
     const milestoneMs = milestoneIso ? Date.parse(milestoneIso) : null;
     const known = knownModelSet(db);
-    const ctxWindow = new Map(SEED_MODELS.map((m) => [m.model_id, m.context_window]));
+    const ctxWindow = contextWindows(db);
     const settleMs = opts.settleMs ?? 3000;
     const maxRows = opts.maxRows ?? 200000;
     const cutoffIso = new Date(Date.now() - settleMs).toISOString();

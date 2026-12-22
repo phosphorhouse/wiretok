@@ -31,6 +31,7 @@ import {
   computeRequestCost,
   resolveModelPricing,
 } from '../pricing/cost-engine.mjs';
+import { LEGACY_PLACEHOLDER, CATALOG_WINDOW, catalogWindows } from './catalog.mjs';
 import { getUsdTry } from '../pricing/fx.mjs';
 
 const SYNC_CURSOR_COLS = `
@@ -46,13 +47,6 @@ const ACCOUNT_COLS = `
   quota_7d_remaining_pct, quota_7d_reset_at, metadata_json, created_at, updated_at
 `;
 
-// Before price availability was tracked, benchmark-only entries received this
-// exact placeholder tariff. Do not trust it offline or rewrite custom quotes.
-const LEGACY_PLACEHOLDER = `is_custom = 0 AND source = 'lmspeed'
-  AND input_per_1m = 2 AND output_per_1m = 10 AND reasoning_per_1m = 10
-  AND cache_read_per_1m = 0.2 AND cache_write_per_1m = 2.5`;
-const CATALOG_WINDOW = `CASE WHEN context_window = 1000000 AND ${LEGACY_PLACEHOLDER}
-  THEN 0 ELSE context_window END AS context_window`;
 // The v0.4 catalog uses NOT NULL rates. Reserve -1 for absent quotes, never for a free model.
 const MODEL_COLS = `
   model_id, provider, display_name, ${CATALOG_WINDOW},
@@ -3604,12 +3598,7 @@ function enrichSessionRows(db, rows, fxUsdTry, privacyMask, opts = {}) {
   const timingsMap = fetchLatestSessionTimings(db, sessionIds);
   const growthMap = fetchSessionGrowthRates(db, rows);
   const calibrated = fetchCalibratedWindows(db);
-  const modelWindowMap = new Map(
-    db
-      .prepare(`SELECT model_id, ${CATALOG_WINDOW} FROM models LIMIT 5000`)
-      .all()
-      .map((m) => [m.model_id, Number(m.context_window || 0)])
-  );
+  const modelWindowMap = new Map(catalogWindows(db).map(m => [m.model_id, m.context_window]));
   const accPlanMap = new Map(
     db
       .prepare('SELECT account_id, detected_plan FROM accounts LIMIT 2000')

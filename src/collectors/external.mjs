@@ -12,9 +12,10 @@
  * `control_account` tables.
  */
 import path from 'node:path';
-import { INGEST_EVENTS_LOG, SEED_MODELS, SOURCE_TOOLS, ENDPOINT_MODES } from '../contracts.mjs';
+import { INGEST_EVENTS_LOG, SOURCE_TOOLS, ENDPOINT_MODES } from '../contracts.mjs';
 import {
   computeSpeedMetrics,
+  contextWindows,
   debugLog,
   emptyResult,
   endpointModeFromId,
@@ -41,20 +42,6 @@ import {
 } from './util.mjs';
 
 const OPENCODE_PART_CHUNK = 400;
-
-function ctxMap(db) {
-  const m = new Map(SEED_MODELS.map((x) => [x.model_id, x.context_window]));
-  try {
-    if (db) {
-      for (const r of db.prepare('SELECT model_id, context_window FROM models LIMIT 50000').all()) {
-        if (r.context_window) m.set(r.model_id, r.context_window);
-      }
-    }
-  } catch (err) {
-    debugLog(err, 'ctxMap');
-  }
-  return m;
-}
 
 function mkEra(createdIso, milestoneMs) {
   const t = createdIso ? Date.parse(createdIso) : 0;
@@ -85,7 +72,7 @@ export function collectClaudeCode(db, opts = {}) {
     return res;
   }
   const known = knownModelSet(db);
-  const ctx = ctxMap(db);
+  const ctx = contextWindows(db);
   const milestoneMs = milestoneOf(db, opts);
   let files = 0;
   let changed = 0;
@@ -304,7 +291,7 @@ export function collectCodex(db, opts = {}) {
     return res;
   }
   const known = knownModelSet(db);
-  const ctx = ctxMap(db);
+  const ctx = contextWindows(db);
   const milestoneMs = milestoneOf(db, opts);
   let files = 0;
   let changed = 0;
@@ -766,7 +753,7 @@ export function collectOpencode(db, opts = {}) {
   }
   try {
     const known = knownModelSet(db);
-    const ctx = ctxMap(db);
+    const ctx = contextWindows(db);
     const milestoneMs = milestoneOf(db, opts);
     const dirTag = path.basename(path.dirname(file));
     const maxRows = opts.maxRows ?? 500000;
@@ -1345,7 +1332,7 @@ export function collectIngest(db, opts = {}) {
     const n = collectJsonlFile(db, res, file, 'ingest:events', {
       defaultTool: 'manual-ingest',
       known: knownModelSet(db),
-      ctx: ctxMap(db),
+      ctx: contextWindows(db),
       milestoneMs: milestoneOf(db, opts),
     });
     res.counts.ingest = n;
@@ -1365,7 +1352,7 @@ export function collect9Router(db, opts = {}) {
     res.notes.push('9router: no data dir found');
     return res;
   }
-  const ctxOpts = { defaultTool: '9router', known: knownModelSet(db), ctx: ctxMap(db), milestoneMs: milestoneOf(db, opts) };
+  const ctxOpts = { defaultTool: '9router', known: knownModelSet(db), ctx: contextWindows(db), milestoneMs: milestoneOf(db, opts) };
   let n = 0;
   for (const dir of dirs) {
     for (const file of walkFiles(dir, (p, nme) => /(usage|request|call|log|history).*\.jsonl$/i.test(nme) || /\.jsonl$/i.test(nme), 4)) {
