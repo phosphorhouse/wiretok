@@ -135,7 +135,14 @@ async function readEvents(base) {
     }
   };
   const pending = pump();
-  return { events, async close() { controller.abort(); await pending; } };
+  return {
+    events,
+    async close() {
+      // Cancel the open body directly: aborting the original fetch alone can
+      // leave reader.read() waiting for another event on a quiet SSE connection.
+      try { await reader.cancel(); } finally { controller.abort(); await pending; }
+    },
+  };
 }
 
 function insertTurn(db, key, overrides = {}) {
