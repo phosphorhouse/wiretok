@@ -1,6 +1,6 @@
 <div align="center">
 
-![Wiretok v0.4](./docs/assets/og-banner.webp)
+<img src="./ui/assets/emblem.webp" width="72" alt="Wiretok" />
 
 # Wiretok
 
@@ -25,25 +25,29 @@ If you switch between **Antigravity 2.0**, **OpenCode**, **Claude Code**, **Code
 No cloud sync. No binary patches. Zero npm runtime packages.
 
 <p align="center">
-  <img src="./docs/assets/wiretok-demo.gif" alt="Wiretok v0.3 walkthrough showing 512K context bar, dark and light themes, floating HUD, and local telemetry features" width="100%" />
-  <br />
-  <sub>Walkthrough: 512K 3-segment context bar, dark and light themes, and floating HUD (<a href="./docs/assets/wiretok-demo.mp4">MP4 with audio</a>).</sub>
-</p>
-
-<p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/dashboard-preview-dark.webp" />
     <source media="(prefers-color-scheme: light)" srcset="./docs/assets/dashboard-preview-light.webp" />
-    <img src="./docs/assets/dashboard-preview.webp" alt="Wiretok v0.3 overview dashboard showing 512K 3-segment context window, auto-compact target marker, 6-column KPIs, 10 live harnesses, and 371-day activity heatmap" width="100%" />
+    <img src="./docs/assets/dashboard-preview.webp" alt="Wiretok v0.4 with six fictional agents, an active context window and a six-hour check-in" width="100%" />
   </picture>
   <br />
-  <sub>Adaptive overview (<a href="./docs/assets/dashboard-preview-dark.webp">Dark theme</a> · <a href="./docs/assets/dashboard-preview-light.webp">Light theme</a>): 512K context breakdown, compaction ETA, rolling 5h burn, and 371-day heatmap.</sub>
+  <sub>Overview with sample data (<a href="./docs/assets/dashboard-preview-dark.webp">dark</a> · <a href="./docs/assets/dashboard-preview-light.webp">light</a>).</sub>
 </p>
 
+## Check in after a long run
+
+Open **Check-in** on Overview. In this example, Dune's last request failed with a 429, Atlas reused less of its cache, and Birch may run out of quota before reset. Select **Inspect context** to pin the fullest active session above its warning threshold.
+
+![Check-in with fictional accounts, failed requests, a cache drop and a quota estimate based on four readings](./docs/assets/check-in.webp)
+
+- **Before leaving:** choose **Set checkpoint**. It saves the report's end time in this browser, not on the server. On return, **Since checkpoint** counts requests by event time, up to seven days. You can also choose the last 1, 6 or 24 hours independently of the dashboard range.
+- **To investigate a bill:** expand a row, then choose **View Requests**. The log and its exports use the same time range, account, tool, session and model. Probes, duplicate hops and fixed subscription fees are excluded from the summary. Unknown charges stay unknown. With ten successful requests, Check-in compares the first five with the last five where the measurements are available. These changes are clues, not proof of cause.
+- **To check quota:** expand a window for its last reading and pace. Estimates use the change in reported percentage over time, never token counts. They require a known reset, at least three readings and two drops spanning at least 15 minutes within the last two hours. A gap over 30 minutes, a refill or a new reset breaks the series. Readings older than 15 minutes have no forecast. The local history keeps one reading per minute per window and prunes readings older than a day on writes. Codex reports a single local stream, so account switches can affect its estimate.
+
 <p align="center">
-  <img src="./docs/assets/mini-hud-preview.webp" alt="Wiretok Floating HUD showing Micro Pill (236x36) and Expanded Card (332x289) modes with 512K context bar and /compact shortcut" width="640" />
+  <img src="./docs/assets/mini-hud-preview.webp" alt="Wiretok expanded HUD with a fictional Codex session, cache reuse and quota bars" width="410" />
   <br />
-  <sub>Floating HUD (<code>/hud.html</code> or Tauri always-on-top window): Micro Pill (<code>236x36</code>), Compact Strip (<code>340x52</code>), and Expanded Card (<code>332x289</code>).</sub>
+  <sub>Floating HUD (<code>/hud.html</code> or Tauri always-on-top window): micro pill, compact strip and expanded card.</sub>
 </p>
 
 ---
@@ -204,6 +208,12 @@ node --no-warnings bin/wiretok.mjs web --port 19840      # Launch local dashboar
 **Wiretok**, Antigravity 2.0, OpenCode, Claude Code, Codex CLI, OmniRoute, 9Router, Cherry Studio, Grok Build (eski Cursor), GitHub Copilot CLI, SillyTavern ve Hermes Agent kullanımlarınızı tamamen yerel olarak (`127.0.0.1`) izleyen sıfır bağımlılıklı bağlam penceresi, token, önbellek, hız ve maliyet konsoludur. Hiçbir OAuth/API anahtarını okumaz, uygulama ikililerine dokunmaz ve yasaklanma riski oluşturmaz.
 
 `v0.4` sürümüyle birlikte Antigravity `GENERIC` araç dönüşleri ve `PreToolUse`/`PostToolUse` zamanlaması, `180 sn` üstü uyku TTFT uç değer temizliği, `OmniRoute`/`Cherry Studio` bekleme ve akıl yürütme süre ayrımı, `SillyTavern` dal kopyası tekilleştirme, olay tabanlı `fs.watch` izleyici, yedekli `backfill-timing` ve `doctor --fix` (UTF-8 BOM kontrolü), `277 KB` yerel Rust `wiretok-hook.exe` kancası ve gelişmiş SSE Lab v2 (aşama waterfall, ITL gecikme grafiği, sahte akış tespiti, Beklenen/Alınan model testleri, A/B düello, anahtarsız profil kaydı, temizlenmiş JSON/Markdown dışa aktarım) eklendi. `Wiretok.exe` `4.22 MB` boyutundadır. Arayüz varsayılan olarak İngilizce açılır. Ayarlardan Türkçe veya Çince seçebilirsiniz (`auto-compact` varsayılan olarak kapalıdır).
+
+**Durum özeti:** Ayrılmadan önce **Burayı işaretle** ile raporun bitiş saatini bu tarayıcıya kaydedin. Döndüğünüzde **İşaretten beri** seçeneği, istekleri olay saatine göre en fazla yedi gün geriye kadar gösterir. Son 1, 6 veya 24 saati de seçebilirsiniz. **Bağlamı incele** ile uyarı sınırına ulaşan en dolu etkin oturumu sabitleyin.
+
+Bir satırı açarak aynı hesap, araç, oturum ve modeldeki ilk ve son beş başarılı isteği karşılaştırın. **İstekleri gör** ile o aralığın kayıtlarına gidin. Deneme istekleri, yinelenen kayıtlar ve sabit abonelik ücretleri özete katılmaz. Bilinmeyen ücret sıfır sayılmaz.
+
+Kota tahmini token sayısına değil, kalan yüzdeye dayanır. Sıfırlama zamanı bilinmeli ve son iki saatte en az 15 dakikaya yayılan üç ölçümde en az iki düşüş görülmelidir. Kota artışı, yeni dönem veya 30 dakikayı aşan kesinti seriyi baştan başlatır. Son ölçüm 15 dakikadan eskiyse tahmin gösterilmez. Her kota penceresi için dakikada bir ölçüm tutulur ve yeni kayıt sırasında bir günden eski ölçümler silinir. Codex tek bir yerel akış bildirdiğinden hesap değişiklikleri tahmini etkileyebilir.
 
 **Genel Bakış** ekranında bir oturum seçerek değerlerini sabitleyin. **Modeller** veya **Ayarlar** bölümünde belirlediğiniz sınır, aracın bildirdiği sınırdan önceliklidir. İkisi de yoksa kalibrasyon, araç varsayılanı veya model kataloğu kullanılır. Antigravity için özel bir sınır yoksa kalibrasyon veya 512K varsayılanı kullanılır. Sınır bilinmiyorsa yüzde gösterilmez.
 
