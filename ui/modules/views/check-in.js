@@ -48,7 +48,10 @@ function activityRow(row, report, ctx) {
   if (tip) details.append(el('p', null, t(`check.${tip}`)));
   details.append(button(t('ctx.viewRequests'), {
     iconName: 'list', testId: 'check-log', size: 'sm',
-    onClick: () => ctx.navigate('requests', { checkInRow: row.id, from: report.from, to: report.to }),
+    onClick: () => ctx.navigate('requests', {
+      checkInRow: row.id, from: report.from, to: report.to, throughRow: report.throughRow,
+      ...(row.late && { sinceRow: report.sinceRow }),
+    }),
   }));
   return el('details', { 'data-key': `activity-${row.id}`, 'data-testid': 'check-activity' }, summary, details);
 }
@@ -121,8 +124,8 @@ export function checkIn(ctx) {
     [1, 6, 24].map(h => el('option', { value: String(h) }, tally('last', h))));
   const mark = button(t('check.mark'), { iconName: 'check', title: t('check.markHint'), testId: 'check-mark', onClick: () => {
     if (!report) return;
-    undo = { checkInAt: state.prefs.checkInAt, checkInRange: state.prefs.checkInRange };
-    const saved = setPrefs({ checkInAt: report.to, checkInRange: 'mark' });
+    undo = { checkInAt: state.prefs.checkInAt, checkInCursor: state.prefs.checkInCursor, checkInRange: state.prefs.checkInRange };
+    const saved = setPrefs({ checkInAt: report.to, checkInCursor: report.throughRow, checkInRange: 'mark' });
     setText(hint, t(saved === false ? 'check.unsaved' : 'check.markHint'));
     revert.focus({ preventScroll: true });
   } });
@@ -170,7 +173,8 @@ export function checkIn(ctx) {
       ...(r.attention ? [signal(tally('review', r.attention), 'warn')] : []),
       peak,
       ...(urgent ? [el('span', { class: 'check-risk' }, `${first.account} · `, quotaSignal(first))] : []));
-    setText(timestamp, (r.clipped ? t('check.clipped') + ' ' : '') + t('check.window', { start: fmtDateTime(r.from), end: fmtDateTime(r.to) }));
+    setText(timestamp, [r.clipped && t('check.clipped'), r.late && tally('late', r.late),
+      t('check.window', { start: fmtDateTime(r.from), end: fmtDateTime(r.to) })].filter(Boolean).join(' '));
     if (body.hidden) return;
     const opened = new Set([...content.querySelectorAll('details[open]')].map(d => d.dataset.key));
     const more = [...content.querySelectorAll('[data-testid="check-more"]')].map(b => b.getAttribute('aria-expanded') === 'true');
@@ -208,7 +212,7 @@ export function checkIn(ctx) {
     root.setAttribute('aria-busy', 'true');
     lastLoad = Date.now();
     try {
-      const params = picker.value === 'mark' ? { after: prefs.checkInAt } : { hours: picker.value };
+      const params = picker.value === 'mark' ? { after: prefs.checkInAt, sinceRow: prefs.checkInCursor } : { hours: picker.value };
       const next = await get('/api/check-in', { ...params, privacyMask: prefs.privacy ? 1 : 0 });
       if (request !== seq) return;
       report = next;
@@ -243,7 +247,7 @@ export function checkIn(ctx) {
     update(keys) {
       if (keys.includes('data.live')) updatePeak();
       if (keys.includes('prefs.checkInOpen')) expand();
-      if (keys.some(k => ['prefs.checkInAt', 'prefs.checkInRange', 'prefs.privacy'].includes(k))) load(true);
+      if (keys.some(k => ['prefs.checkInAt', 'prefs.checkInCursor', 'prefs.checkInRange', 'prefs.privacy'].includes(k))) load(true);
       else if (keys.includes('prefs.currency') || keys.includes('data.settings')) render();
       else if (keys.includes('data.overview') && Date.now() - lastLoad > 15000) load();
     },

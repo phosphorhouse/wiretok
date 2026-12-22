@@ -413,10 +413,12 @@ export function collectCodex(db, opts = {}) {
               const limit = p.rate_limits[key];
               const used = numOrNull(limit?.used_percent);
               if (used == null || used < 0 || used > 100) continue;
+              const seconds = numOrNull(limit.resets_in_seconds);
+              const relativeReset = seconds > 0 && seconds <= 365 * 86400 ? toIso(tsMs + seconds * 1000) : null;
               res.quotas.push({ source_tool: 'codex', account_id: 'codex-default',
                 provider: st.model_provider || 'openai', window_key: key,
                 tier_or_model: p.rate_limits.limit_id || '', captured_at: toIso(o.timestamp),
-                remaining_pct: 100 - used, reset_at: toIso(limit.resets_at) });
+                remaining_pct: 100 - used, reset_at: toIso(limit.resets_at) || relativeReset });
             }
           }
           // Capture non-secret rate_limits metadata whenever present

@@ -1,6 +1,7 @@
 import { sandbox } from './isolated-home.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import path from 'node:path';
 import { openDatabase, closeDatabase, insertRequestBatch, listRequests, upsertQuotaSnapshots, upsertQuotaSnapshot } from '../src/db/index.mjs';
@@ -56,6 +57,22 @@ export async function runCheckInSuite(check) {
     assert.deepEqual(quotaOutlook(db, now + 120 * 60000), []);
   });
 
+  await withDb('Future readings cannot block a subsequent valid quota snapshot', db => {
+    upsertQuotaSnapshot(db, sample(1440, 0));
+    upsertQuotaSnapshot(db, sample(-1, 21));
+    assert.equal(db.prepare('SELECT remaining_pct FROM quota_snapshots').get().remaining_pct, 21);
+    assert.equal(quotaOutlook(db, now)[0].remaining, 21);
+  });
+
+  await withDb('Quota estimates allow rounded resets but not a moving reset window', db => {
+    for (const [account_id, drift] of [['rounded', 400], ['moving', 900000]]) {
+      upsertQuotaSnapshots(db, [-30, -15, 0].map((m, i) => sample(m, 30 - i * 10, {
+        account_id, reset_at: new Date(now + 3600000 + i * drift).toISOString(),
+      })));
+    }
+    assert.deepEqual(quotaOutlook(db, now).map(q => [q.account, q.state]), [['rounded', 'risk'], ['moving', 'learning']]);
+  });
+
   await withDb('Blank quota fields do not become zero or a full allowance', db => {
     upsertQuotaSnapshots(db, [sample(0, '  '), sample(0, null, { account_id: 'other', used_percent: '' }),
       sample(0, null, { account_id: 'third', token_limit: 100, remaining_tokens: '' })]);
@@ -92,7 +109,7 @@ export async function runCheckInSuite(check) {
     const codexSessionsDir = path.join(sandbox, 'rate-limit-fixture');
     fs.mkdirSync(codexSessionsDir, { recursive: true });
     const frames = [-30, -15, 0].map((minute, i) => JSON.stringify({ timestamp: at(minute), type: 'event_msg',
-      payload: { type: 'token_count', rate_limits: { primary: { used_percent: 60 + i * 15, resets_at: at(80) } } } }));
+      payload: { type: 'token_count', rate_limits: { primary: { used_percent: 60 + i * 15, ...(i ? { resets_at: at(80) } : { resets_in_seconds: 6600 }) } } } }));
     fs.writeFileSync(path.join(codexSessionsDir, 'usage.jsonl'), frames.join('\n') + '\n');
     for (let i = 0; i < 2; i++) {
       db.exec('DELETE FROM sync_cursors');
@@ -124,6 +141,40 @@ export async function runCheckInSuite(check) {
     assert.equal(getCheckIn(db, { after: report.to, now: now + 1 }).requests, 0);
     assert.equal(getCheckIn(db, { after: at(-15000), now }).clipped, true);
     assert.equal(getCheckIn(db, { hours: 'junk', now }).from, at(-360));
+  });
+
+  await withDb('Checkpoint includes late arrivals once and fixes the log to the report boundary', db => {
+    insertRequestBatch(db, [{ ...turn, dedup_key: 'seen', created_at: at(-32) }]);
+    const initial = getCheckIn(db, { now: now - 30 * 60000 });
+    insertRequestBatch(db, [
+      { ...turn, dedup_key: 'late', created_at: at(-31), status: 'error:429', billed_cost_usd: 0.25 },
+      { ...turn, dedup_key: 'recent', created_at: at(-1), billed_cost_usd: 0.5 },
+      { ...turn, dedup_key: 'ancient', created_at: at(-15000) },
+    ]);
+    const next = getCheckIn(db, { now, after: initial.to, sinceRow: initial.throughRow });
+    assert.deepEqual([next.requests, next.late, next.errors, next.billed], [2, 1, 1, 0.75]);
+    insertRequestBatch(db, [{ ...turn, dedup_key: 'later', created_at: at(-2) }]);
+    const scope = { checkInRow: next.groups[0].id, sinceRow: next.sinceRow, throughRow: next.throughRow, from: next.from, to: next.to };
+    assert.deepEqual(listRequests(db, scope).items.map(r => r.dedup_key), ['recent', 'late']);
+    const final = getCheckIn(db, { now: now + 1, after: next.to, sinceRow: next.throughRow });
+    assert.deepEqual([final.late, final.requests], [1, 1]);
+  });
+
+  await withDb('Masked account aliases match across reports but cannot be guessed with a plain digest', db => {
+    insertRequestBatch(db, [{ ...turn, dedup_key: 'masked' }]);
+    const label = getCheckIn(db, { now }).groups[0].account;
+    assert.equal(label, getCheckIn(db, { now }).groups[0].account);
+    assert.notEqual(label, `A-${createHash('sha256').update(turn.account_id).digest('hex').slice(0, 6)}`);
+  });
+
+  await withDb('Proportional growth alone does not trigger a cost warning', db => {
+    insertRequestBatch(db, Array.from({ length: 10 }, (_, i) => ({ ...turn, dedup_key: `larger-${i}`,
+      created_at: at(i - 15), input_tokens: i < 5 ? 500 : 5000, output_tokens: i < 5 ? 100 : 1000 })));
+    const report = getCheckIn(db, { now });
+    const [row] = report.groups;
+    assert.ok(row.list[1] > 2 * row.list[0]);
+    assert.equal(row.costJump, false);
+    assert.equal(report.attention, 0);
   });
 
   await withDb('Check-in ranks outstanding failures, separates recovery and opens the same request group', db => {
@@ -166,6 +217,7 @@ export async function runCheckInSuite(check) {
     assert.deepEqual(group.cache, [90, 15]);
     assert.deepEqual(group.ttft, [500, 3500]);
     assert.ok(group.list[1] > group.list[0]);
+    assert.equal(group.costJump, true);
     assert.equal(report.groups.find(g => g.requests === 1).cache, null);
   });
 
@@ -187,6 +239,14 @@ export async function runCheckInSuite(check) {
       const scope = new URLSearchParams({ checkInRow: match.id, from, to });
       assert.deepEqual((await read(`requests?${scope}`)).rows.map(r => r.dedup_key), ['in']);
       assert.equal((await read(`export?${scope}`)).exported_requests, 1);
+      insertRequestBatch(srv.db, [{ ...turn, dedup_key: 'late', created_at: at(-3) }]);
+      const late = await read(`check-in?${new URLSearchParams({ after: report.to, sinceRow: report.throughRow })}`);
+      assert.equal(late.late, 1);
+      const lateScope = new URLSearchParams({ checkInRow: late.groups[0].id, sinceRow: late.sinceRow,
+        throughRow: late.throughRow, from: late.from, to: late.to });
+      insertRequestBatch(srv.db, [{ ...turn, dedup_key: 'later', created_at: at(-1) }]);
+      assert.deepEqual((await read(`requests?${lateScope}`)).rows.map(r => r.dedup_key), ['late']);
+      assert.equal((await read(`export?${lateScope}`)).exported_requests, 1);
     } finally { await srv.close(); }
   });
 }
@@ -259,6 +319,15 @@ export async function exerciseCheckIn(browser) {
       await page.reload();
       await check('toggle').getByText(/No requests/).waitFor();
       assert.equal(await check('range').inputValue(), 'mark');
+      insertRequestBatch(srv.db, [{ ...turn, dedup_key: 'late-sync', created_at: at(-3), status: 'error:429' }]);
+      await check('refresh').click();
+      await check('in').getByText(/Earlier requests synced after the checkpoint: 1/).waitFor();
+      await first.locator('summary').click();
+      await first.getByTestId('check-log').click();
+      await check('filter').getByText(/Includes late arrivals/).waitFor();
+      await rows.first().waitFor();
+      assert.equal(await rows.count(), 1);
+      assert.match(await rows.first().textContent(), /429/);
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
       assert.deepEqual(errors, []);
     } finally { await page.close(); }

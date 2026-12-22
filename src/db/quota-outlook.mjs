@@ -37,7 +37,8 @@ function project(series, now) {
   let first = last;
   let drops = 0;
   for (const prior of series.slice(1)) {
-    if (prior.reset_ms !== last.reset_ms || prior.remaining_pct < first.remaining_pct ||
+    // A countdown in whole seconds can differ from an absolute reset by up to one second.
+    if (!prior.reset_ms || Math.abs(prior.reset_ms - last.reset_ms) > 1000 || prior.remaining_pct < first.remaining_pct ||
         first.captured_ms - prior.captured_ms > 30 * MINUTE || last.captured_ms - prior.captured_ms > 120 * MINUTE) break;
     if (prior.remaining_pct > first.remaining_pct) drops++;
     first = prior;

@@ -145,7 +145,11 @@ function mount(root, ctx, initialParams = {}) {
 
   function checkInScope(params) {
     if (!/^\d+$/.test(params.checkInRow) || !Number.isFinite(Date.parse(params.from)) || !Number.isFinite(Date.parse(params.to))) return null;
-    return { checkInRow: params.checkInRow, from: params.from, to: params.to };
+    return {
+      checkInRow: params.checkInRow, from: params.from, to: params.to,
+      sinceRow: /^\d+$/.test(params.sinceRow) ? params.sinceRow : undefined,
+      throughRow: /^\d+$/.test(params.throughRow) ? params.throughRow : undefined,
+    };
   }
   let scope = checkInScope(initialParams);
   const filters = {
@@ -266,7 +270,8 @@ function mount(root, ctx, initialParams = {}) {
     scopeBar.hidden = !scope;
     rawHopsToggle.hidden = probesToggle.hidden = Boolean(scope);
     if (!scope) return;
-    scopeBar.replaceChildren(el('span', null, t('check.log', { from: fmtDateTime(scope.from), to: fmtDateTime(scope.to) })),
+    scopeBar.replaceChildren(el('span', null, t('check.log', { from: fmtDateTime(scope.from), to: fmtDateTime(scope.to) }),
+      scope.sinceRow && ` ${t('check.logLate')}`),
       iconButton('x', t('check.clear'), { testId: 'check-clear', onClick: () => ctx.navigate('requests') }));
   }
   renderScope();
@@ -931,6 +936,7 @@ function mount(root, ctx, initialParams = {}) {
       const nextSource = nextParams.source !== undefined ? nextParams.source : filters.source;
       const nextModel = nextParams.model !== undefined ? nextParams.model : filters.model;
       const changed =
+        nextScope?.sinceRow !== scope?.sinceRow || nextScope?.throughRow !== scope?.throughRow ||
         nextScope?.checkInRow !== scope?.checkInRow || nextScope?.from !== scope?.from || nextScope?.to !== scope?.to ||
         nextSession !== filters.sessionId ||
         nextSource !== filters.source ||

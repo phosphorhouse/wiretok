@@ -282,6 +282,8 @@ function parseFilters(searchParams) {
     'workspace',
     'sessionId',
     'checkInRow',
+    'sinceRow',
+    'throughRow',
     'q',
     'search',
     'status',
@@ -1064,7 +1066,7 @@ export async function startServer(opts = {}) {
       if (method === 'GET' && pathname === '/api/check-in') {
         const params = reqUrl.searchParams;
         sendJson(res, 200, getCheckIn(db, {
-          hours: params.get('hours'), after: params.get('after'),
+          hours: params.get('hours'), after: params.get('after'), sinceRow: params.get('sinceRow'),
           privacy: !loopback || params.get('privacyMask') !== '0',
         }));
         return;

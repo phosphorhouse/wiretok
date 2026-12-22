@@ -5,6 +5,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { checkInStart } from './check-in.mjs';
 import { pickStreamTelemetry } from '../forensics/fingerprint-engine.mjs';
 import { deepScrubSecrets } from '../forensics/redaction.mjs';
 import {
@@ -1149,6 +1150,7 @@ const UPSERT_QUOTA_SQL = `
     meta_json = excluded.meta_json,
     updated_at = excluded.updated_at
   WHERE COALESCE(julianday(excluded.captured_at) >= julianday(quota_snapshots.captured_at), 1)
+    OR julianday(quota_snapshots.captured_at) > julianday(excluded.updated_at)
 `;
 
 function quotaNumber(value) {
@@ -1252,9 +1254,11 @@ export function upsertQuotaSnapshots(db, items = []) {
 
   db.exec('SAVEPOINT save_quota');
   try {
-    const record = prepareQuotaHistory(db, Date.parse(now));
+    const nowMs = Date.parse(now);
+    const record = prepareQuotaHistory(db, nowMs);
     for (const item of list) {
       if (!item || typeof item !== 'object') continue;
+      if (Date.parse(item.captured_at) > nowMs) continue;
       const res = stmt.run(...buildQuotaParams(item, now, record));
       if (res.changes > 0) upserted += 1;
     }
@@ -2279,7 +2283,15 @@ export function buildFilterClause(filters = {}, tableAlias = '') {
     params.push(String(era));
   }
 
-  if (filters.from) {
+  if (filters.checkInRow && filters.from) {
+    const lower = checkInStart(filters.from, filters.to, filters.sinceRow, pfx);
+    clauses.push(lower.clause);
+    params.push(...lower.params);
+    if (/^\d+$/.test(filters.throughRow)) {
+      clauses.push(`${pfx}id <= ?`);
+      params.push(Number(filters.throughRow));
+    }
+  } else if (filters.from) {
     clauses.push(`${pfx}created_at >= ?`);
     params.push(String(filters.from).trim());
   }

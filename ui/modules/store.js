@@ -18,6 +18,7 @@ const DEFAULT_PREFS = {
   checkInOpen: false,
   checkInRange: '6',
   checkInAt: null,
+  checkInCursor: null,
   recentLimit: 6,
   hudMode: 'micro',
   hudOpacity: 0.94,
