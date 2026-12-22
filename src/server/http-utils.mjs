@@ -1,7 +1,7 @@
 /**
  * Wiretok — HTTP Static Asset Server, Security Headers, Safe Body Parser, and SSE Broadcast Hub.
  */
-import { maskPrivateText } from './privacy.mjs';
+import { forPairedViewer, maskSettings } from './privacy.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -61,12 +61,12 @@ function getPreloadJs() {
   return cachedPreloadJs;
 }
 
-/** Every answer passes here. The server sets `maskAddresses` on the response for a masked viewer. */
-const outgoing = (res, text) => (res.maskAddresses ? maskPrivateText(text) : text);
+/** Every answer passes here. For a masked viewer the server sets `cover`, which hides what is private. */
+const outgoing = (res, data) => JSON.stringify(res.cover ? res.cover(data) : data);
 
 export function sendJson(res, status, data, extraHeaders = {}) {
   if (res.writableEnded) return;
-  const body = outgoing(res, JSON.stringify(data));
+  const body = outgoing(res, data);
   res.writeHead(status, {
     ...SECURITY_HEADERS,
     'Content-Type': 'application/json; charset=utf-8',
@@ -79,7 +79,7 @@ export function sendJson(res, status, data, extraHeaders = {}) {
 export function sendProblem(res, status, title, detail, extra = {}, extraHeaders = {}) {
   if (res.writableEnded) return;
   const safeDetail = detail || title;
-  const body = outgoing(res, JSON.stringify({
+  const body = outgoing(res, {
     type: `https://httpstatuses.com/${status}`,
     title,
     status,
@@ -87,7 +87,7 @@ export function sendProblem(res, status, title, detail, extra = {}, extraHeaders
     ok: false,
     error: safeDetail,
     ...extra,
-  }));
+  });
   res.writeHead(status, {
     ...SECURITY_HEADERS,
     'Content-Type': 'application/problem+json; charset=utf-8',
@@ -97,6 +97,7 @@ export function sendProblem(res, status, title, detail, extra = {}, extraHeaders
   res.end(body);
 }
 
+/** Send a finished text. Whoever builds it covers its values first. */
 export function sendText(res, status, text, contentType = 'text/plain; charset=utf-8', extraHeaders = {}) {
   if (res.writableEnded) return;
   res.writeHead(status, {
@@ -105,7 +106,7 @@ export function sendText(res, status, text, contentType = 'text/plain; charset=u
     'Cache-Control': 'no-store',
     ...extraHeaders,
   });
-  res.end(outgoing(res, text));
+  res.end(text);
 }
 
 /**
@@ -321,7 +322,7 @@ export function createSseHub(heartbeatMs = 15000, maxClients = 16, hubOpts = {})
     const safeInitial =
       connectPayload && typeof connectPayload === 'object' ? connectPayload : {};
     res.write(
-      `event: connected\ndata: ${maskPrivateText(JSON.stringify({ ts: new Date().toISOString(), ...safeInitial }))}\n\n`
+      `event: connected\ndata: ${JSON.stringify((isLan ? forPairedViewer : maskSettings)({ ts: new Date().toISOString(), ...safeInitial }))}\n\n`
     );
     clients.set(res, { isLan });
     notifyChange();
@@ -357,14 +358,14 @@ export function createSseHub(heartbeatMs = 15000, maxClients = 16, hubOpts = {})
           lanFrameResolved = true;
           const redacted = transformForLan(eventName, payload);
           if (redacted !== null && redacted !== undefined && typeof redacted === 'object') {
-            lanFrame = `event: ${eventName}\ndata: ${maskPrivateText(JSON.stringify({ ts, ...redacted }))}\n\n`;
+            lanFrame = `event: ${eventName}\ndata: ${JSON.stringify(forPairedViewer({ ts, ...redacted }))}\n\n`;
           }
         }
         if (lanFrame === null) continue;
         frame = lanFrame;
       } else {
         if (localFrame === null) {
-          localFrame = `event: ${eventName}\ndata: ${maskPrivateText(JSON.stringify({ ts, ...payload }))}\n\n`;
+          localFrame = `event: ${eventName}\ndata: ${JSON.stringify(maskSettings({ ts, ...payload }))}\n\n`;
         }
         frame = localFrame;
       }
