@@ -154,6 +154,44 @@ export async function runUsageIndexSuite(check) {
     }
   });
 
+  await withDb('A write in the middle of an answer hides no quarter hour', async (db, file) => {
+    const now = Date.parse('2026-12-20T15:07:00.000Z');
+    insertRequestBatch(db, sampleEvents(300, now));
+    build(db);
+    const busiest = db.prepare('SELECT slot FROM usage_slots ORDER BY LENGTH(cells) DESC LIMIT 1').get().slot;
+    const other = new DatabaseSync(file);
+    const prepare = db.prepare;
+    try {
+      // Another process edits a request each time the page looks at the saved totals.
+      let writes = 0;
+      db.prepare = function (sql) {
+        if (/FROM usage_slots/.test(sql)) {
+          writes += 1;
+          other.prepare('UPDATE requests SET input_tokens = input_tokens + 1 WHERE created_at >= ? AND created_at < ?')
+            .run(new Date(busiest * 900_000).toISOString(), new Date((busiest + 1) * 900_000).toISOString());
+        }
+        return prepare.call(this, sql);
+      };
+      for (const zone of ['UTC', 'Asia/Tokyo', 'Europe/Istanbul']) {
+        const usage = readUsage(db, { includeRawHops: true, includeProbes: true }, zone);
+        assert.equal(usage.requests, 300, zone);
+      }
+      assert.ok(writes > 3);
+    } finally {
+      delete db.prepare;
+      other.close();
+    }
+    assertSameAsSql(db, now, 'afterwards');
+  });
+
+  await withDb('A damaged total is added up again from the requests', async (db) => {
+    const now = Date.parse('2026-12-20T15:07:00.000Z');
+    insertRequestBatch(db, sampleEvents(300, now));
+    build(db);
+    db.exec("UPDATE usage_slots SET cells = substr(cells, 1, 20) WHERE slot % 2 = 0; UPDATE usage_slots SET cells = 'null' WHERE slot % 5 = 0");
+    assertSameAsSql(db, now, 'damaged');
+  });
+
   await withDb('Times in other notations are stored in one shape', async (db) => {
     const event = { source_tool: 'codex', account_id: 'x', model_id: 'gpt-6-astra', input_tokens: 5, output_tokens: 1 };
     insertRequestBatch(db, [

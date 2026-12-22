@@ -202,10 +202,19 @@ function findChange(runs, now) {
 
 const RANK = { changed: 0, maker: 1, version: 2, translated: 3, fits: 4, none: 5 };
 
+/** The names in a stored route key, or null when the key is damaged. */
+function routeOf(key) {
+  try {
+    return JSON.parse(key);
+  } catch {
+    return null;
+  }
+}
+
 /** One line per route: what its recent answers looked like, and whether that changed. */
 export function summarizeRoutes(routes, now = Date.now()) {
-  return Object.entries(routes).map(([key, runs]) => {
-    const [source, account, provider, model] = JSON.parse(key);
+  return Object.entries(routes).filter(([key]) => routeOf(key)).map(([key, runs]) => {
+    const [source, account, provider, model] = routeOf(key);
     const evident = runs.filter((run) => run[0] !== 'none');
     // Only runs that lie completely inside the last day: rather one too few than one too many.
     const wrong = runs.filter((run) => wrongModel(run) && now - Date.parse(run[5]) < DAY && Date.parse(run[6]) <= now);
