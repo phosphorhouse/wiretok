@@ -32,6 +32,7 @@ import {
   resolveModelPricing,
 } from '../pricing/cost-engine.mjs';
 import { LEGACY_PLACEHOLDER, CATALOG_WINDOW, catalogWindows } from './catalog.mjs';
+import { prepareQuotaHistory } from './quota-outlook.mjs';
 import { getUsdTry } from '../pricing/fx.mjs';
 
 const SYNC_CURSOR_COLS = `
@@ -1147,9 +1148,10 @@ const UPSERT_QUOTA_SQL = `
     raw_json = excluded.raw_json,
     meta_json = excluded.meta_json,
     updated_at = excluded.updated_at
+  WHERE COALESCE(julianday(excluded.captured_at) >= julianday(quota_snapshots.captured_at), 1)
 `;
 
-function buildQuotaParams(q = {}, now = new Date().toISOString()) {
+function buildQuotaParams(q, now, record) {
   const accountId = String(q.account_id || 'unknown');
   const sourceTool = String(q.source_tool || 'omniroute');
   const provider = String(q.provider || '');
@@ -1197,6 +1199,11 @@ function buildQuotaParams(q = {}, now = new Date().toISOString()) {
       ? JSON.stringify(q.meta_json)
       : null;
 
+  record({
+    source: sourceTool, account: accountId, provider, model: modelId, window: windowKey,
+    captured: q.undated ? null : q.captured_at || now, reset: resetAt,
+    remaining: q.is_exhausted ? 0 : remainingPct ?? (usedPercent == null ? null : 100 - usedPercent),
+  });
   return [
     quotaId,
     q.captured_at || now,
@@ -1233,8 +1240,7 @@ function buildQuotaParams(q = {}, now = new Date().toISOString()) {
  * @param {object} q
  */
 export function upsertQuotaSnapshot(db, q = {}) {
-  const now = new Date().toISOString();
-  db.prepare(UPSERT_QUOTA_SQL).run(...buildQuotaParams(q, now));
+  upsertQuotaSnapshots(db, [q]);
 }
 
 /**
@@ -1256,16 +1262,17 @@ export function upsertQuotaSnapshots(db, items = []) {
   const stmt = db.prepare(UPSERT_QUOTA_SQL);
   let upserted = 0;
 
-  db.exec('BEGIN');
+  db.exec('SAVEPOINT save_quota');
   try {
+    const record = prepareQuotaHistory(db, Date.parse(now));
     for (const item of list) {
       if (!item || typeof item !== 'object') continue;
-      const res = stmt.run(...buildQuotaParams(item, now));
+      const res = stmt.run(...buildQuotaParams(item, now, record));
       if (res.changes > 0) upserted += 1;
     }
-    db.exec('COMMIT');
+    db.exec('RELEASE save_quota');
   } catch (err) {
-    db.exec('ROLLBACK');
+    db.exec('ROLLBACK TO save_quota; RELEASE save_quota');
     throw err;
   }
 

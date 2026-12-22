@@ -613,6 +613,7 @@ export function collectOmniroute(db, opts = {}) {
         const remPct = limit > 0 ? Math.max(0, Math.min(100, (1 - num(r.tokens_used) / limit) * 100)) : null;
         quotas.push({
           captured_at: toIso(r.updated_at) || now,
+          undated: !toIso(r.updated_at),
           source_tool: 'omniroute',
           account_id: accountFor(conn, null, r.connection_id),
           provider: conn?.provider || null,
@@ -643,6 +644,7 @@ export function collectOmniroute(db, opts = {}) {
         const resetIso = toIso(r.next_reset_at);
         quotas.push({
           captured_at: toIso(r.created_at) || now,
+          undated: !toIso(r.created_at),
           source_tool: 'omniroute',
           account_id: accountFor(conn, null, r.connection_id),
           provider: r.provider || conn?.provider || null,
@@ -673,7 +675,7 @@ export function collectOmniroute(db, opts = {}) {
       res.accountIntel.push(...intelByAccount.values());
     }
     if (quotas.length) {
-      const hash = sha1(JSON.stringify(quotas.map(({ captured_at, ...rest }) => rest)));
+      const hash = sha1(JSON.stringify(quotas.map(q => q.undated ? { ...q, captured_at: null } : q)));
       const qKey = 'omr:quota_hash';
       if (getCursor(db, qKey).last_id !== hash) {
         res.quotas.push(...quotas);

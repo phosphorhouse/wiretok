@@ -776,6 +776,14 @@ export function initSchema(db, opts = {}) {
       raw_excerpt TEXT
     );
 
+    CREATE TABLE IF NOT EXISTS quota_readings (
+      source_tool TEXT NOT NULL, account_id TEXT NOT NULL, provider TEXT NOT NULL,
+      model_id TEXT NOT NULL, window_key TEXT NOT NULL, minute INTEGER NOT NULL,
+      captured_ms INTEGER NOT NULL, reset_ms INTEGER, remaining_pct REAL NOT NULL,
+      PRIMARY KEY (source_tool, account_id, provider, model_id, window_key, minute)
+    ) WITHOUT ROWID;
+    CREATE INDEX IF NOT EXISTS idx_quota_readings_time ON quota_readings(captured_ms);
+
     CREATE TABLE IF NOT EXISTS quota_snapshots (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       quota_id TEXT UNIQUE,

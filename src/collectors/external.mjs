@@ -297,6 +297,7 @@ export function collectCodex(db, opts = {}) {
   let changed = 0;
   let latestRateLimit = null;
   let latestRateTs = 0;
+  const historyStart = Date.now() - 86400000;
 
   for (const file of walkFiles(root, (p, n) => n.endsWith('.jsonl'), 6)) {
     try {
@@ -405,6 +406,19 @@ export function collectCodex(db, opts = {}) {
           continue;
         }
         if (o.type === 'event_msg' && p.type === 'token_count') {
+          // Only actual rate-limit frames are observations. Re-reading account settings
+          // or polling an idle session must not manufacture a new sample.
+          if (p.rate_limits && tsMs >= historyStart) {
+            for (const key of ['primary', 'secondary']) {
+              const limit = p.rate_limits[key];
+              const used = numOrNull(limit?.used_percent);
+              if (used == null || used < 0 || used > 100) continue;
+              res.quotas.push({ source_tool: 'codex', account_id: 'codex-default',
+                provider: st.model_provider || 'openai', window_key: key,
+                tier_or_model: p.rate_limits.limit_id || '', captured_at: toIso(o.timestamp),
+                remaining_pct: 100 - used, reset_at: toIso(limit.resets_at) });
+            }
+          }
           // Capture non-secret rate_limits metadata whenever present
           if (p.rate_limits && typeof p.rate_limits === 'object' && tsMs && tsMs >= latestRateTs) {
             latestRateTs = tsMs;
