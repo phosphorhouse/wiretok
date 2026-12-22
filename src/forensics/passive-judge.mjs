@@ -57,7 +57,7 @@ export function compareNames(asked, answered) {
 
 function parseMeta(value) {
   if (value && typeof value === 'object') return value;
-  if (typeof value !== 'string' || !/requested_model|message_id|request_id|thinking/.test(value)) return {};
+  if (typeof value !== 'string' || !/requested_model|message_id|request_id|thinking|model_named/.test(value)) return {};
   try {
     return JSON.parse(value) || {};
   } catch {
@@ -72,15 +72,18 @@ function parseMeta(value) {
  */
 export function judgeRequest(row) {
   const meta = parseMeta(row.meta_json ?? row.meta);
+  // Anyone can send metadata, so a value of another type is no evidence.
+  const text = (value) => (typeof value === 'string' && value.length <= 300 ? value : null);
   const answered = row.model_id || 'unknown';
   const claimed = modelFamily(answered === 'unknown' ? '' : answered);
-  const { form, maker } = describeId(row.response_id || meta.message_id);
+  const { form, maker } = describeId(row.response_id || text(meta.message_id));
   const combo = row.combo_name || '';
-  const asked = meta.requested_model || null;
+  const asked = text(meta.requested_model) || null;
   const reasons = [];
   let verdict = 'none';
 
-  const names = asked && !combo ? compareNames(asked, answered) : null;
+  // Without a name in the answer, the one on record is only the name that was asked for.
+  const names = asked && !combo && meta.model_named !== false ? compareNames(asked, answered) : null;
   if (names === 'maker' || names === 'version') {
     verdict = names;
     reasons.push(names === 'maker' ? 'name_maker' : 'name_version');
@@ -107,14 +110,15 @@ export function judgeRequest(row) {
     reasons.push('unsigned');
     if (verdict === 'fits' || verdict === 'none') verdict = 'translated';
   }
-  if (claimed === 'anthropic' && /^req_01[0-9A-Za-z]{20,}$/.test(meta.request_id || '')) reasons.push('request_id');
-  reasons.push(NAMED_BY_ANSWER.has(row.source_tool) ? 'named_by_answer' : 'named_by_tool');
+  if (claimed === 'anthropic' && /^req_01[0-9A-Za-z]{20,}$/.test(text(meta.request_id) || '')) reasons.push('request_id');
+  reasons.push(NAMED_BY_ANSWER.has(row.source_tool) && meta.model_named !== false ? 'named_by_answer' : 'named_by_tool');
   return { verdict, reasons, form, maker, asked, answered, claimed, combo };
 }
 
 /** Failed requests have no answer to judge. */
 export const hasAnswer = (row) => !(row.status_code >= 400) && !/^(error|failed|timeout|aborted)/i.test(row.status || '');
 
+const SLOT_MS = 900_000;
 const RUNS_PER_SLOT = 6;
 const WARN_MIN = 3;
 const NEW_MIN = 5;
@@ -133,15 +137,31 @@ export function addToRoutes(routes, row) {
   const runs = routes[key] ??= [];
   const what = [seen.verdict, seen.form, seen.answered, seen.reasons.join(' ')];
   const same = (run) => what.every((value, i) => run[i] === value);
-  const run = runs.length && same(runs[runs.length - 1])
-    ? runs[runs.length - 1]
-    : runs.length >= RUNS_PER_SLOT ? runs.find(same) : null;
-  if (run) {
-    run[4] += 1;
-    run[6] = row.created_at;
-    run[7] = row.id;
-  } else runs.push([...what, 1, row.created_at, row.created_at, row.id]);
+  const last = runs[runs.length - 1];
+  if (last && same(last)) {
+    last[4] += 1;
+    last[6] = row.created_at;
+    last[7] = row.id;
+    return;
+  }
+  runs.push([...what, 1, row.created_at, row.created_at, row.id]);
+  if (runs.length <= RUNS_PER_SLOT) return;
+  // Forms that keep taking turns: fold the oldest run into a later one like it. The newest stays as it is.
+  const alike = (a, b) => [0, 1, 2, 3].every((i) => a[i] === b[i]);
+  for (let old = 0; old < runs.length - 2; old += 1) {
+    const like = runs.slice(old + 1, -1).find((run) => alike(run, runs[old]));
+    if (!like) continue;
+    like[4] += runs[old][4];
+    like[5] = runs[old][5];
+    runs.splice(old, 1);
+    return;
+  }
 }
+
+const wrongModel = (run) => run[0] === 'maker' || run[0] === 'version';
+/** Wrong answers are counted for one day exactly, so their runs stay as short as a slot. */
+const mayJoin = (last, run) => [0, 1, 2, 3].every((i) => last[i] === run[i]) &&
+  (!wrongModel(run) || Math.floor(Date.parse(last[5]) / SLOT_MS) === Math.floor(Date.parse(run[6]) / SLOT_MS));
 
 /** Append later runs to earlier ones. */
 export function joinRoutes(target, later) {
@@ -149,7 +169,7 @@ export function joinRoutes(target, later) {
     const all = target[key] ??= [];
     for (const run of runs) {
       const last = all[all.length - 1];
-      if (last && last[0] === run[0] && last[1] === run[1] && last[2] === run[2] && last[3] === run[3]) {
+      if (last && mayJoin(last, run)) {
         all[all.length - 1] = [...last.slice(0, 4), last[4] + run[4], last[5], run[6], run[7]];
       } else all.push(run);
     }
@@ -187,9 +207,11 @@ export function summarizeRoutes(routes, now = Date.now()) {
   return Object.entries(routes).map(([key, runs]) => {
     const [source, account, provider, model] = JSON.parse(key);
     const evident = runs.filter((run) => run[0] !== 'none');
-    const wrong = runs.filter((run) => (run[0] === 'maker' || run[0] === 'version') && now - Date.parse(run[6]) < DAY);
+    // Only runs that lie completely inside the last day: rather one too few than one too many.
+    const wrong = runs.filter((run) => wrongModel(run) && now - Date.parse(run[5]) < DAY && Date.parse(run[6]) <= now);
     const mismatches = wrong.reduce((n, run) => n + run[4], 0);
-    const change = findChange(runs, now);
+    // The members of a router's model group take turns on purpose.
+    const change = model.startsWith('combo:') ? null : findChange(runs.filter((run) => Date.parse(run[6]) <= now), now);
     const shown = (mismatches >= WARN_MIN && wrong[wrong.length - 1]) || evident[evident.length - 1] || runs[runs.length - 1];
     return {
       key, source, account, provider, model: model.replace(/^combo:/, ''), combo: model.startsWith('combo:'),

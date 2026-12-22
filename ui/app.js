@@ -422,7 +422,11 @@ function checkAlerts(live) {
 
 function startStream() {
   openStream({
-    onState: (connected) => setStatus({ streamLive: connected }),
+    onState: (connected) => {
+      const returned = connected && state.streamLive === false;
+      setStatus({ streamLive: connected });
+      if (returned && !document.hidden) catchUp();
+    },
     onEvent: (type, payload) => {
       if (type === 'connected' && typeof payload.collectionPaused === 'boolean') setStatus({ paused: payload.collectionPaused });
       if (type === 'sync') {
@@ -619,10 +623,16 @@ setInterval(() => {
   loadWarnings();
   loadHealth();
   loadAccounts();
+  if (!state.streamLive && current.instance && current.instance.onSync) current.instance.onSync();
 }, 60000);
 setInterval(() => !document.hidden && renderSync(), 30000);
+/** Whatever was announced meanwhile is lost, so the open view asks again as well. */
+function catchUp() {
+  refreshAll();
+  if (current.instance && current.instance.onSync) current.instance.onSync();
+}
 document.addEventListener('visibilitychange', () => {
-  if (!document.hidden) refreshAll();
+  if (!document.hidden) catchUp();
 });
 
 if ('serviceWorker' in navigator && location.protocol.startsWith('http') && !window.__TAURI__) {

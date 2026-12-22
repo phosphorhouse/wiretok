@@ -1053,6 +1053,19 @@ export function upsertAccountIntel(db, items = []) {
       quota_7d_reset_at = COALESCE(excluded.quota_7d_reset_at, accounts.quota_7d_reset_at),
       metadata_json = COALESCE(excluded.metadata_json, accounts.metadata_json),
       updated_at = excluded.updated_at
+    -- The same facts again are no news. Writing them would wake every open page.
+    WHERE (accounts.source_tool = '' AND excluded.source_tool != '')
+      OR (accounts.provider IN ('', 'unknown') AND excluded.provider IS NOT accounts.provider)
+      OR (accounts.is_user_configured = 0 AND accounts.display_name = '' AND excluded.display_name != '')
+      OR (excluded.detected_plan != '' AND excluded.detected_plan IS NOT accounts.detected_plan)
+      OR (excluded.detected_tier_source != '' AND excluded.detected_tier_source IS NOT accounts.detected_tier_source)
+      OR (excluded.detected_tier_confidence != '' AND excluded.detected_tier_confidence IS NOT accounts.detected_tier_confidence)
+      OR (? IS NOT NULL AND ? IS NOT accounts.fast_tier)
+      OR COALESCE(excluded.quota_5h_remaining_pct, accounts.quota_5h_remaining_pct) IS NOT accounts.quota_5h_remaining_pct
+      OR COALESCE(excluded.quota_5h_reset_at, accounts.quota_5h_reset_at) IS NOT accounts.quota_5h_reset_at
+      OR COALESCE(excluded.quota_7d_remaining_pct, accounts.quota_7d_remaining_pct) IS NOT accounts.quota_7d_remaining_pct
+      OR COALESCE(excluded.quota_7d_reset_at, accounts.quota_7d_reset_at) IS NOT accounts.quota_7d_reset_at
+      OR COALESCE(excluded.metadata_json, accounts.metadata_json) IS NOT accounts.metadata_json
   `);
 
   let updated = 0;
@@ -1097,6 +1110,8 @@ export function upsertAccountIntel(db, items = []) {
         metaJson,
         now,
         now,
+        fastTierVal,
+        fastTierVal,
         fastTierVal,
         fastTierVal
       );
