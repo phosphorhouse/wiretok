@@ -3966,7 +3966,7 @@ export function getOverview(db, filters = {}) {
   const effectiveFilters = { ...filters, ...vis };
 
   const { whereSql, params } = buildFilterClause(effectiveFilters);
-  const usage = readUsage(db, effectiveFilters, filters.timeZone);
+  const usage = readUsage(db, effectiveFilters, filters.timeZone || 'UTC');
 
   const kpiRow = usage ? usageKpis(usage.total(), usage) :
     db

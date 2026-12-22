@@ -357,6 +357,9 @@ function openZone(db, timeZone) {
   return zone;
 }
 
+/** The zone that was asked for last, so that its days are not joined a second time for UTC. */
+const lastZone = (db) => [...(memory.get(db)?.zones.keys() ?? [])].pop() ?? 'UTC';
+
 function touch(zone, slot) {
   const date = zone.dayOf(slot);
   let day = zone.days.get(date);
@@ -393,9 +396,9 @@ const OTHER_FILTERS = [
  * Totals for a period, or null when this question needs the plain SQL.
  * @param {import('node:sqlite').DatabaseSync} db
  * @param {{ from?: string, to?: string, includeRawHops?: boolean, includeProbes?: boolean }} filters
- * @param {string} [timeZone]
+ * @param {string} [timeZone] only matters for byDay()
  */
-export function readUsage(db, filters = {}, timeZone = 'UTC') {
+export function readUsage(db, filters = {}, timeZone = lastZone(db)) {
   if (OTHER_FILTERS.some((key) => filters[key] && filters[key] !== 'all')) return null;
   let from = filters.from ? String(filters.from).trim() : '';
   let to = filters.to ? String(filters.to).trim() : '';
@@ -410,7 +413,7 @@ export function readUsage(db, filters = {}, timeZone = 'UTC') {
 
   let zone;
   try {
-    zone = openZone(db, timeZone || 'UTC');
+    zone = openZone(db, timeZone);
   } catch (err) {
     if (err instanceof RangeError) return readUsage(db, filters, 'UTC'); // unknown time zone name
     throw err;
