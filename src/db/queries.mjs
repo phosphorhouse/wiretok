@@ -8,7 +8,7 @@ import path from 'node:path';
 import { checkInStart } from './check-in.mjs';
 import { pickStreamTelemetry } from '../forensics/fingerprint-engine.mjs';
 import { deepScrubSecrets } from '../forensics/redaction.mjs';
-import { captureForDisplay, maskPrivate, rememberAccounts } from '../server/privacy.mjs';
+import { captureForDisplay, forSharing, maskPrivate, rememberAccounts } from '../server/privacy.mjs';
 import {
   DATA_DIR,
   DB_PATH,
@@ -4738,7 +4738,7 @@ function escapeCsvCell(val) {
 
 /**
  * Export filtered requests and overview summary as sanitized CSV or JSON string.
- * A masked export is made to be shared, so it holds no free text: titles and stored details stay empty.
+ * A masked export is made to be shared, so forSharing() lets listed fields through and empties the rest.
  * @param {import('node:sqlite').DatabaseSync} db
  * @param {object} [filters]
  * @param {'csv'|'json'} [format='json']
@@ -4762,7 +4762,6 @@ export function exportData(db, filters = {}, format = 'json', cover = maskPrivat
     _allowLargeExport: true,
   });
 
-  const rows = privacyMask ? items.map((row) => ({ ...row, title: '', meta_json: null })) : items;
   if (fmt === 'csv') {
     const columns = [
       'id',
@@ -4806,7 +4805,7 @@ export function exportData(db, filters = {}, format = 'json', cover = maskPrivat
       'title',
     ];
     const headerLine = columns.join(',');
-    const lines = rows.map((row) => columns.map((c) => escapeCsvCell(row[c])).join(','));
+    const lines = items.map((row) => columns.map((c) => escapeCsvCell(privacyMask ? forSharing(row[c], c) : row[c])).join(','));
     return [headerLine, ...lines].join('\n');
   }
 
@@ -4831,7 +4830,7 @@ export function exportData(db, filters = {}, format = 'json', cover = maskPrivat
     byAccount: overview.byAccount,
     byModel: overview.byModel,
     bySource: overview.bySource,
-    requests: rows,
+    requests: items,
   };
-  return JSON.stringify(privacyMask ? cover(data) : data, null, 2);
+  return JSON.stringify(privacyMask ? forSharing(cover(data)) : data, null, 2);
 }
