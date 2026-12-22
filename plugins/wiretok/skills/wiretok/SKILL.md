@@ -9,7 +9,7 @@ description: >-
   GitHub Copilot CLI, SillyTavern, and Hermes Agent.
 ---
 
-# Wiretok Skill (`v0.4`)
+# Wiretok Skill (`v0.5`)
 
 Wiretok tracks passive, update-proof telemetry in `~/.wiretok/wiretok.sqlite` across Antigravity 2.0, Antigravity IDE/CLI, OmniRoute, 9Router, Claude Code, Codex CLI, OpenCode, Cherry Studio, Cursor, GitHub Copilot CLI, SillyTavern, Hermes Agent, and raw SSE captures.
 

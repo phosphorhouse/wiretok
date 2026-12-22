@@ -28,7 +28,7 @@ No cloud sync. No binary patches. Zero npm runtime packages.
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/dashboard-preview-dark.webp" />
     <source media="(prefers-color-scheme: light)" srcset="./docs/assets/dashboard-preview-light.webp" />
-    <img src="./docs/assets/dashboard-preview.webp" alt="Wiretok v0.4 with six fictional agents, an active context window and a six-hour check-in" width="100%" />
+    <img src="./docs/assets/dashboard-preview.webp" alt="Wiretok with six fictional agents, an active context window and a six-hour check-in" width="100%" />
   </picture>
   <br />
   <sub>Overview with sample data (<a href="./docs/assets/dashboard-preview-dark.webp">dark</a> · <a href="./docs/assets/dashboard-preview-light.webp">light</a>).</sub>
@@ -84,6 +84,13 @@ Each kind has a switch in **Settings → Context & Alerts**.
 </p>
 
 ---
+
+## What changed in v0.5
+
+- **A long history stays fast.** Overview reads prepared totals instead of every request. With about 143,000 stored requests it went from 2.7 s to 0.02 s on the same computer. The first start after the update prepares these totals once.
+- **Model check and warnings** are new, see above.
+- **Masking covers everything that leaves Wiretok:** the local API, exports and the command line hide e-mail addresses, known forms of API keys and the user name in paths.
+- **The mini window works in the Windows app:** its buttons open, resize and close it. In v0.4 the app refused them.
 
 ## What Changed in v0.4
 
@@ -239,6 +246,8 @@ node --no-warnings bin/wiretok.mjs web --port 19840      # Launch local dashboar
 <summary><b>Türkçe Özet</b></summary>
 
 **Wiretok**, Antigravity 2.0, OpenCode, Claude Code, Codex CLI, OmniRoute, 9Router, Cherry Studio, Grok Build (eski Cursor), GitHub Copilot CLI, SillyTavern ve Hermes Agent kullanımlarınızı tamamen yerel olarak (`127.0.0.1`) izleyen sıfır bağımlılıklı bağlam penceresi, token, önbellek, hız ve maliyet konsoludur. Hiçbir OAuth/API anahtarını okumaz, uygulama ikililerine dokunmaz ve yasaklanma riski oluşturmaz.
+
+`v0.5` ile Genel Bakış, uzun geçmişlerde de hızlı açılıyor: yaklaşık 143.000 kayıtta 2,7 saniyeden 0,02 saniyeye indi. Model kontrolü ve uyarılar eklendi. Maskeleme artık dışa aktarımları ve komut satırını da kapsıyor. Windows uygulamasındaki mini pencerenin düğmeleri düzeltildi.
 
 `v0.4` sürümüyle birlikte Antigravity `GENERIC` araç dönüşleri ve `PreToolUse`/`PostToolUse` zamanlaması, `180 sn` üstü uyku TTFT uç değer temizliği, `OmniRoute`/`Cherry Studio` bekleme ve akıl yürütme süre ayrımı, `SillyTavern` dal kopyası tekilleştirme, olay tabanlı `fs.watch` izleyici, yedekli `backfill-timing` ve `doctor --fix` (UTF-8 BOM kontrolü), `277 KB` yerel Rust `wiretok-hook.exe` kancası ve gelişmiş SSE Lab v2 (aşama waterfall, ITL gecikme grafiği, sahte akış tespiti, Beklenen/Alınan model testleri, A/B düello, anahtarsız profil kaydı, temizlenmiş JSON/Markdown dışa aktarım) eklendi. `Wiretok.exe` `4.22 MB` boyutundadır. Arayüz varsayılan olarak İngilizce açılır. Ayarlardan Türkçe veya Çince seçebilirsiniz (`auto-compact` varsayılan olarak kapalıdır).
 
