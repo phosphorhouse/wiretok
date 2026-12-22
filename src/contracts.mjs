@@ -287,11 +287,16 @@ export function isSafeObjectKey(key) {
  */
 export function normalizeModelId(rawModel) {
   if (!rawModel || typeof rawModel !== 'string') return 'unknown';
-  // The punctuation goes below, and a user name or a key could no longer be recognised in the rest.
-  let m = maskStoredName(rawModel).trim().toLowerCase();
+  // The punctuation goes later, and a user name or a key could no longer be recognised in the rest.
+  return unmaskedModelId(maskStoredName(rawModel).replaceAll('\\', '/'));
+}
+
+/** The rule before 0.5. A path or a web address stays in the ID, so only the repair of old rows may use it. */
+export function unmaskedModelId(rawModel) {
+  let m = rawModel.trim().toLowerCase();
   if (!m || m === 'auto' || m === 'unknown') return m || 'unknown';
   // Strip common provider prefixes like "google/", "anthropic/", "openai/", "vertex/", "kr/", etc.
-  m = m.split(/[\\/]/).at(-1);
+  m = m.split('/').at(-1);
   // Map Antigravity internal variants & reasoning effort suffixes to canonical pricing IDs
   const aliases = {
     'gemini-pro-orchestrator': 'gemini-4-carbon',

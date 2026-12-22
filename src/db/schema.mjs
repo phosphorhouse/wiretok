@@ -13,8 +13,8 @@ import {
   SEED_MODELS,
   VERSION,
   normalizeModelId,
+  unmaskedModelId,
 } from '../contracts.mjs';
-import { maskStoredName } from '../server/privacy.mjs';
 import {
   ensurePreV03Backup,
   ensurePreV04Backup,
@@ -242,23 +242,21 @@ function runV02Migrations(db, now) {
 
 /**
  * Before 0.5, the ID of a model that was named by a path or a web address still held the user name
- * or the key. Give those few rows the ID that they would get today. Ordinary models are not touched.
+ * or the key. Give those requests, and only those, the ID that they would get today. Prices stay as they are.
  */
 function repairPrivateModelIds(db, now) {
   if (db.prepare("SELECT 1 FROM meta WHERE key = 'v05_model_ids'").get()) return;
-  const plain = (text) => text.toLowerCase().replace(/[^a-z0-9]/g, '');
-  const rows = db.prepare("SELECT DISTINCT model_id, model_raw FROM requests WHERE model_raw GLOB '*[\\@?#%]*' LIMIT 5000").all();
+  const rows = db.prepare('SELECT DISTINCT model_id, model_raw FROM requests').all();
+  const moveRequests = db.prepare('UPDATE requests SET model_id = ? WHERE model_id = ? AND model_raw = ?');
+  const followRequests = db.prepare(`UPDATE sessions SET primary_model_id = (SELECT model_id FROM requests r WHERE r.session_id = sessions.session_id AND model_id != 'unknown' ORDER BY created_at DESC, id DESC LIMIT 1)
+    WHERE primary_model_id = ? AND session_id IN (SELECT session_id FROM requests WHERE model_id = ? AND model_raw = ?)`);
   db.exec('SAVEPOINT repair_model_ids');
   try {
     for (const { model_id: old, model_raw: raw } of rows) {
       const id = normalizeModelId(raw);
-      const isPrivate = raw.includes('\\') || maskStoredName(raw) !== raw;
-      // Only an ID that was derived from this name, and that says more than the new one does.
-      if (!isPrivate || !plain(raw).includes(plain(old)) || plain(id).includes(plain(old))) continue;
-      db.prepare('UPDATE requests SET model_id = ? WHERE model_id = ? AND model_raw = ?').run(id, old, raw);
-      db.prepare('UPDATE sessions SET primary_model_id = ? WHERE primary_model_id = ?').run(id, old);
-      db.prepare('UPDATE OR IGNORE models SET model_id = ?, display_name = ? WHERE model_id = ?').run(id, id, old);
-      db.prepare('DELETE FROM models WHERE model_id = ?').run(old);
+      if (id === old || old !== unmaskedModelId(raw)) continue;
+      moveRequests.run(id, old, raw);
+      followRequests.run(old, id, raw);
     }
     db.prepare("INSERT INTO meta (key, value, updated_at) VALUES ('v05_model_ids', '1', ?)").run(now);
     db.exec('RELEASE repair_model_ids');
