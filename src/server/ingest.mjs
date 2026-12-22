@@ -213,13 +213,13 @@ export function normalizeIngestEvent(raw, opts = {}) {
             outputTokens >= reasoningTokens
         );
   const uncachedInputTokens =
-    src.uncached_input_tokens !== undefined
+    src.uncached_input_tokens != null
       ? Math.max(0, Math.round(num(src.uncached_input_tokens)))
       : inputIncludesCache
       ? Math.max(0, inputTokens - cacheReadTokens - cacheWriteTokens)
       : undefined;
   const defaultContextTokens = (uncachedInputTokens ?? inputTokens) + cacheReadTokens + cacheWriteTokens;
-  const contextTokens = Math.max(0, Math.round(num(src.context_tokens, defaultContextTokens)));
+  const contextTokens = Math.max(0, Math.round(numOrNull(src.context_tokens) ?? defaultContextTokens));
 
   const sourceTool = String(src.source_tool || src.source || 'manual-ingest');
   const accountId = String(

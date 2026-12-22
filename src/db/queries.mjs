@@ -46,12 +46,19 @@ const ACCOUNT_COLS = `
   quota_7d_remaining_pct, quota_7d_reset_at, metadata_json, created_at, updated_at
 `;
 
+// Before price availability was tracked, benchmark-only entries received this
+// exact placeholder tariff. Do not trust it offline or rewrite custom quotes.
+const LEGACY_PLACEHOLDER = `is_custom = 0 AND source = 'lmspeed'
+  AND input_per_1m = 2 AND output_per_1m = 10 AND reasoning_per_1m = 10
+  AND cache_read_per_1m = 0.2 AND cache_write_per_1m = 2.5`;
+const CATALOG_WINDOW = `CASE WHEN context_window = 1000000 AND ${LEGACY_PLACEHOLDER}
+  THEN 0 ELSE context_window END AS context_window`;
 // The v0.4 catalog uses NOT NULL rates. Reserve -1 for absent quotes, never for a free model.
 const MODEL_COLS = `
-  model_id, provider, display_name, context_window,
-  NULLIF(input_per_1m, -1) AS input_per_1m, NULLIF(output_per_1m, -1) AS output_per_1m,
-  NULLIF(cache_read_per_1m, -1) AS cache_read_per_1m, NULLIF(cache_write_per_1m, -1) AS cache_write_per_1m,
-  NULLIF(reasoning_per_1m, -1) AS reasoning_per_1m, request_fee_usd,
+  model_id, provider, display_name, ${CATALOG_WINDOW},
+  ${['input', 'output', 'cache_read', 'cache_write', 'reasoning'].map(key =>
+    `CASE WHEN NOT (${LEGACY_PLACEHOLDER}) THEN NULLIF(${key}_per_1m, -1) END AS ${key}_per_1m`
+  ).join(', ')}, request_fee_usd,
   credit_multiplier, aa_intelligence, aa_coding, speed_tok_s, release_date,
   source, is_custom, updated_at
 `;
@@ -1846,7 +1853,7 @@ export function insertRequestBatch(db, events = []) {
             agentName,
             groupId,
             cost.model_id,
-            Number(ev.context_window) > 0 && Number(ev.context_window) !== modelRow.context_window ? cost.context_window : null,
+            Number(ev.context_window) > 0 && ev.window_source !== 'model_seed' ? cost.context_window : null,
             cost.context_window,
             cost.context_tokens,
             cost.context_tokens,
@@ -2839,7 +2846,8 @@ export function updateAccount(db, accountId, patch = {}) {
       if (planType === 'subscription' || planType === 'free') {
         db.prepare(`
           UPDATE requests
-          SET plan_type = ?, billed_cost_usd = 0
+          SET plan_type = ?, billed_cost_usd = 0,
+              pricing_status = CASE WHEN pricing_status = 'unknown' THEN 'reported' ELSE pricing_status END
           WHERE account_id = ?
         `).run(planType, id);
         db.prepare(`
@@ -2851,6 +2859,9 @@ export function updateAccount(db, accountId, patch = {}) {
         db.prepare(`
           UPDATE requests
           SET plan_type = 'api',
+              pricing_status = CASE
+                WHEN pricing_status = 'reported' AND COALESCE(provider_cost_usd, -1) < 0 THEN 'unknown'
+                ELSE pricing_status END,
               billed_cost_usd = CASE
                 WHEN provider_cost_usd IS NOT NULL AND provider_cost_usd >= 0 THEN provider_cost_usd
                 ELSE api_list_cost_usd
@@ -2859,7 +2870,10 @@ export function updateAccount(db, accountId, patch = {}) {
         `).run(id);
         db.prepare(`
           UPDATE sessions
-          SET total_billed_cost_usd = total_api_list_cost_usd
+          SET total_billed_cost_usd = (
+            SELECT ROUND(COALESCE(SUM(billed_cost_usd), 0), 8) FROM requests
+            WHERE requests.session_id = sessions.session_id AND merged_into_id IS NULL AND is_probe = 0
+          )
           WHERE account_id = ?
         `).run(id);
       }
@@ -2891,6 +2905,7 @@ export function listModels(db, filters = {}) {
       `SELECT
          model_id,
          COUNT(*) AS requests,
+         COUNT(*) FILTER (WHERE pricing_status IN ('unknown','reported')) AS unpriced_requests,
          COALESCE(SUM(input_tokens), 0) AS input_tokens,
          COALESCE(SUM(output_tokens), 0) AS output_tokens,
          COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
@@ -2912,6 +2927,13 @@ export function listModels(db, filters = {}) {
     .prepare(`SELECT ${MODEL_COLS} FROM models ORDER BY is_custom DESC, provider ASC, model_id ASC LIMIT 5000`)
     .all();
 
+  // Observed models still need an override control before a catalog lists them.
+  const catalogIds = new Set(models.map(m => m.model_id));
+  for (const model_id of usageMap.keys()) {
+    if (!catalogIds.has(model_id) && model_id !== 'unknown') {
+      models.push({ model_id, display_name: model_id, context_window: 0, source: 'observed' });
+    }
+  }
   const filterModelId = filters.modelId || filters.model_id;
   if (filterModelId && filterModelId !== 'all') {
     const rawTarget = String(filterModelId).trim();
@@ -2933,6 +2955,7 @@ export function listModels(db, filters = {}) {
   return models.map((m) => {
     const u = usageMap.get(m.model_id) || {};
     const requests = Number(u.requests || 0);
+    const priced = requests - (u.unpriced_requests || 0);
     const totalTokens =
       Number(u.input_tokens || 0) +
       Number(u.output_tokens || 0) +
@@ -2944,6 +2967,7 @@ export function listModels(db, filters = {}) {
     return {
       ...m,
       is_custom: Boolean(m.is_custom),
+      unpriced_requests: u.unpriced_requests ?? 0,
       requests,
       total_tokens: totalTokens,
       input_tokens: Number(u.input_tokens || 0),
@@ -2954,7 +2978,7 @@ export function listModels(db, filters = {}) {
       api_list_cost_usd: apiListUsd,
       billed_cost_usd: roundNum(u.billed_cost_usd || 0, 6),
       cache_savings_usd: roundNum(u.cache_savings_usd || 0, 6),
-      avg_cost_per_request_usd: requests > 0 ? roundNum(apiListUsd / requests, 6) : 0,
+      avg_cost_per_request_usd: priced > 0 ? roundNum(apiListUsd / priced, 6) : null,
       avg_ttft_ms: u.avg_ttft_ms != null ? roundNum(u.avg_ttft_ms, 1) : null,
       avg_tok_per_sec: u.avg_tok_per_sec != null ? roundNum(u.avg_tok_per_sec, 1) : null,
     };
@@ -3446,17 +3470,17 @@ function fetchCalibratedWindows(db) {
 }
 
 /**
- * Resolve effective context window with strict v0.3 precedence:
+ * Resolve the effective context window in priority order:
  * 1. User override (`source:model` > `model` > `source:*`)
- * 2. Calibrated checkpoint median (`observed_compaction_peak`)
- * 3. `HARNESS_DEFAULT_CONTEXT_WINDOWS[source_tool]` (524288 for antigravity*)
- * 4. Model catalog / seed `context_window`
+ * 2. Tool-reported session limit (Antigravity emits its own calibration instead)
+ * 3. Calibrated checkpoint median (`observed_compaction_peak`)
+ * 4. `HARNESS_DEFAULT_CONTEXT_WINDOWS[source_tool]` (524288 for antigravity*)
+ * 5. Model catalog / seed `context_window`, otherwise unknown
  */
 function resolveEffectiveContextWindow(session, modelId, modelWindowMap, overrides, calibrated) {
   const src = String(session.source_tool || '');
   const normModel = normalizeModelId(modelId || session.primary_model_id || 'unknown');
-  const nominal =
-    Number(modelWindowMap.get(normModel)) || 0;
+  const nominal = Number(modelWindowMap.get(normModel)) || 0;
 
   if (overrides && typeof overrides === 'object') {
     const pairKey = `${src}:${normModel}`;
@@ -3582,7 +3606,7 @@ function enrichSessionRows(db, rows, fxUsdTry, privacyMask, opts = {}) {
   const calibrated = fetchCalibratedWindows(db);
   const modelWindowMap = new Map(
     db
-      .prepare('SELECT model_id, context_window FROM models LIMIT 5000')
+      .prepare(`SELECT model_id, ${CATALOG_WINDOW} FROM models LIMIT 5000`)
       .all()
       .map((m) => [m.model_id, Number(m.context_window || 0)])
   );

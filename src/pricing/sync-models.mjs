@@ -262,8 +262,7 @@ export async function syncLiveModels(db, opts = {}) {
     if (!item?.model_id || item.model_id === 'unknown') continue;
     const existing = mergedMap.get(item.model_id);
     if (!existing) {
-      // A benchmark-only entry is not a price quote.
-      if (item.input_per_1m == null || item.output_per_1m == null) continue;
+      // Keep reported context even when a benchmark feed has no price quote.
       const inRate = item.input_per_1m;
       const outRate = item.output_per_1m;
       mergedMap.set(item.model_id, {
@@ -379,11 +378,11 @@ export async function syncLiveModels(db, opts = {}) {
           m.provider || 'unknown',
           m.display_name || m.model_id,
           m.context_window || 0,
-          m.input_per_1m,
-          m.output_per_1m,
+          m.input_per_1m ?? -1,
+          m.output_per_1m ?? -1,
           m.cache_read_per_1m ?? -1,
           m.cache_write_per_1m ?? -1,
-          m.reasoning_per_1m ?? m.output_per_1m,
+          m.reasoning_per_1m ?? m.output_per_1m ?? -1,
           m.request_fee_usd ?? 0,
           m.credit_multiplier ?? 1.0,
           m.aa_intelligence ?? null,

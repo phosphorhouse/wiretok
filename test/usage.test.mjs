@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { openDatabase, closeDatabase, insertRequestBatch, getOverview, listSessions, listRequests, updateSettings, computeRequestCost, listAccounts, updateModel } from '../src/db/index.mjs';
+import { openDatabase, closeDatabase, insertRequestBatch, getOverview, listSessions, listRequests, updateSettings, computeRequestCost, listAccounts, listModels, updateAccount, updateModel } from '../src/db/index.mjs';
 import { normalizeIngestEvent } from '../src/server/ingest.mjs';
 import { resolveModel } from '../src/collectors/util.mjs';
 import { syncLiveModels } from '../src/pricing/sync-models.mjs';
@@ -40,8 +40,29 @@ export async function runUsageSuite(check) {
     ]);
     const s = listSessions(db).items[0];
     assert.deepEqual([s.model_id, s.effective_context_window, s.utilization_pct, s.window_source], [base.model_id, 256000, 85.2, 'reported']);
+    insertRequestBatch(db, [{ ...base, dedup_key: 'newest', created_at: '2026-03-03T03:00:00Z', context_window: 1100000, context_tokens: 240000 }]);
+    const newest = listSessions(db).items[0];
+    assert.deepEqual([newest.effective_context_window, newest.utilization_pct], [1100000, 21.8]);
     updateSettings(db, { context_window_overrides: { 'codex:*': 300000 } });
     assert.equal(listSessions(db).items[0].effective_context_window, 300000);
+  });
+
+  await withDb('Plan changes distinguish unknown charges from included usage and restore provider amounts', (db) => {
+    const event = { ...base, account_id: 'sample', plan_type: 'api', model_id: 'no-rate' };
+    insertRequestBatch(db, [event, { ...event, dedup_key: 'reported', provider_cost_usd: 0.21 }]);
+    updateAccount(db, 'sample', { plan_type: 'subscription', monthly_fee_usd: 20 });
+    assert.equal(getOverview(db).kpis.unbilled_requests, 0);
+    assert.deepEqual(listRequests(db).items.map(r => r.billed_cost_usd), [0, 0]);
+    updateAccount(db, 'sample', { plan_type: 'api' });
+    assert.equal(getOverview(db).kpis.unbilled_requests, 1);
+    assert.equal(listRequests(db).items.find(r => r.dedup_key === 'one').billed_cost_usd, null);
+    assert.equal(listSessions(db).items[0].total_billed_cost_usd, 0.21);
+  });
+
+  await withDb('Null optional buckets are absent rather than explicit zeros', (db) => {
+    insertRequestBatch(db, [normalizeIngestEvent({ ...base, uncached_input_tokens: null, context_tokens: null })]);
+    const row = listRequests(db).items[0];
+    assert.deepEqual([row.input_tokens, row.context_tokens], [1000, 1000]);
   });
 
   await withDb('New model names never inherit prefix rates, limits or a zero-dollar bill', (db) => {
@@ -57,6 +78,7 @@ export async function runUsageSuite(check) {
     const row = listRequests(db).items[0];
     assert.equal(row.api_list_cost_usd, null);
     assert.equal(row.billed_cost_usd, 0.125);
+    assert.equal(listModels(db, { modelId: model_id })[0].source, 'observed');
     updateModel(db, model_id, { input_per_1m: 4, output_per_1m: 8, context_window: 123000 });
     insertRequestBatch(db, [{ ...base, model_id, dedup_key: 'priced' }]);
     const ov = getOverview(db);
@@ -69,6 +91,10 @@ export async function runUsageSuite(check) {
   });
 
   await withDb('Feed entries without rates or limits cannot invent prices or windows', async (db) => {
+    db.exec(`INSERT INTO models(model_id,source,updated_at) VALUES ('new-v5','lmspeed','old')`);
+    const placeholder = listModels(db, { modelId: 'new-v5' })[0];
+    assert.equal(placeholder.input_per_1m, null);
+    assert.equal(placeholder.context_window, 0);
     const original = globalThis.fetch;
     try {
       globalThis.fetch = async (url) => url.includes('openrouter')
@@ -82,11 +108,12 @@ export async function runUsageSuite(check) {
     assert.equal(rows.find(r => r.dedup_key === 'no-cache-rate').api_list_cost_usd, null);
     assert.equal(rows.find(r => r.dedup_key === 'one').api_list_cost_usd, 0.0028);
     assert.equal(rows.find(r => r.model_id === 'new-v5').api_list_cost_usd, null);
-    for (const s of listSessions(db).items) {
-      assert.equal(s.effective_context_window, 0);
-      assert.equal(s.utilization_pct, null);
-      assert.equal(s.turns_until_compaction_eta, null);
-    }
+    const sessions = listSessions(db).items;
+    assert.equal(sessions.find(s => s.model_id === 'new-v5').effective_context_window, 512000);
+    const unknown = sessions.find(s => s.model_id === 'new-v4');
+    assert.equal(unknown.effective_context_window, 0);
+    assert.equal(unknown.utilization_pct, null);
+    assert.equal(unknown.turns_until_compaction_eta, null);
   });
 
   await withDb('Calendar days follow browser timezone across midnight and daylight saving', (db) => {
