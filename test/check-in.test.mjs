@@ -190,3 +190,77 @@ export async function runCheckInSuite(check) {
     } finally { await srv.close(); }
   });
 }
+
+export async function exerciseCheckIn(browser) {
+  const srv = await startServer({ port: 0, dbPath: path.join(sandbox, 'check-browser.sqlite'), enableSyncLoop: false, quiet: true });
+  const now = Date.now();
+  const at = minutes => new Date(now + minutes * 60000).toISOString();
+  try {
+    const turn = { source_tool: 'codex', session_id: 'orchard-run', account_id: 'orchard',
+      model_id: 'gpt-6-astra', context_tokens: 9400, context_window: 10000, input_tokens: 1000, output_tokens: 10 };
+    insertRequestBatch(srv.db, [
+      ...Array.from({ length: 10 }, (_, i) => ({ ...turn, dedup_key: `ok-${i}`, created_at: at(-13 + i),
+        ttft_ms: i < 5 ? 500 : 3000, latency_ms: 5000 })),
+      { ...turn, dedup_key: 'failed', status: 'error:429', created_at: at(-2) },
+      { ...turn, dedup_key: 'other', session_id: 'other', context_tokens: 1000, created_at: at(-1) },
+      { ...turn, dedup_key: 'old', created_at: at(-120) },
+    ]);
+    upsertQuotaSnapshots(srv.db, [-30, -15, 0].map((minute, i) => ({
+      source_tool: 'omniroute', account_id: turn.account_id, window_key: '5h', captured_at: at(minute),
+      remaining_pct: 30 - i * 10, reset_at: at(90),
+    })));
+    const page = await browser.newPage({ viewport: { width: 375, height: 812 }, reducedMotion: 'reduce', serviceWorkers: 'block' });
+    page.setDefaultTimeout(5000);
+    const check = id => page.getByTestId(`check-${id}`);
+    const first = check('activity').first();
+    const errors = [];
+    page.on('pageerror', err => errors.push(err.message));
+    try {
+      await page.goto(`http://127.0.0.1:${srv.ports[0]}/#/overview`);
+      await check('toggle').press('Enter');
+      await first.waitFor();
+      assert.doesNotMatch(await check('in').textContent(), /orchard/);
+      assert.match(await first.textContent(), /429/);
+      await check('quota').locator('summary').press('Space');
+      await check('quota').getByText(/3 readings over 30 min/).waitFor();
+      assert.match(await check('toggle').textContent(), /May run out/);
+      await check('inspect').click();
+      assert.match(await page.getByTestId('ctx-hero').textContent(), /94%/);
+      await check('range').selectOption('1');
+      await first.getByText('Requests: 11', { exact: false }).waitFor();
+      assert.match(await first.textContent(), /Median first token/);
+      await check('mark').click();
+      await check('toggle').getByText(/No requests/).waitFor();
+      await check('undo').press('Enter');
+      await first.waitFor();
+      assert.equal(await check('range').inputValue(), '1');
+      await page.locator('#btn-privacy').click();
+      await first.getByText(/orchard-run/).waitFor();
+      await page.route('**/api/check-in?*', route => route.fulfill({ status: 503, body: '{}' }), { times: 1 });
+      await check('refresh').click();
+      await check('retry').click();
+      await first.locator('summary').press('Enter');
+      await first.getByTestId('check-log').click();
+      await check('filter').waitFor();
+      const rows = page.getByTestId('req-table').locator('tbody tr');
+      await rows.first().waitFor();
+      assert.equal(await rows.count(), 11);
+      assert.match(await rows.first().textContent(), /429/);
+      assert.doesNotMatch(page.url(), /orchard/);
+      await check('clear').click();
+      await check('filter').waitFor({ state: 'hidden' });
+      await rows.nth(12).waitFor();
+      await page.goBack();
+      await check('filter').waitFor();
+      await page.goBack();
+      await first.waitFor();
+      await check('mark').click();
+      await check('toggle').getByText(/No requests/).waitFor();
+      await page.reload();
+      await check('toggle').getByText(/No requests/).waitFor();
+      assert.equal(await check('range').inputValue(), 'mark');
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+      assert.deepEqual(errors, []);
+    } finally { await page.close(); }
+  } finally { await srv.close(); }
+}

@@ -378,6 +378,7 @@ async function togglePause() {
   }
 }
 
+let initialReadings = true;
 const alerted = new Set();
 function checkAlerts(live) {
   for (const raw of live.activeSessions || []) {
@@ -388,8 +389,9 @@ function checkAlerts(live) {
     const key = `${s.id}:${level}`;
     if (alerted.has(key)) continue;
     alerted.add(key);
-    if (alerted.size > 1) toast(t(level === 'crit' ? 'alert.ctxCrit' : 'alert.ctxWarn', { title: s.title.slice(0, 40), p: Math.round(s.pct) }), level === 'crit' ? 'err' : 'warn', { timeout: 8000 });
+    if (!initialReadings) toast(t(level === 'crit' ? 'alert.ctxCrit' : 'alert.ctxWarn', { title: s.title.slice(0, 40), p: Math.round(s.pct) }), level === 'crit' ? 'err' : 'warn', { timeout: 8000 });
   }
+  initialReadings = false;
 }
 
 function startStream() {

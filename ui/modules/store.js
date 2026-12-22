@@ -15,6 +15,9 @@ const DEFAULT_PREFS = {
   era: 'all',
   sidebar: 'expanded',
   pinnedSession: null,
+  checkInOpen: false,
+  checkInRange: '6',
+  checkInAt: null,
   recentLimit: 6,
   hudMode: 'micro',
   hudOpacity: 0.94,
@@ -84,10 +87,11 @@ export function setPrefs(patch, { broadcast = true } = {}) {
     changed.push('prefs.' + key);
   }
   if (!changed.length) return;
-  persist();
+  const saved = persist();
   applyDocumentPrefs();
   if (broadcast && channel) channel.postMessage({ type: 'prefs', patch });
   emit(changed);
+  return saved;
 }
 
 export function setData(key, value) {

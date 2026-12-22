@@ -6,7 +6,7 @@
  */
 import { parseJson, realUserProfile, sandbox, uiCraftCli as UI_CRAFT_CLI } from './isolated-home.mjs';
 import { runV03RegressionSuite } from './v03-regression.test.mjs';
-import { runCheckInSuite } from './check-in.test.mjs';
+import { runCheckInSuite, exerciseCheckIn } from './check-in.test.mjs';
 import { runUsageSuite } from './usage.test.mjs';
 import { runV04TimingSseSuite } from './v04-timing-sse.test.mjs';
 import assert from 'node:assert/strict';
@@ -1262,6 +1262,7 @@ try {
             await assertNoRawKeys(`forensics:tab-${i}`);
           }
           await page.close();
+          await runCheck('check-in', 'Keyboard, checkpoint, failure recovery and scoped request log', () => exerciseCheckIn(browser));
         } finally {
           await browser.close();
         }

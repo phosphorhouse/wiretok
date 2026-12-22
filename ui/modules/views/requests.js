@@ -37,12 +37,12 @@ function isErrorRow(r) {
   const code = numOrNull(r.status_code);
   if (code !== null && code >= 400) return true;
   const s = String(r.status || '').toLowerCase();
-  return s === 'error' || s === 'failed' || s === 'timeout' || s === 'aborted';
+  return /^(error\b|failed$|timeout$|aborted$|[45]\d\d$)/.test(s);
 }
 
 function statusBadge(r) {
-  const code = numOrNull(r.status_code);
   const rawStatus = String(r.status || '').trim();
+  const code = numOrNull(/^(?:error:)?([45]\d\d)$/i.exec(rawStatus)?.[1] ?? r.status_code);
   const err = isErrorRow(r);
   const label = err
     ? code !== null && code >= 400
@@ -143,6 +143,11 @@ function mount(root, ctx, initialParams = {}) {
   let activeDrawer = null;
   let activeInspectorReq = null;
 
+  function checkInScope(params) {
+    if (!/^\d+$/.test(params.checkInRow) || !Number.isFinite(Date.parse(params.from)) || !Number.isFinite(Date.parse(params.to))) return null;
+    return { checkInRow: params.checkInRow, from: params.from, to: params.to };
+  }
+  let scope = checkInScope(initialParams);
   const filters = {
     search: initialParams.search || initialParams.q || '',
     source: initialParams.source || '',
@@ -256,10 +261,19 @@ function mount(root, ctx, initialParams = {}) {
     el('div', { class: 'row' }, prevBtn, nextBtn)
   );
 
+  const scopeBar = el('div', { class: 'check-filter', 'data-testid': 'check-filter' });
+  function renderScope() {
+    scopeBar.hidden = !scope;
+    rawHopsToggle.hidden = probesToggle.hidden = Boolean(scope);
+    if (!scope) return;
+    scopeBar.replaceChildren(el('span', null, t('check.log', { from: fmtDateTime(scope.from), to: fmtDateTime(scope.to) })),
+      iconButton('x', t('check.clear'), { testId: 'check-clear', onClick: () => ctx.navigate('requests') }));
+  }
+  renderScope();
   const mainCard = card({
     title: t('requests.title'),
     headExtra: countLabel,
-    body: [toolbar, tableSlot, pager],
+    body: [scopeBar, toolbar, tableSlot, pager],
     testId: 'requests-card',
   });
 
@@ -338,6 +352,7 @@ function mount(root, ctx, initialParams = {}) {
       model: filters.model || undefined,
       status: filters.status || undefined,
       sessionId: filters.sessionId || undefined,
+      ...(scope && { ...scope, includeProbes: 0, includeRawHops: 0 }),
       ...extra,
     });
     return q;
@@ -363,7 +378,7 @@ function mount(root, ctx, initialParams = {}) {
   }
 
   function hasActiveFilters() {
-    return Boolean(filters.search.trim() || filters.source || filters.model || filters.status || filters.sessionId);
+    return Boolean(scope || filters.search.trim() || filters.source || filters.model || filters.status || filters.sessionId);
   }
 
   function resetFilters() {
@@ -889,6 +904,10 @@ function mount(root, ctx, initialParams = {}) {
 
   return {
     update(keys) {
+      if (scope && keys.includes('prefs.era')) {
+        ctx.navigate('requests');
+        return;
+      }
       if (keys.includes('prefs.showRawHops')) rawHopsToggle.sw.set(Boolean(state.prefs.showRawHops));
       if (keys.includes('prefs.showProbes')) probesToggle.sw.set(Boolean(state.prefs.showProbes));
       if (keys.includes('data.overview')) syncSelectOptions();
@@ -907,13 +926,17 @@ function mount(root, ctx, initialParams = {}) {
       }
     },
     setParams(nextParams = {}) {
+      const nextScope = checkInScope(nextParams);
       const nextSession = nextParams.sessionId || '';
       const nextSource = nextParams.source !== undefined ? nextParams.source : filters.source;
       const nextModel = nextParams.model !== undefined ? nextParams.model : filters.model;
       const changed =
+        nextScope?.checkInRow !== scope?.checkInRow || nextScope?.from !== scope?.from || nextScope?.to !== scope?.to ||
         nextSession !== filters.sessionId ||
         nextSource !== filters.source ||
         nextModel !== filters.model;
+      scope = nextScope;
+      renderScope();
       filters.sessionId = nextSession;
       filters.source = nextSource;
       filters.model = nextModel;

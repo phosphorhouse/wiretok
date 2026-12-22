@@ -1,4 +1,5 @@
 /* Overview: context window hero, recent sessions, KPI bento, harness bar, heatmap, burn rate, top models. */
+import { checkIn } from './check-in.js';
 import { el, clear, setText } from '../dom.js';
 import { icon } from '../../icons.js';
 import { get, post } from '../api.js';
@@ -20,7 +21,7 @@ function mount(root, ctx) {
   const viewReqs = button(t('ctx.viewRequests'), { size: 'sm', iconName: 'list', onClick: () => current && ctx.navigate('requests', { sessionId: current.id }) });
   const ctxActions = el('div', { class: 'card-actions' }, pinnedBadge, backLive, viewReqs);
   const ctxCard = contextCard({ actions: ctxActions });
-  const hero = el('section', { class: 'card', 'data-testid': 'ctx-hero' }, ctxCard);
+  const hero = el('section', { class: 'card', tabindex: '-1', 'data-testid': 'ctx-hero' }, ctxCard);
 
   /* ---------------- sessions rail */
   const sessionList = el('ul', { class: 'session-list' });
@@ -117,10 +118,12 @@ function mount(root, ctx) {
   const sourcesCard = card({ title: t('overview.bySource'), body: sourcesSlot, cls: 'span-5' });
 
   const stale = el('p', { class: 'notice span-12', role: 'status', hidden: true }, t('overview.stale'));
+  const briefing = checkIn({ navigate: ctx.navigate, hero });
   const grid = el(
     'div',
     { class: 'grid' },
     stale,
+    briefing.root,
     el('div', { class: 'span-12 ctx-split' }, hero, sessionsCard),
     el('div', { class: 'span-12' }, kpiRow),
     el('div', { class: 'span-12' }, harnessCard),
@@ -367,6 +370,7 @@ function mount(root, ctx) {
 
   return {
     update(keys) {
+      briefing.update(keys);
       if (keys.includes('data.overviewError') || keys.includes('data.liveError')) renderStatus();
       if (keys.some((k) => k === 'prefs.currency' || k === 'data.settings' || k === 'data.live' || k === 'prefs.pinnedSession' || k === 'status.paused' || k === 'prefs.recentLimit')) {
         renderContext(keys.length === 1 && keys[0] === 'prefs.pinnedSession');
@@ -385,6 +389,7 @@ function mount(root, ctx) {
       if (type === 'status') loadSyncStatus();
     },
     destroy() {
+      briefing.destroy();
       clearInterval(etaTimer);
       hideTip();
     },
