@@ -1,6 +1,7 @@
 import { sandbox } from './isolated-home.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
 import path from 'node:path';
 import { openDatabase, closeDatabase, insertRequestBatch, listRequests, upsertQuotaSnapshots, upsertQuotaSnapshot } from '../src/db/index.mjs';
 import { startServer } from '../src/server/server.mjs';
@@ -53,6 +54,38 @@ export async function runCheckInSuite(check) {
     upsertQuotaSnapshots(db, [sample(-35, 40), sample(-20, 25), sample(0, 15, { reset_at: at(110) })]);
     assert.equal(quotaOutlook(db, now).find(r => r.account === 'orchard').samples, 1);
     assert.deepEqual(quotaOutlook(db, now + 120 * 60000), []);
+  });
+
+  await withDb('Blank quota fields do not become zero or a full allowance', db => {
+    upsertQuotaSnapshots(db, [sample(0, '  '), sample(0, null, { account_id: 'other', used_percent: '' }),
+      sample(0, null, { account_id: 'third', token_limit: 100, remaining_tokens: '' })]);
+    assert.deepEqual(quotaOutlook(db, now), []);
+  });
+
+  await withDb('OmniRoute imports readings recorded while offline without regressing the latest window', async db => {
+    const dbPath = path.join(sandbox, 'omni-readings.sqlite');
+    const source = new DatabaseSync(dbPath);
+    try {
+      source.exec(`CREATE TABLE quota_snapshots (id INTEGER PRIMARY KEY, provider, connection_id, window_key,
+        remaining_percentage, is_exhausted, next_reset_at, window_duration_ms, created_at)`);
+      const add = source.prepare(`INSERT INTO quota_snapshots VALUES (NULL, 'provider', 'demo', '5h', ?, 0, ?, 18000000, ?)`);
+      const sync = async () => {
+        const result = await runSyncAll(db, { sources: ['omniroute'], dbPath, fetchLiveUsage: false });
+        assert.deepEqual(result.errors, []);
+      };
+      add.run(40, at(90), at(-45));
+      await sync();
+      add.run(30, at(90), at(-30));
+      add.run(20, at(90), at(-15));
+      add.run(10, at(90), at(0));
+      await sync();
+      await sync();
+      assert.deepEqual(quotaOutlook(db, now).map(q => [q.samples, q.eta]), [[4, at(15)]]);
+      assert.equal(db.prepare('SELECT remaining_pct FROM quota_snapshots').get().remaining_pct, 10);
+      db.exec('DELETE FROM sync_cursors; DELETE FROM quota_readings');
+      await sync();
+      assert.equal(quotaOutlook(db, now)[0].samples, 4);
+    } finally { source.close(); }
   });
 
   await withDb('Codex rate-limit frames produce a repeatable outlook without reading chat content', async db => {
@@ -108,6 +141,18 @@ export async function runCheckInSuite(check) {
     assert.deepEqual([groups[0].account, groups[0].lastFailed, groups[0].code, groups[0].errorCost], ['orchard', true, 429, 0.3]);
     assert.equal(groups.find(g => g.requests === 2).lastFailed, false);
     assert.deepEqual(listRequests(db, { checkInRow: groups[0].id, from, to }).items.map(r => r.dedup_key), ['failure']);
+  });
+
+  await withDb('Pending requests cannot prove recovery or complete a comparison', db => {
+    insertRequestBatch(db, [
+      ...Array.from({ length: 9 }, (_, i) => ({ ...turn, dedup_key: `ok-${i}`, created_at: at(-20 + i) })),
+      { ...turn, dedup_key: 'failed', status: 'error:429', created_at: at(-5) },
+      { ...turn, dedup_key: 'pending', status: 'pending' },
+    ]);
+    const [row] = getCheckIn(db, { now }).groups;
+    assert.equal(row.recovered, false);
+    assert.equal(row.successes, 9);
+    assert.equal(row.cache, null);
   });
 
   await withDb('Check-in compares the first and last five successful turns of one model only', db => {

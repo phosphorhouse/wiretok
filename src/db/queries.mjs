@@ -1151,6 +1151,11 @@ const UPSERT_QUOTA_SQL = `
   WHERE COALESCE(julianday(excluded.captured_at) >= julianday(quota_snapshots.captured_at), 1)
 `;
 
+function quotaNumber(value) {
+  if (typeof value === 'string') return toNullableNum(value.trim());
+  return Number.isFinite(value) ? value : null;
+}
+
 function buildQuotaParams(q, now, record) {
   const accountId = String(q.account_id || 'unknown');
   const sourceTool = String(q.source_tool || 'omniroute');
@@ -1162,31 +1167,14 @@ function buildQuotaParams(q, now, record) {
     q.quota_id || `${sourceTool}:${accountId}:${provider}:${modelId}:${windowKey}`
   );
 
-  const tokensUsed = q.tokens_used !== undefined && q.tokens_used !== null ? Number(q.tokens_used) : null;
-  const tokenLimit =
-    q.token_limit !== undefined && q.token_limit !== null
-      ? Number(q.token_limit)
-      : q.limit_tokens !== undefined && q.limit_tokens !== null
-      ? Number(q.limit_tokens)
-      : null;
-  const remainingTokens =
-    q.remaining_tokens !== undefined && q.remaining_tokens !== null
-      ? Number(q.remaining_tokens)
-      : tokenLimit !== null && tokensUsed !== null
-      ? Math.max(0, tokenLimit - tokensUsed)
-      : null;
-  const remainingPct =
-    q.remaining_pct !== undefined && q.remaining_pct !== null
-      ? Number(q.remaining_pct)
-      : tokenLimit && remainingTokens !== null
-      ? roundNum((remainingTokens / tokenLimit) * 100, 2)
-      : null;
-  const usedPercent =
-    q.used_percent !== undefined && q.used_percent !== null
-      ? Number(q.used_percent)
-      : remainingPct !== null
-      ? roundNum(Math.max(0, 100 - remainingPct), 2)
-      : null;
+  const tokensUsed = quotaNumber(q.tokens_used);
+  const tokenLimit = quotaNumber(q.token_limit ?? q.limit_tokens);
+  const remainingTokens = quotaNumber(q.remaining_tokens) ?? (
+    tokenLimit !== null && tokensUsed !== null ? Math.max(0, tokenLimit - tokensUsed) : null);
+  const remainingPct = quotaNumber(q.remaining_pct) ?? (
+    tokenLimit > 0 && remainingTokens !== null ? roundNum((remainingTokens / tokenLimit) * 100, 2) : null);
+  const usedPercent = quotaNumber(q.used_percent) ?? (
+    remainingPct !== null ? roundNum(Math.max(0, 100 - remainingPct), 2) : null);
   const resetAt = q.reset_at || q.window_reset || null;
   const rawJson =
     typeof q.raw_json === 'string'

@@ -22,7 +22,7 @@ function finish(group) {
   result.billed = dollars(result.billed);
   result.errorCost = dollars(result.errorCost);
   result.cache = result.ttft = result.list = null;
-  if (group.requests - group.errors >= SAMPLE * 2 && group.session) {
+  if (group.successes >= SAMPLE * 2 && group.session) {
     const before = summarize(first);
     const after = summarize(last);
     for (const key of ['cache', 'ttft', 'list']) {
@@ -65,7 +65,7 @@ export function getCheckIn(db, { now = Date.now(), after, hours, privacy = true 
     if (!g) {
       g = { id: r.id, source: r.source_tool, account: accountLabel(r.account_id), model: r.model_id,
         session: r.session_id ? (privacy ? `S-${alias(r.session_id)}` : r.session_id) : null,
-        requests: 0, errors: 0, errorCost: 0, unknownErrors: 0, unknown: 0, billed: 0, first: [], last: [] };
+        requests: 0, successes: 0, recovered: false, errors: 0, errorCost: 0, unknownErrors: 0, unknown: 0, billed: 0, first: [], last: [] };
       groups.set(key, g);
     }
     totals.requests++;
@@ -81,10 +81,13 @@ export function getCheckIn(db, { now = Date.now(), after, hours, privacy = true 
     if (g.lastFailed) {
       totals.errors++;
       g.errors++;
+      g.recovered = false;
       g.code = code;
       g.errorCost += r.billed_cost_usd;
       if (missing) g.unknownErrors++;
-    } else {
+    } else if (/^(ok|success|succeeded|completed|2\d\d)$/i.test(r.status)) {
+      g.successes++;
+      g.recovered = g.errors > 0;
       if (g.first.length < SAMPLE) g.first.push(r);
       g.last.push(r);
       if (g.last.length > SAMPLE) g.last.shift();

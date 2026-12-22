@@ -610,7 +610,8 @@ export function collectOmniroute(db, opts = {}) {
         .all()) {
         const conn = conns.get(r.connection_id);
         const limit = num(r.token_limit);
-        const remPct = limit > 0 ? Math.max(0, Math.min(100, (1 - num(r.tokens_used) / limit) * 100)) : null;
+        const used = numOrNull(r.tokens_used);
+        const remPct = limit > 0 && used !== null ? Math.max(0, Math.min(100, (1 - used / limit) * 100)) : null;
         quotas.push({
           captured_at: toIso(r.updated_at) || now,
           undated: !toIso(r.updated_at),
@@ -619,46 +620,53 @@ export function collectOmniroute(db, opts = {}) {
           provider: conn?.provider || null,
           model_id: resolveModel(r.model, known).model_id,
           window_key: 'provider_quota_state',
-          tokens_used: num(r.tokens_used),
+          tokens_used: used,
           token_limit: limit,
           remaining_pct: remPct,
           window_start: toIso(r.window_start),
           window_reset: toIso(r.window_reset),
-          is_exhausted: limit > 0 && num(r.tokens_used) >= limit ? 1 : 0,
+          is_exhausted: limit > 0 && used >= limit ? 1 : 0,
           raw_json: JSON.stringify({ connection_id: r.connection_id }),
         });
       }
     }
     if (hasTable(src, 'quota_snapshots')) {
-      // latest snapshot per (connection, window)
-      for (const r of src
-        .prepare(
-          `SELECT q.provider, q.connection_id, q.window_key, q.remaining_percentage, q.is_exhausted, q.next_reset_at, q.window_duration_ms, q.created_at
-             FROM quota_snapshots q
-             JOIN (SELECT connection_id, window_key, MAX(id) mid FROM quota_snapshots GROUP BY connection_id, window_key) m ON m.mid = q.id
-             LIMIT 50000`,
-        )
-        .all()) {
+      // Preserve the latest snapshot for every window, even on a quiet poll.
+      // Also replay recent readings between polls, including the first sync after a break.
+      const columns = `q.id, q.provider, q.connection_id, q.window_key, q.remaining_percentage,
+        q.is_exhausted, q.next_reset_at, q.window_duration_ms, q.created_at`;
+      const latest = src.prepare(`SELECT ${columns} FROM quota_snapshots q
+        JOIN (SELECT MAX(id) mid FROM quota_snapshots GROUP BY provider, connection_id, window_key) m ON m.mid = q.id
+        LIMIT 50000`).all();
+      const snapshot = (r, conn, captured) => ({
+        captured_at: captured || now, undated: !captured,
+        source_tool: 'omniroute', account_id: accountFor(conn, null, r.connection_id),
+        provider: r.provider || conn?.provider || null, window_key: r.window_key,
+        remaining_pct: numOrNull(r.remaining_percentage), window_reset: toIso(r.next_reset_at),
+        is_exhausted: r.is_exhausted ? 1 : 0,
+        raw_json: JSON.stringify({ connection_id: r.connection_id, window_duration_ms: r.window_duration_ms }),
+      });
+      const cursorKey = 'omr:quota_snapshots';
+      const last = num(getCursor(db, cursorKey).last_id);
+      const latestIds = new Set(latest.map(r => r.id));
+      const cutoff = Date.now() - 86400000;
+      let high = 0;
+      for (const id of latestIds) high = Math.max(high, id);
+      if (high && high !== last) {
+        const history = src.prepare(`SELECT ${columns} FROM quota_snapshots q
+          WHERE id > ? AND id <= ? ORDER BY id DESC LIMIT 50000`);
+        for (const r of history.iterate(last < high ? last : 0, high)) {
+          if (latestIds.has(r.id)) continue;
+          const captured = toIso(r.created_at);
+          if (captured && Date.parse(captured) >= cutoff) res.quotas.push(snapshot(r, conns.get(r.connection_id), captured));
+        }
+        res.cursorUpdates.push({ key: cursorKey, last_id: String(high) });
+      }
+      for (const r of latest) {
         const conn = conns.get(r.connection_id);
-        const remPct = numOrNull(r.remaining_percentage);
-        const resetIso = toIso(r.next_reset_at);
-        quotas.push({
-          captured_at: toIso(r.created_at) || now,
-          undated: !toIso(r.created_at),
-          source_tool: 'omniroute',
-          account_id: accountFor(conn, null, r.connection_id),
-          provider: r.provider || conn?.provider || null,
-          model_id: null,
-          window_key: r.window_key,
-          tokens_used: null,
-          token_limit: null,
-          remaining_pct: remPct,
-          window_start: null,
-          window_reset: resetIso,
-          is_exhausted: r.is_exhausted ? 1 : 0,
-          raw_json: JSON.stringify({ connection_id: r.connection_id, window_duration_ms: r.window_duration_ms }),
-        });
-
+        const row = snapshot(r, conn, toIso(r.created_at));
+        quotas.push(row);
+        const { remaining_pct: remPct, window_reset: resetIso } = row;
         const entry = ensureIntel(r.connection_id, conn, r.provider);
         const wk = String(r.window_key || '').toLowerCase();
         if (wk === 'session' || wk === '5h' || wk === 'primary' || wk.includes('5h') || r.window_duration_ms === 18000000) {
