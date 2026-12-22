@@ -10,6 +10,7 @@ import { runCheckInSuite, exerciseCheckIn } from './check-in.test.mjs';
 import { runUsageSuite } from './usage.test.mjs';
 import { runUsageIndexSuite } from './usage-index.test.mjs';
 import { exerciseIdentity, runIdentitySuite } from './identity.test.mjs';
+import { runMaskingSuite } from './masking.test.mjs';
 import { runV04TimingSseSuite } from './v04-timing-sse.test.mjs';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
@@ -1322,6 +1323,7 @@ try {
   await runUsageSuite((name, fn) => runCheck('usage', name, fn));
   await runUsageIndexSuite((name, fn) => runCheck('usage-index', name, fn));
   await runIdentitySuite((name, fn) => runCheck('identity', name, fn));
+  await runMaskingSuite((name, fn) => runCheck('masking', name, fn));
   await runV04TimingSseSuite((name, fn) => runCheck('v0.4', name, fn));
 
 } finally {

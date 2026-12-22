@@ -258,17 +258,16 @@ export function maskIdentifier(value) {
   return `${s.slice(0, 6)}...${s.slice(-4)}`;
 }
 
-/** Alias preserving explicit email masking intent. */
-export function maskEmail(value) {
-  return maskIdentifier(value);
-}
-
-/** Mask Windows/Unix home username segments inside workspace paths for privacy mode. */
+/**
+ * Mask the user name in every spelling of a home folder: with either slash, "~name/", and the
+ * folder names that coding tools build from a path ("C--Users-name-project").
+ */
 export function maskWorkspacePath(value) {
   if (!value || typeof value !== 'string') return value;
   return value
-    .replace(/([A-Za-z]:\\Users\\)([^\\/\r\n]+)/gi, '$1<user>')
-    .replace(/(\/(?:Users|home)\/)([^/\r\n]+)/g, '$1<user>');
+    .replace(/(?<![\w-])((?:Users|Documents and Settings|home)[\\/]+)[^\\/\r\n"<>|]+/gi, '$1<user>')
+    .replace(/(?<![\w-])((?:[a-z]--?Users|-(?:Users|home))-)[^\\/\s"<>|]+/gi, '$1<user>')
+    .replace(/(?<![\w~])~[a-z_][\w.-]*(?=[\\/])/gi, '~<user>');
 }
 
 /** Reject dangerous prototype-pollution property keys on untrusted JSON merges. */

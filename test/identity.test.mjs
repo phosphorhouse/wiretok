@@ -13,7 +13,7 @@ import { runSyncAll } from '../src/collectors/index.mjs';
 import { getForensicCaptureById } from '../src/db/queries.mjs';
 import { compareNames, describeId, judgeRequest } from '../src/forensics/passive-judge.mjs';
 import { toRequestEvent } from '../src/forensics/fingerprint-engine.mjs';
-import { maskAddresses, maskPrivateText, resolveAddresses } from '../src/server/privacy.mjs';
+import { maskPrivate, resolveShown } from '../src/server/privacy.mjs';
 import { startServer } from '../src/server/server.mjs';
 
 const CLAUDE_ID = 'msg_01AbCdEfGhJkLmNpQrStUvWx';
@@ -302,7 +302,7 @@ export async function runIdentitySuite(check) {
       upsertQuotaSnapshots(db, [{ account_id: person, source_tool: 'omniroute', window_key: '5h', provider: 'demo', remaining_pct: 9, captured_at: new Date(now).toISOString() }]);
       saveForensicCapture(db, { capture_id: 'cap', source_tool: 'tee-proxy', base_url: 'https://me:in-the-login@relay.test/v1?key=in-the-query', account_id: person, requested_model: 'm' });
       db.prepare('UPDATE sse_forensics SET headers_json = ?, analysis_json = ?, attribution_json = ?').run(inside, inside, inside);
-      for (const maskAccountIdDirectly of [true, false]) none(maskPrivateText(JSON.stringify(getForensicCaptureById(db, 'cap', { privacyMask: true, maskAccountIdDirectly }))), 'capture');
+      for (const maskAccountIdDirectly of [true, false]) none(JSON.stringify(getForensicCaptureById(db, 'cap', { privacyMask: true, maskAccountIdDirectly })), 'capture');
       for (const format of ['json', 'csv']) none(exportData(db, {}, format), format);
       const run = (...args) => execFileSync(process.execPath, ['--no-warnings', 'bin/wiretok.mjs', ...args, '--db', file], { encoding: 'utf8', windowsHide: true });
       for (const args of [['export'], ['export', '--format', 'csv'], ['accounts', '--json'], ['today', '--json'], ['status', '--json'], ['accounts']]) none(run(...args), args.join(' '));
@@ -415,16 +415,12 @@ export async function runIdentitySuite(check) {
   });
 
   await check('Masking leaves everything else alone', () => {
-    for (const text of ['left-pad@1.2.3', 'a@2.0.0-rc.1', 'x@default', 'claude-opus-4@20250514', 'npm i wiretok@latest', '@types/node', 'a @ b', '{"a":"\\n@x"}']) assert.equal(maskAddresses(text), text);
     for (const value of ['\nbob@example.test', '\u0007bob@example.test', 'C:\\bob@example.test', '**bob@example.test**', 'bob%40example.test', 'BOB+x@Example.TEST', 'é.ö@bücher.example']) {
-      const masked = maskAddresses(JSON.stringify({ value, [value]: 1 }));
-      assert.doesNotMatch(masked, /bob@|bob%40|BOB\+x@|é\.ö@/);
-      assert.equal(resolveAddresses(JSON.parse(masked)).value, value);
-      assert.equal(maskAddresses(masked), masked, 'twice is the same');
+      const masked = maskPrivate({ session_id: value, title: value, [value]: 1 });
+      assert.doesNotMatch(JSON.stringify(masked), /bob@|bob%40|BOB\+x@|é\.ö@/);
+      assert.equal(resolveShown(masked).session_id, value);
+      assert.deepEqual(maskPrivate(masked), masked, 'twice is the same');
     }
-    const started = performance.now();
-    maskAddresses(`${'x'.repeat(1_000_000)}@`);
-    assert.ok(performance.now() - started < 1500);
   });
 
   await check('Endpoints mask accounts, hide on request and refuse strangers', async () => {

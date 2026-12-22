@@ -32,7 +32,7 @@ import {
   getIntegrationStatusLive,
 } from '../src/integrations/integrator.mjs';
 import { DEFAULT_LAN_PORT } from '../src/server/lan-auth.mjs';
-import { maskPrivateText } from '../src/server/privacy.mjs';
+import { maskPrivate, maskSettings, rememberAccounts, resolveShown } from '../src/server/privacy.mjs';
 import { startServer } from '../src/server/server.mjs';
 
 const BOOLEAN_FLAGS = new Set([
@@ -151,7 +151,26 @@ function pad(str, width, alignRight = false) {
   return alignRight ? fill + s : s + fill;
 }
 
-function printTable(columns, rows) {
+/**
+ * What the command line prints. With masking on, whole values are covered before a table shortens
+ * them, because half an address no longer looks like one.
+ */
+const plain = (value) => value;
+const output = { print: console.log, cover: plain };
+const printJson = (data) => output.print(JSON.stringify(output.cover(data), null, 2));
+
+function maskOutput(db, command) {
+  rememberAccounts(db);
+  // These commands print settings and folders that the owner needs in full.
+  output.cover = ['init', 'integrate', 'backup'].includes(command) ? maskSettings : maskPrivate;
+  const [log, warn] = [console.log, console.error];
+  const line = (part) => (typeof part === 'string' ? maskSettings(part) : part);
+  console.log = (...parts) => log(...parts.map(line));
+  console.error = (...parts) => warn(...parts.map(line));
+}
+
+function printTable(columns, found) {
+  const rows = output.cover(found);
   if (!rows.length) {
     console.log('(no rows)');
     return;
@@ -164,10 +183,10 @@ function printTable(columns, rows) {
   );
   const header = columns.map((c, i) => pad(c.label, widths[i], c.right)).join('  ');
   const sep = widths.map((w) => '-'.repeat(w)).join('  ');
-  console.log(header);
-  console.log(sep);
+  output.print(header);
+  output.print(sep);
   for (const r of rows) {
-    console.log(columns.map((c, i) => pad(c.get(r), widths[i], c.right)).join('  '));
+    output.print(columns.map((c, i) => pad(c.get(r), widths[i], c.right)).join('  '));
   }
 }
 
@@ -663,8 +682,8 @@ async function main() {
 
   const db = dbApi.openDatabase(flags.db);
   if (dbApi.getSettings(db).privacyMask) {
-    const print = console.log;
-    console.log = (...parts) => print(...parts.map((part) => (typeof part === 'string' ? maskPrivateText(part) : part)));
+    maskOutput(db, command);
+    Object.assign(flags, resolveShown(flags));
   }
 
   try {
@@ -716,7 +735,7 @@ async function main() {
           kpis: ov.kpis,
         };
         if (jsonMode) {
-          console.log(JSON.stringify(summary, null, 2));
+          printJson(summary);
           break;
         }
         console.log(`=== Wiretok v${VERSION} Init ===`);
@@ -757,7 +776,7 @@ async function main() {
           break;
         }
         if (jsonMode) {
-          console.log(JSON.stringify({ version: VERSION, era, ...ov }, null, 2));
+          printJson({ version: VERSION, era, ...ov });
           break;
         }
         const k = ov.kpis;
@@ -822,7 +841,7 @@ async function main() {
           from: fromIso,
         });
         if (jsonMode) {
-          console.log(JSON.stringify({ version: VERSION, from: fromIso, ...ov }, null, 2));
+          printJson({ version: VERSION, from: fromIso, ...ov });
           break;
         }
         const k = ov.kpis;
@@ -842,13 +861,7 @@ async function main() {
         const settings = dbApi.getSettings(db);
         const accounts = dbApi.listAccounts(db, buildFilterOpts({ ...flags, era }));
         if (jsonMode) {
-          console.log(
-            JSON.stringify(
-              { era, fxUsdTry: settings.fxUsdTry, privacyMask: settings.privacyMask, accounts },
-              null,
-              2
-            )
-          );
+          printJson({ era, fxUsdTry: settings.fxUsdTry, privacyMask: settings.privacyMask, accounts });
           break;
         }
         printTable(
@@ -880,7 +893,7 @@ async function main() {
           );
         }
         if (jsonMode) {
-          console.log(JSON.stringify({ fxUsdTry: settings.fxUsdTry, models }, null, 2));
+          printJson({ fxUsdTry: settings.fxUsdTry, models });
           break;
         }
         printTable(
@@ -904,7 +917,7 @@ async function main() {
         const filters = buildFilterOpts({ ...flags, era: flags.era || 'live', limit: flags.limit || 25 });
         const res = dbApi.listRequests(db, filters);
         if (jsonMode) {
-          console.log(JSON.stringify(res, null, 2));
+          printJson(res);
           break;
         }
         printTable(
@@ -930,7 +943,7 @@ async function main() {
         const res = dbApi.listSessions(db, filters);
         const trees = dbApi.getSwarmTrees(db, filters);
         if (jsonMode) {
-          console.log(JSON.stringify({ ...res, swarmTrees: trees }, null, 2));
+          printJson({ ...res, swarmTrees: trees });
           break;
         }
         printTable(
@@ -964,13 +977,7 @@ async function main() {
           );
         }
         if (jsonMode) {
-          console.log(
-            JSON.stringify(
-              { sessions: active, activeSessions: active, recentSessions: recent, updatedAt: new Date().toISOString() },
-              null,
-              2
-            )
-          );
+          printJson({ sessions: active, activeSessions: active, recentSessions: recent, updatedAt: new Date().toISOString() });
           break;
         }
         printTable(
@@ -1028,7 +1035,7 @@ async function main() {
           const res = upsertQuotasViaApi(db, items);
           const upserted = res?.upserted ?? res?.count ?? items.length;
           if (jsonMode) {
-            console.log(JSON.stringify({ ok: true, upserted }, null, 2));
+            printJson({ ok: true, upserted });
           } else {
             console.log(`Upserted ${upserted} quota snapshot(s).`);
           }
@@ -1037,7 +1044,7 @@ async function main() {
 
         const quotas = queryQuotaSnapshots(db, flags);
         if (jsonMode) {
-          console.log(JSON.stringify({ quotas }, null, 2));
+          printJson({ quotas });
           break;
         }
         printTable(
@@ -1083,7 +1090,7 @@ async function main() {
           privacyMask: false,
         });
         if (jsonMode) {
-          console.log(JSON.stringify({ ok: true, backup, privacyMask: settings.privacyMask }, null, 2));
+          printJson({ ok: true, backup, privacyMask: settings.privacyMask });
         } else if (backup.skipped) {
           console.log(`Backup skipped: ${backup.reason}`);
         } else {
@@ -1101,7 +1108,7 @@ async function main() {
           dbPath: flags.db,
         });
         if (jsonMode) {
-          console.log(JSON.stringify(result, null, 2));
+          printJson(result);
           break;
         }
         const tag = dryRun ? '[DRY-RUN]' : '[APPLIED]';
@@ -1139,7 +1146,7 @@ async function main() {
           privacyMask: settings.privacyMask,
         });
         if (jsonMode) {
-          console.log(JSON.stringify(result, null, 2));
+          printJson(result);
           break;
         }
         const tag = dryRun ? '[DRY-RUN]' : '[APPLIED]';
@@ -1170,7 +1177,8 @@ async function main() {
         if (flags['dry-run']) {
           const stats = dbApi.getMaintenanceStats(db, { dbPath: flags.db });
           const preview = { ok: true, dryRun: true, scope, probe_rows: stats.probe_rows, total_rows: stats.total_rows, logs: stats.logs };
-          console.log(jsonMode ? JSON.stringify(preview, null, 2) : `[DRY-RUN] scope=${scope} probe_rows=${stats.probe_rows} total_rows=${stats.total_rows}`);
+          if (jsonMode) printJson(preview);
+          else console.log(`[DRY-RUN] scope=${scope} probe_rows=${stats.probe_rows} total_rows=${stats.total_rows}`);
           break;
         }
         const confirmed = Boolean(flags.confirm) || scope === 'probes';
@@ -1185,7 +1193,7 @@ async function main() {
           dbPath: flags.db,
         });
         if (jsonMode) {
-          console.log(JSON.stringify(result, null, 2));
+          printJson(result);
           break;
         }
         console.log(
@@ -1216,7 +1224,7 @@ async function main() {
           dryRun: isDryRun,
         });
         if (jsonMode) {
-          console.log(JSON.stringify(result, null, 2));
+          printJson(result);
           break;
         }
         console.log(`Synced in ${result.durationMs}ms at ${result.syncedAt}:`);
@@ -1237,7 +1245,7 @@ async function main() {
           dbApi.syncUsdTry(db, { force: true }),
         ]);
         if (jsonMode) {
-          console.log(JSON.stringify({ ...modelRes, fx: fxRes }, null, 2));
+          printJson({ ...modelRes, fx: fxRes });
           break;
         }
         console.log(
@@ -1271,7 +1279,7 @@ async function main() {
         }
         const res = dbApi.retagLegacy(db, retagOpts);
         if (jsonMode) {
-          console.log(JSON.stringify({ ...res, updatedCount: res.updatedRequests }, null, 2));
+          printJson({ ...res, updatedCount: res.updatedRequests });
           break;
         }
         console.log(
@@ -1310,7 +1318,7 @@ async function main() {
         }
         const compact = compactAnalysis(analysis);
         if (jsonMode) {
-          console.log(JSON.stringify({ ok: true, analysis: compact, savedId }, null, 2));
+          printJson({ ok: true, analysis: compact, savedId });
           break;
         }
         const p = compact.parsed || {};
@@ -1376,7 +1384,7 @@ async function main() {
           error: res.error || null,
         };
         if (jsonMode) {
-          console.log(JSON.stringify(out, null, 2));
+          printJson(out);
           if (!res.ok) process.exitCode = 1;
           break;
         }
@@ -1418,7 +1426,7 @@ async function main() {
         if (!rawTool || rawTool === 'status') {
           const list = await getIntegrationStatusLive();
           if (jsonMode) {
-            console.log(JSON.stringify({ integrations: list }, null, 2));
+            printJson({ integrations: list });
             break;
           }
           printTable(
@@ -1439,7 +1447,7 @@ async function main() {
           force: Boolean(flags.force),
         });
         if (jsonMode) {
-          console.log(JSON.stringify(result, null, 2));
+          printJson(result);
           if (!result.ok) process.exitCode = 1;
           break;
         }

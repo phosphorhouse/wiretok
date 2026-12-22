@@ -8,7 +8,7 @@ import path from 'node:path';
 import { checkInStart } from './check-in.mjs';
 import { pickStreamTelemetry } from '../forensics/fingerprint-engine.mjs';
 import { deepScrubSecrets } from '../forensics/redaction.mjs';
-import { maskPrivateText } from '../server/privacy.mjs';
+import { captureForDisplay, maskPrivate, rememberAccounts } from '../server/privacy.mjs';
 import {
   DATA_DIR,
   DB_PATH,
@@ -22,9 +22,7 @@ import {
   isSafeObjectKey,
   isWildSpeed,
   isWildTtft,
-  maskEmail,
   maskIdentifier,
-  maskWorkspacePath,
   normalizeModelId,
   stripUtf8Bom,
 } from '../contracts.mjs';
@@ -2408,50 +2406,15 @@ export function buildFilterClause(filters = {}, tableAlias = '') {
   return { whereSql, clauses, params };
 }
 
+/** The account ID itself stays real inside the app, so that callers can look things up with it. */
 function maybeMaskAccountFields(obj, privacyMask, maskAccountIdDirectly = false) {
   if (!privacyMask || !obj) return obj;
-  const out = { ...obj };
-  if (out.email_or_label && out.email_or_label.includes('@')) {
-    out.email_or_label = maskEmail(out.email_or_label);
+  const out = maskPrivate(obj);
+  if (typeof obj.account_id === 'string' && out.account_id !== obj.account_id) {
+    out.account_id_masked = out.account_id;
+    if (!maskAccountIdDirectly) out.account_id = obj.account_id;
   }
-  if (out.display_name && out.display_name.includes('@')) {
-    out.display_name = maskEmail(out.display_name);
-  }
-  if (out.account_email) {
-    out.account_email = maskEmail(out.account_email);
-  }
-  if (out.account_id && typeof out.account_id === 'string' && out.account_id.includes('@')) {
-    const masked = maskEmail(out.account_id);
-    out.account_id_masked = masked;
-    if (maskAccountIdDirectly) {
-      out.account_id = masked;
-    }
-  }
-  if (out.safety_identifier) {
-    out.safety_identifier = maskIdentifier(out.safety_identifier);
-  }
-  for (const field of ['endpoint', 'base_url']) {
-    if (out[field]) out[field] = String(out[field]).replace(/[?#].*$/s, '').replace(/\/\/[^/@]*@/, '//');
-  }
-  return Object.fromEntries(Object.entries(out).map(([field, value]) => [field, maskField(field, value)]));
-}
-
-/** Paths lose the user name in every field, stored details also lose keys and logins. */
-function maskField(field, value) {
-  if (typeof value === 'string') return field.endsWith('_json') ? maskDetails(value) : maskWorkspacePath(value);
-  return value && DETAILS.has(field) ? safeJsonParse(maskDetails(JSON.stringify(value)), null) : value;
-}
-
-const DETAILS = new Set(['meta', 'headers', 'analysis', 'attribution']);
-const SECRET_NAME = /secret|passw|credential|authorization|cookie|(?:api|private|access)[-_]?key|token$/i;
-
-/** Stored details as JSON text, without keys and without the user name in a path. */
-function maskDetails(text) {
-  const open = (field, value) => (typeof value === 'string' && SECRET_NAME.test(field) ? undefined : value);
-  return JSON.stringify(deepScrubSecrets(safeJsonParse(text, text)), open)
-    .replace(/(https?:\/\/)[^/\s"@]*@/gi, '$1')
-    .replace(/(https?:\/\/[^\s"?#]*)[?#][^\s"\\]*/gi, '$1')
-    .replace(/((?:[A-Z]:|[\\/])[\\/]*(?:Users|home)[\\/]+)[^\\/"]+/gi, '$1<user>');
+  return out;
 }
 
 function queryRolling5hRows(db, sinceIso, { includeRawHops, includeProbes }) {
@@ -4773,7 +4736,7 @@ export function listForensicCaptures(db, filters = {}) {
     )
     .all(...params, limit, offset);
 
-  const items = rows.map((row) => formatForensicCapture(row, privacyMask, filters.maskAccountIdDirectly));
+  const items = rows.map((row) => formatForensicCapture(row, privacyMask));
 
   return {
     items,
@@ -4782,32 +4745,20 @@ export function listForensicCaptures(db, filters = {}) {
   };
 }
 
-function formatForensicCapture(row, privacyMask, maskAccountIdDirectly) {
-  const attribution = safeJsonParse(row.attribution_json, null);
-  const headers = safeJsonParse(row.headers_json, null);
-  let analysis = safeJsonParse(row.analysis_json, null);
-  const telemetry = pickStreamTelemetry(analysis);
-  if (privacyMask) {
-    telemetry.timeline = Array.isArray(telemetry.timeline)
-      ? telemetry.timeline.filter(Boolean).map((frame) => ({ ...frame, preview: '' })) : [];
-    if (analysis && typeof analysis === 'object') {
-      analysis = { ...analysis, ...telemetry };
-      if (analysis.parsed?.output_text) analysis.parsed = { ...analysis.parsed, output_text: '[redacted]' };
-      if (analysis.output_text) analysis.output_text = '[redacted]';
-    }
-  }
-  return maybeMaskAccountFields({
-    ...row, ...telemetry,
-    raw_excerpt: privacyMask ? null : row.raw_excerpt,
-    analysis_json: analysis ? JSON.stringify(analysis) : null,
-    has_signature: Boolean(row.has_signature), attribution, headers, analysis,
-  }, privacyMask, Boolean(maskAccountIdDirectly));
+function formatForensicCapture(row, privacyMask) {
+  const analysis = safeJsonParse(row.analysis_json, null);
+  const capture = {
+    ...row, ...pickStreamTelemetry(analysis),
+    has_signature: Boolean(row.has_signature), attribution: safeJsonParse(row.attribution_json, null),
+    headers: safeJsonParse(row.headers_json, null), analysis_json: analysis ? JSON.stringify(analysis) : null, analysis,
+  };
+  return privacyMask ? captureForDisplay(capture) : capture;
 }
 
 export function getForensicCaptureById(db, id, filters = {}) {
   const row = db.prepare(`SELECT ${FORENSIC_COLS} FROM sse_forensics WHERE capture_id = ? LIMIT 1`).get(id);
   if (!row) return null;
-  return formatForensicCapture(row, filters.privacyMask ?? getSettings(db).privacyMask, filters.maskAccountIdDirectly);
+  return formatForensicCapture(row, filters.privacyMask ?? getSettings(db).privacyMask);
 }
 
 function escapeCsvCell(val) {
@@ -4829,13 +4780,9 @@ function escapeCsvCell(val) {
  * @param {import('node:sqlite').DatabaseSync} db
  * @param {object} [filters]
  * @param {'csv'|'json'} [format='json']
+ * @param {(data: object) => object} [cover] What a masked JSON export passes through
  */
-export function exportData(db, filters = {}, format = 'json') {
-  const text = buildExport(db, filters, format);
-  return (filters.privacyMask ?? getSettings(db).privacyMask) ? maskPrivateText(text) : text;
-}
-
-function buildExport(db, filters, format) {
+export function exportData(db, filters = {}, format = 'json', cover = maskPrivate) {
   const fmt = String(format || filters.format || 'json').toLowerCase();
   const settings = getSettings(db);
   const privacyMask =
@@ -4846,6 +4793,7 @@ function buildExport(db, filters, format) {
     privacyMask,
     maskAccountIdDirectly: privacyMask,
   };
+  if (privacyMask) rememberAccounts(db);
   const { items, total } = listRequests(db, {
     ...safeFilters,
     limit: exportLimit,
@@ -4901,30 +4849,27 @@ function buildExport(db, filters, format) {
   }
 
   const overview = getOverview(db, safeFilters);
-  return JSON.stringify(
-    {
-      exported_at: new Date().toISOString(),
-      privacyMask,
-      total_matching_requests: total,
-      exported_requests: items.length,
-      filters: {
-        era: filters.era || 'all',
-        from: filters.from || null,
-        to: filters.to || null,
-        sourceTool: filters.sourceTool || filters.source || null,
-        modelId: filters.modelId || filters.model || null,
-        includeRawHops: overview.includeRawHops,
-        includeProbes: overview.includeProbes,
-      },
-      kpis: overview.kpis,
-      rolling5h: overview.rolling5h,
-      perRequestStats: overview.perRequestStats,
-      byAccount: overview.byAccount,
-      byModel: overview.byModel,
-      bySource: overview.bySource,
-      requests: items,
+  const data = {
+    exported_at: new Date().toISOString(),
+    privacyMask,
+    total_matching_requests: total,
+    exported_requests: items.length,
+    filters: {
+      era: filters.era || 'all',
+      from: filters.from || null,
+      to: filters.to || null,
+      sourceTool: filters.sourceTool || filters.source || null,
+      modelId: filters.modelId || filters.model || null,
+      includeRawHops: overview.includeRawHops,
+      includeProbes: overview.includeProbes,
     },
-    null,
-    2
-  );
+    kpis: overview.kpis,
+    rolling5h: overview.rolling5h,
+    perRequestStats: overview.perRequestStats,
+    byAccount: overview.byAccount,
+    byModel: overview.byModel,
+    bySource: overview.bySource,
+    requests: items,
+  };
+  return JSON.stringify(privacyMask ? cover(data) : data, null, 2);
 }

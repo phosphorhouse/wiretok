@@ -19,7 +19,6 @@ import {
   UI_DIR,
   VERSION,
   getLocalSourcePaths,
-  maskEmail,
   maskWorkspacePath,
 } from '../contracts.mjs';
 import * as dbApi from '../db/index.mjs';
@@ -71,7 +70,7 @@ import {
   isLoopbackIp,
   isNonLoopbackForbiddenRoute,
 } from './lan-auth.mjs';
-import { resolveAddresses } from './privacy.mjs';
+import { forPairedViewer, maskPrivate, maskSettings, rememberAccounts, resolveShown } from './privacy.mjs';
 import { createSyncScheduler } from './watcher.mjs';
 
 /** Answers that are added up from the totals per quarter hour. */
@@ -188,6 +187,11 @@ function transformSseForLan(eventName, payload) {
   }
   return stripLanPaths(payload);
 }
+
+/** Answers that the owner edits or copies from. They keep folders and web addresses, see maskSettings. */
+const OWN_SETTINGS = /^\/api\/(?:settings|integrations|lan|auth|health|tee|sync|maintenance|forensics\/(?:profiles|tests))(?:\/|$)/;
+/** Labels such as p***n~2 can change with a restart. A page must not keep an answer from before. */
+const labels = `-m${Date.now().toString(36)}`;
 
 const LAB_PROTOCOLS = new Set(['responses', 'messages', 'chat_completions', 'gemini']);
 const LAB_ID = /^[A-Za-z0-9_-]{1,80}$/;
@@ -640,7 +644,7 @@ export async function startServer(opts = {}) {
    */
   function sendIfChanged(req, res, build) {
     const body = build();
-    const tag = `"${createHash('sha1').update(JSON.stringify(body).replace(/"(updatedAt|since)":"[^"]*"/g, '')).digest('base64url')}${res.maskAddresses ? '-m' : ''}"`;
+    const tag = `"${createHash('sha1').update(JSON.stringify(body).replace(/"(updatedAt|since)":"[^"]*"/g, '')).digest('base64url')}${res.cover ? labels : ''}"`;
     if (req.headers['if-none-match'] === tag) {
       res.writeHead(304, { ...SECURITY_HEADERS, 'Cache-Control': 'no-store', ETag: tag });
       res.end();
@@ -919,8 +923,12 @@ export async function startServer(opts = {}) {
       const loopback = isLoopbackIp(req.socket?.remoteAddress);
       if (pathname.startsWith('/api/')) {
         const asked = reqUrl.searchParams.get('privacyMask');
-        res.maskAddresses = !loopback || (asked ? asked !== '0' && asked !== 'false' : dbApi.getSettings(db).privacyMask);
-        if (loopback) for (const [name, value] of [...reqUrl.searchParams]) reqUrl.searchParams.set(name, resolveAddresses(value));
+        const masked = !loopback || (asked ? asked !== '0' && asked !== 'false' : dbApi.getSettings(db).privacyMask);
+        if (masked) {
+          rememberAccounts(db);
+          res.cover = !loopback ? forPairedViewer : OWN_SETTINGS.test(pathname) ? maskSettings : maskPrivate;
+        }
+        for (const [name, value] of [...reqUrl.searchParams]) reqUrl.searchParams.set(name, resolveShown(value));
       }
 
       if (method === 'TRACE') {
@@ -1120,11 +1128,6 @@ export async function startServer(opts = {}) {
       // What stored answers say about the models behind each route, and what needs attention
       if (method === 'GET' && (pathname === '/api/identity' || pathname === '/api/warnings')) {
         const settings = dbApi.getSettings(db);
-        const show = ({ key, ...item }) => ({
-          ...item,
-          ...(loopback ? { key } : {}),
-          account: item.account && res.maskAddresses ? maskEmail(item.account) : item.account,
-        });
         const found = pathname === '/api/identity'
           ? dbApi.readIdentity(db)
           : dbApi.readWarnings(db, settings.alerts, { timeZone: reqUrl.searchParams.get('timeZone') || undefined });
@@ -1134,12 +1137,12 @@ export async function startServer(opts = {}) {
           return;
         }
         sendIfChanged(req, res, () => (pathname === '/api/identity'
-          ? { ok: true, days: 30, routes: found.map(({ key, ...route }) => show(route)) }
-          : { ok: true, warnings: found.map(show) }));
+          ? { ok: true, days: 30, routes: found.map(({ key, ...route }) => route) }
+          : { ok: true, warnings: loopback ? found : found.map(({ key, ...warning }) => warning) }));
         return;
       }
       if (method === 'POST' && pathname === '/api/warnings/hide') {
-        const body = await readJsonBody(req);
+        const body = resolveShown(await readJsonBody(req));
         if (typeof body?.key !== 'string' || !body.key || body.key.length > 1000) {
           sendProblem(res, 400, 'Bad Request', 'key is required');
           return;
@@ -1327,12 +1330,12 @@ export async function startServer(opts = {}) {
       }
 
       if ((method === 'PATCH' || method === 'PUT' || method === 'POST') && pathname.startsWith('/api/accounts/')) {
-        const id = resolveAddresses(decodeURIComponent(pathname.slice('/api/accounts/'.length)));
+        const id = resolveShown(decodeURIComponent(pathname.slice('/api/accounts/'.length)));
         if (!id) {
           sendProblem(res, 400, 'Bad Request', 'Missing account ID');
           return;
         }
-        const body = resolveAddresses(await readJsonBody(req));
+        const body = resolveShown(await readJsonBody(req));
         const account = dbApi.updateAccount(db, id, body);
         sseHub.broadcast('sync', { kind: 'account_updated', accountId: id });
         sendJson(res, 200, { ok: true, account });
@@ -1500,7 +1503,7 @@ export async function startServer(opts = {}) {
           sendProblem(res, 403, 'Forbidden', 'Only loopback clients may toggle sync sources');
           return;
         }
-        const body = resolveAddresses(await readJsonBody(req));
+        const body = resolveShown(await readJsonBody(req));
         const source = typeof body?.source === 'string' ? body.source.trim() : '';
         if (!source || typeof body?.enabled !== 'boolean') {
           sendProblem(res, 400, 'Bad Request', 'Expected { source: string, enabled: boolean }');
@@ -1916,7 +1919,7 @@ export async function startServer(opts = {}) {
           sendProblem(res, 403, 'Forbidden', 'Only loopback clients may update settings');
           return;
         }
-        const body = resolveAddresses(await readJsonBody(req));
+        const body = resolveShown(await readJsonBody(req));
         if (!body || typeof body !== 'object' || Array.isArray(body)) {
           sendProblem(res, 400, 'Bad Request', 'Settings body must be a JSON object');
           return;
@@ -1975,7 +1978,7 @@ export async function startServer(opts = {}) {
       }
 
       if ((profileRoute || testRoute) && method === 'POST') {
-        const body = await readJsonBody(req, 64 * 1024);
+        const body = resolveShown(await readJsonBody(req, 64 * 1024));
         if (!labObject(body) || !labString(body.name, 120) || (body.id != null && (typeof body.id !== 'string' || !LAB_ID.test(body.id)))
           || body.id === 'builtin-omniroute' || BUILTIN_MODEL_TESTS.some(({ id }) => id === body.id)) {
           sendProblem(res, 400, 'Bad Request', 'A valid name and non-reserved ID are required');
@@ -2482,7 +2485,7 @@ export async function startServer(opts = {}) {
         const format = String(reqUrl.searchParams.get('format') || 'json').toLowerCase() === 'csv'
           ? 'csv'
           : 'json';
-        const payload = dbApi.exportData(db, filters, format);
+        const payload = dbApi.exportData(db, filters, format, loopback ? undefined : forPairedViewer);
         const contentType =
           format === 'csv' ? 'text/csv; charset=utf-8' : 'application/json; charset=utf-8';
         sendText(res, 200, payload, contentType, {
