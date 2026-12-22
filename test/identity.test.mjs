@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import {
-  closeDatabase, getRequestById, getSettings, hideWarning, saveForensicCapture, insertRequestBatch, openDatabase,
+  closeDatabase, getOverview, getRequestById, getSettings, hideWarning, listRequests, saveForensicCapture, insertRequestBatch, openDatabase,
   readIdentity, readWarnings, updateSettings, upsertAccountIntel, upsertQuotaSnapshots,
 } from '../src/db/index.mjs';
 import { runSyncAll } from '../src/collectors/index.mjs';
@@ -269,6 +269,36 @@ export async function runIdentitySuite(check) {
     }
   });
 
+  await withDb('With masking on, stored details show no user name and no key', async (db) => {
+    const key = `sk-${'fakeWiretokOnly0123456789'.repeat(2)}`;
+    insertRequestBatch(db, series(3, 5, { endpoint: '/v1/generate?key=in-the-address', workspace: 'C:\\Users\\alice\\demo' }));
+    db.prepare('UPDATE requests SET meta_json = ?').run(JSON.stringify({ client_secret: 'in-the-details', note: `Bearer ${key}`,
+      path: 'C:\\Users\\alice\\test', files: ['/home/alice/a'], message_id: 'kept' }));
+    const { id } = db.prepare('SELECT MIN(id) AS id FROM requests').get();
+    const answers = (privacyMask) => JSON.stringify([listRequests(db, { privacyMask }), getRequestById(db, id, { privacyMask }), getOverview(db, { privacyMask })]);
+    for (const secret of ['alice', key, 'in-the-details', 'in-the-address']) {
+      assert.ok(!answers(true).includes(secret), secret);
+      assert.ok(answers(false).includes(secret), `${secret} is still there for its owner`);
+    }
+    assert.equal(getRequestById(db, id, { privacyMask: true }).meta.message_id, 'kept');
+  });
+
+  await check('The first warnings are read while another process writes', () => {
+    const file = path.join(sandbox, 'busy-warnings.sqlite');
+    const db = openDatabase(file);
+    const other = new DatabaseSync(file);
+    try {
+      insertRequestBatch(db, series(6, 1, { status_code: 429, status: 'error' }));
+      db.exec('PRAGMA busy_timeout = 40');
+      other.exec("BEGIN IMMEDIATE; UPDATE requests SET title = 'x'");
+      assert.equal(readWarnings(db, getSettings(db).alerts, { now }).filter((w) => w.kind === 'failing').length, 1);
+      assert.equal(db.prepare('PRAGMA busy_timeout').get().timeout, 40, 'the patience of the caller is kept');
+    } finally {
+      other.close();
+      closeDatabase(db, file);
+    }
+  });
+
   await check('With masking on, no answer holds an address, and what is shown can be used', async () => {
     const file = path.join(sandbox, 'privacy.sqlite');
     const server = await startServer({ port: 0, dbPath: file, enableSyncLoop: false, quiet: true });
@@ -279,7 +309,7 @@ export async function runIdentitySuite(check) {
     };
     const stream = new AbortController();
     try {
-      const people = ['person@example.test', 'polson@example.test'];
+      const people = ['person@example.test', 'polson@example.test', 'person@123mail.test', 'person@latest.test'];
       for (const [i, person] of people.entries()) {
         const everywhere = { account_id: person, account_email: person, session_id: `agent:${person}`, title: `Mail to ${person}\nand **${person}**`,
           workspace: `C:\\Users\\x\\${person}`, endpoint: `/v1/${person}`, provider: person, safety_identifier: person };
@@ -319,7 +349,7 @@ export async function runIdentitySuite(check) {
       const accounts = JSON.parse(await call('/api/accounts')).accounts.map((a) => a.account_id);
       assert.equal(new Set(accounts).size, accounts.length, accounts.join());
       const shown = accounts.filter((a) => a.includes('@example.test'));
-      assert.equal(shown.length, 2);
+      assert.equal(shown.length, 2, accounts.join());
       const { rows } = JSON.parse(await call('/api/requests?limit=50'));
       for (const row of rows) {
         const same = JSON.parse(await call(`/api/requests?limit=50&sessionId=${encodeURIComponent(row.session_id)}`));
@@ -342,7 +372,7 @@ export async function runIdentitySuite(check) {
   });
 
   await check('Masking leaves everything else alone', () => {
-    for (const text of ['claude-opus-4@20250514', 'npm i wiretok@latest', '@types/node', 'a @ b', '{"a":"\\n@x"}']) assert.equal(maskAddresses(text), text);
+    for (const text of ['left-pad@1.2.3', 'a@2.0.0-rc.1', 'x@default', 'claude-opus-4@20250514', 'npm i wiretok@latest', '@types/node', 'a @ b', '{"a":"\\n@x"}']) assert.equal(maskAddresses(text), text);
     for (const value of ['\nbob@example.test', '\u0007bob@example.test', 'C:\\bob@example.test', '**bob@example.test**', 'bob%40example.test', 'BOB+x@Example.TEST', 'é.ö@bücher.example']) {
       const masked = maskAddresses(JSON.stringify({ value, [value]: 1 }));
       assert.doesNotMatch(masked, /bob@|bob%40|BOB\+x@|é\.ö@/);
