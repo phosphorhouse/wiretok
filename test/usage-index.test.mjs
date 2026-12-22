@@ -53,7 +53,7 @@ function build(db) {
 /** Take the database back to the state in which the published version leaves it. */
 function withoutTotals(db) {
   db.exec(`DROP TRIGGER usage_slot_insert; DROP TRIGGER usage_slot_update; DROP TRIGGER usage_slot_delete;
-    DROP TRIGGER IF EXISTS usage_slot_replace; DROP INDEX IF EXISTS idx_requests_unplaced;
+    DROP TRIGGER IF EXISTS usage_slot_replace; DROP TRIGGER IF EXISTS usage_slot_displace; DROP INDEX IF EXISTS idx_requests_unplaced;
     DROP TABLE usage_slots; DELETE FROM meta WHERE key LIKE 'usage_index%'`);
 }
 
@@ -245,6 +245,8 @@ export async function runUsageIndexSuite(check) {
     assertSameAsSql(db, now, 'replaced by its id');
     db.exec('UPDATE requests SET id = 5000 WHERE id = 11');
     assertSameAsSql(db, now, 'new id');
+    db.exec('UPDATE OR REPLACE requests SET dedup_key = (SELECT dedup_key FROM requests WHERE id = 13) WHERE id = 14');
+    assertSameAsSql(db, now, 'another row took its key');
   });
 
   await withDb('A page that asks before the totals are ready takes no lock', async (db, file) => {
