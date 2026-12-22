@@ -1,4 +1,5 @@
 /** The few things worth interrupting for. Each has a key, so that hiding it hides exactly this one. */
+import { createHmac, randomBytes } from 'node:crypto';
 import { summarizeRoutes } from '../forensics/passive-judge.mjs';
 import { quotaOutlook } from './quota-outlook.mjs';
 import { readUsage } from './usage-index.mjs';
@@ -40,7 +41,7 @@ function modelWarnings(routes) {
 /** Today against the user's own limit, or money really billed today against the days before. */
 function costWarnings(db, now, timeZone, budget) {
   const usage = readUsage(db, { from: new Date(Math.floor(now / HOUR) * HOUR - 30 * 24 * HOUR).toISOString() }, timeZone);
-  if (!usage) return [];
+  if (!usage) return null;
   const days = usage.byDay();
   const today = new Intl.DateTimeFormat('sv-SE', { timeZone }).format(now);
   const day = days.find((d) => d.date === today);
@@ -79,10 +80,11 @@ function failingWarnings(db, now) {
     }]);
 }
 
+/** What stored answers say per route, or null while the totals are being prepared. */
 export function readIdentity(db, { now = Date.now(), days = 30 } = {}) {
   const from = new Date(Math.floor(now / HOUR) * HOUR - days * 24 * HOUR).toISOString();
   const usage = readUsage(db, { from, includeRawHops: true });
-  return usage ? summarizeRoutes(usage.routes(), now) : [];
+  return usage && summarizeRoutes(usage.routes(), now);
 }
 
 function readHidden(db) {
@@ -102,14 +104,33 @@ export function hideWarning(db, key, hidden = true) {
     .run(JSON.stringify(Object.fromEntries(kept)), new Date().toISOString());
 }
 
+/** Names a warning without saying whom it is about. The secret keeps addresses from being guessed. */
+function opaqueKeys(db) {
+  const read = () => db.prepare("SELECT value FROM meta WHERE key = 'warnings_secret'").get()?.value;
+  if (!read()) {
+    db.prepare("INSERT OR IGNORE INTO meta (key, value, updated_at) VALUES ('warnings_secret', ?, ?)")
+      .run(randomBytes(16).toString('hex'), new Date().toISOString());
+  }
+  const secret = read();
+  return (key) => createHmac('sha256', secret).update(key).digest('base64url').slice(0, 22);
+}
+
+/** Null while the totals are being prepared, because an empty list would mean that all is well. */
 export function readWarnings(db, alerts, { now = Date.now(), timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone } = {}) {
   if (!alerts.enabled) return [];
   const hidden = readHidden(db);
   const order = { bad: 0, warn: 1, note: 2 };
-  return [
+  const routes = alerts.warn_model ? readIdentity(db, { now }) : [];
+  const costs = alerts.warn_cost ? costWarnings(db, now, timeZone, alerts.daily_budget_usd) : [];
+  if (!routes || !costs) return null;
+  const all = [
     ...(alerts.warn_quota ? quotaWarnings(db, now, alerts.quota_low_pct) : []),
     ...(alerts.warn_failing ? failingWarnings(db, now) : []),
-    ...(alerts.warn_model ? modelWarnings(readIdentity(db, { now })) : []),
-    ...(alerts.warn_cost ? costWarnings(db, now, timeZone, alerts.daily_budget_usd) : []),
-  ].filter((w) => !hidden[w.key]).sort((a, b) => order[a.level] - order[b.level]);
+    ...modelWarnings(routes),
+    ...costs,
+  ];
+  if (!all.length) return all;
+  const opaque = opaqueKeys(db);
+  return all.map((w) => ({ ...w, key: opaque(w.key) }))
+    .filter((w) => !hidden[w.key]).sort((a, b) => order[a.level] - order[b.level]);
 }

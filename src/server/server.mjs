@@ -7,6 +7,7 @@
  *    enforcing Host-header anti-rebinding, signed HttpOnly cookie sessions, forced privacyMask=true,
  *    and strict read-only access for LAN viewers.
  */
+import { createHash } from 'node:crypto';
 import http from 'node:http';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -70,8 +71,14 @@ import {
   isLoopbackIp,
   isNonLoopbackForbiddenRoute,
 } from './lan-auth.mjs';
+import { resolveAddresses } from './privacy.mjs';
 import { createSyncScheduler } from './watcher.mjs';
 
+/** Answers that are added up from the totals per quarter hour. */
+const NEEDS_TOTALS = new Set([
+  '/api/overview', '/api/requests', '/api/accounts', '/api/accounts/compare', '/api/models',
+  '/api/sync/status', '/api/identity', '/api/warnings',
+]);
 const SSE_HEARTBEAT_MS = 15000;
 const SSE_MAX_CLIENTS = 16;
 const ALLOWED_METHODS_HEADER = 'GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS';
@@ -625,25 +632,38 @@ export async function startServer(opts = {}) {
     });
   }
 
-  const bootId = Date.now().toString(36);
-  const ownChanges = db.prepare('SELECT total_changes() AS n');
-  const otherChanges = db.prepare('PRAGMA data_version');
-
   /**
-   * Answer a page's repeated question with 304 while nothing was written by anyone.
-   * The minute is part of the tag because some answers contain a moving time window.
+   * Answer a page's repeated question with 304 when the answer is still the same one. The answer
+   * is always worked out, because time alone can change it. When it was made does not count.
    */
   function sendIfChanged(req, res, build) {
-    const others = otherChanges.get().data_version;
-    const tag = () => `"${[bootId, others, ownChanges.get().n, Math.floor(Date.now() / 60000), syncPaused ? 1 : 0, activeTee ? 1 : 0].join('-')}"`;
-    if (req.headers['if-none-match'] === tag()) {
-      res.writeHead(304, { ...SECURITY_HEADERS, 'Cache-Control': 'no-store' });
+    const body = build();
+    const tag = `"${createHash('sha1').update(JSON.stringify(body).replace(/"(updatedAt|since)":"[^"]*"/g, '')).digest('base64url')}${res.maskAddresses ? '-m' : ''}"`;
+    if (req.headers['if-none-match'] === tag) {
+      res.writeHead(304, { ...SECURITY_HEADERS, 'Cache-Control': 'no-store', ETag: tag });
       res.end();
       return;
     }
-    // Taken afterwards: building an answer may save totals, which is no news for the page.
-    const body = build();
-    sendJson(res, 200, body, { ETag: tag() });
+    sendJson(res, 200, body, { ETag: tag });
+  }
+
+  /**
+   * After an upgrade, and after a large import, many totals are stale. They are built in short
+   * steps with pauses, so that every other writer gets its turn, and whoever asks meanwhile waits
+   * for the same work. While another process holds the lock, plain SQL answers instead.
+   */
+  let building = null;
+  function totalsReady() {
+    const build = async () => {
+      for (let blocked = 0; !closed && blocked < 20;) {
+        const step = dbApi.refreshUsageIndex(db);
+        if (!step.left) return;
+        if (step.blocked) blocked += 1;
+        await new Promise((resolve) => { setTimeout(resolve, step.blocked ? 50 : 5); });
+      }
+    };
+    building ??= build().finally(() => { building = null; });
+    return building;
   }
 
   function buildSyncStatus(settings = dbApi.getSettings(db)) {
@@ -894,6 +914,12 @@ export async function startServer(opts = {}) {
       const reqUrl = new URL(req.url || '/', `http://${req.headers.host || '127.0.0.1'}`);
       const pathname = reqUrl.pathname;
       const method = (req.method || 'GET').toUpperCase();
+      const loopback = isLoopbackIp(req.socket?.remoteAddress);
+      if (pathname.startsWith('/api/')) {
+        const asked = reqUrl.searchParams.get('privacyMask');
+        res.maskAddresses = !loopback || (asked ? asked !== '0' && asked !== 'false' : dbApi.getSettings(db).privacyMask);
+        if (loopback) for (const [name, value] of [...reqUrl.searchParams]) reqUrl.searchParams.set(name, resolveAddresses(value));
+      }
 
       if (method === 'TRACE') {
         sendProblem(
@@ -926,7 +952,6 @@ export async function startServer(opts = {}) {
       }
 
       // 2. Non-loopback enforcement (read-only + PIN session auth + forced privacy mask)
-      const loopback = isLoopbackIp(req.socket?.remoteAddress);
       const labRoute = pathname.startsWith('/api/forensics/') && pathname !== '/api/forensics/history';
       if ((labRoute || pathname === '/api/tee/snippets') && (!loopback
         || (method !== 'GET' && method !== 'HEAD' && !firstPartyLabWrite(req)))) {
@@ -975,6 +1000,8 @@ export async function startServer(opts = {}) {
         );
         return;
       }
+
+      if (method === 'GET' && NEEDS_TOTALS.has(pathname)) await totalsReady();
 
       // Health endpoint (redacts upstream URL for non-loopback clients)
       if (method === 'GET' && pathname === '/api/health') {
@@ -1089,15 +1116,22 @@ export async function startServer(opts = {}) {
       // What stored answers say about the models behind each route, and what needs attention
       if (method === 'GET' && (pathname === '/api/identity' || pathname === '/api/warnings')) {
         const settings = dbApi.getSettings(db);
-        const mask = !loopback || (reqUrl.searchParams.get('privacyMask') ?? (settings.privacyMask ? '1' : '0')) !== '0';
         const show = ({ key, ...item }) => ({
           ...item,
           ...(loopback ? { key } : {}),
-          account: item.account && mask ? maskEmail(item.account) : item.account,
+          account: item.account && res.maskAddresses ? maskEmail(item.account) : item.account,
         });
+        const found = pathname === '/api/identity'
+          ? dbApi.readIdentity(db)
+          : dbApi.readWarnings(db, settings.alerts, { timeZone: reqUrl.searchParams.get('timeZone') || undefined });
+        if (!found) {
+          // "Nothing found" would be wrong. The page keeps what it has and asks again.
+          sendProblem(res, 503, 'Service Unavailable', 'The totals are still being prepared', {}, { 'Retry-After': '5' });
+          return;
+        }
         sendIfChanged(req, res, () => (pathname === '/api/identity'
-          ? { ok: true, days: 30, routes: dbApi.readIdentity(db).map(({ key, ...route }) => show(route)) }
-          : { ok: true, warnings: dbApi.readWarnings(db, settings.alerts, { timeZone: reqUrl.searchParams.get('timeZone') || undefined }).map(show) }));
+          ? { ok: true, days: 30, routes: found.map(({ key, ...route }) => show(route)) }
+          : { ok: true, warnings: found.map(show) }));
         return;
       }
       if (method === 'POST' && pathname === '/api/warnings/hide') {
@@ -1289,12 +1323,12 @@ export async function startServer(opts = {}) {
       }
 
       if ((method === 'PATCH' || method === 'PUT' || method === 'POST') && pathname.startsWith('/api/accounts/')) {
-        const id = decodeURIComponent(pathname.slice('/api/accounts/'.length));
+        const id = resolveAddresses(decodeURIComponent(pathname.slice('/api/accounts/'.length)));
         if (!id) {
           sendProblem(res, 400, 'Bad Request', 'Missing account ID');
           return;
         }
-        const body = await readJsonBody(req);
+        const body = resolveAddresses(await readJsonBody(req));
         const account = dbApi.updateAccount(db, id, body);
         sseHub.broadcast('sync', { kind: 'account_updated', accountId: id });
         sendJson(res, 200, { ok: true, account });
@@ -1462,7 +1496,7 @@ export async function startServer(opts = {}) {
           sendProblem(res, 403, 'Forbidden', 'Only loopback clients may toggle sync sources');
           return;
         }
-        const body = await readJsonBody(req);
+        const body = resolveAddresses(await readJsonBody(req));
         const source = typeof body?.source === 'string' ? body.source.trim() : '';
         if (!source || typeof body?.enabled !== 'boolean') {
           sendProblem(res, 400, 'Bad Request', 'Expected { source: string, enabled: boolean }');
@@ -1878,7 +1912,7 @@ export async function startServer(opts = {}) {
           sendProblem(res, 403, 'Forbidden', 'Only loopback clients may update settings');
           return;
         }
-        const body = await readJsonBody(req);
+        const body = resolveAddresses(await readJsonBody(req));
         if (!body || typeof body !== 'object' || Array.isArray(body)) {
           sendProblem(res, 400, 'Bad Request', 'Settings body must be a JSON object');
           return;
@@ -2556,17 +2590,10 @@ export async function startServer(opts = {}) {
     if (!syncPaused) scheduleSync(50);
     // After an upgrade every slot is stale. Prepare the totals in short steps, so the page answers meanwhile.
     const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
-    const buildIndex = () => {
-      if (closed) return;
-      let left = 0;
-      try {
-        left = dbApi.refreshUsageIndex(db, 40).left || dbApi.warmUsageIndex(db, zone);
-      } catch (err) {
-        debugLog('usageIndex', err);
-      }
-      if (left) setTimeout(buildIndex, 20).unref();
+    const warm = () => {
+      if (!closed && dbApi.warmUsageIndex(db, zone)) setTimeout(warm, 20).unref();
     };
-    setTimeout(buildIndex, 20).unref();
+    setTimeout(() => totalsReady().then(warm).catch((err) => debugLog('usageIndex', err)), 20).unref();
     dbApi.syncUsdTry(db).catch((err) => debugLog('syncUsdTry', err));
     syncScheduler.start();
   }

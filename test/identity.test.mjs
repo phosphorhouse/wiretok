@@ -5,11 +5,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import {
-  closeDatabase, getRequestById, getSettings, hideWarning, insertRequestBatch, openDatabase,
-  readIdentity, readWarnings, updateSettings, upsertQuotaSnapshots,
+  closeDatabase, getRequestById, getSettings, hideWarning, saveForensicCapture, insertRequestBatch, openDatabase,
+  readIdentity, readWarnings, updateSettings, upsertAccountIntel, upsertQuotaSnapshots,
 } from '../src/db/index.mjs';
 import { runSyncAll } from '../src/collectors/index.mjs';
 import { compareNames, describeId, judgeRequest } from '../src/forensics/passive-judge.mjs';
+import { toRequestEvent } from '../src/forensics/fingerprint-engine.mjs';
+import { maskAddresses, resolveAddresses } from '../src/server/privacy.mjs';
 import { startServer } from '../src/server/server.mjs';
 
 const CLAUDE_ID = 'msg_01AbCdEfGhJkLmNpQrStUvWx';
@@ -192,6 +194,166 @@ export async function runIdentitySuite(check) {
     assert.deepEqual(read(), []);
   });
 
+  await withDb('One unusual old time or a value of another type silences nothing', async (db) => {
+    insertRequestBatch(db, series(3, 5, { requested: 'claude-opus-5-6', model_id: 'gpt-6-astra', response_id: RESP_ID }));
+    db.prepare("UPDATE requests SET api_list_cost_usd = 9, pricing_status = 'priced'").run();
+    updateSettings(db, { alerts: { daily_budget_usd: 4 } });
+    const kinds = () => readWarnings(db, getSettings(db).alerts, { now, timeZone: 'UTC' }).map((w) => w.kind);
+    assert.deepEqual(kinds(), ['model', 'cost']);
+    insertRequestBatch(db, series(4, 9000, { account_id: 'old' }));
+    ['2025-01-01T04:05:06+01:00', '1969-12-31T23:30:00.000Z', 'soon', '2025-13-40T12:15:00Z'].forEach((time, i) =>
+      db.prepare('UPDATE requests SET created_at = ? WHERE id = ?').run(time, 4 + i));
+    for (const [i, value] of [123, ['x'], { a: 1 }, true, null, 'y'.repeat(5000)].entries()) {
+      const meta = JSON.stringify({ requested_model: value, message_id: value, request_id: value, thinking: value });
+      insertRequestBatch(db, [{ ...series(1, i, { account_id: `type-${i}` })[0], meta_json: meta }]);
+    }
+    assert.deepEqual(kinds(), ['model', 'cost']);
+    assert.equal(readIdentity(db, { now }).filter((r) => r.account.startsWith('type-') && r.verdict === 'none').length, 6);
+  });
+
+  await withDb('A day has 24 hours: older and future mismatches do not count', async (db) => {
+    const wrong = { requested: 'claude-opus-5-6', model_id: 'gpt-6-astra', response_id: RESP_ID };
+    for (const hours of [200, 72, 1, -3, -30]) insertRequestBatch(db, series(1, hours * 60, wrong));
+    assert.deepEqual(modelWarnings(db), []);
+    insertRequestBatch(db, series(2, 5, wrong));
+    assert.deepEqual(modelWarnings(db).map((w) => w.count), [3]);
+  });
+
+  await withDb('The newest answer counts, however often forms take turns or hops hide', async (db) => {
+    const ids = [CLAUDE_ID, CHAT_ID, RESP_ID];
+    insertRequestBatch(db, Array.from({ length: 41 }, (_, i) => ({ ...series(1, 0)[0], response_id: ids[i % 3],
+      created_at: new Date(now - 60_000 + i * 1000).toISOString() })));
+    const { requestId, lastAt } = only(db);
+    assert.equal(requestId, db.prepare('SELECT MAX(id) AS id FROM requests').get().id);
+    assert.equal(lastAt, new Date(now - 20_000).toISOString());
+    assert.equal(only(db).requests, 41);
+    db.exec('DELETE FROM requests');
+    insertRequestBatch(db, series(25, 30, { response_id: CLAUDE_ID }));
+    insertRequestBatch(db, series(6, 1, { response_id: CHAT_ID }));
+    db.exec('UPDATE requests SET merged_into_id = (SELECT MAX(id) FROM requests) WHERE id <= (SELECT MIN(id) + 24 FROM requests)');
+    assert.deepEqual([only(db).change?.from, only(db).change?.to], ['anthropic', 'chatcmpl']);
+  });
+
+  await withDb('A model group of the router never warns', async (db) => {
+    insertRequestBatch(db, series(20, 60, { combo_name: 'team', model_id: 'gpt-6-astra', response_id: RESP_ID }));
+    insertRequestBatch(db, series(6, 5, { combo_name: 'team', model_id: 'glm-5.2', response_id: CHAT_ID }));
+    assert.deepEqual(modelWarnings(db), []);
+    assert.ok(readIdentity(db, { now }).every((r) => r.verdict !== 'changed'));
+  });
+
+  await withDb('Nothing is claimed that was not seen', async (db) => {
+    const dir = path.join(sandbox, 'identity-redacted', 'project');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'a.jsonl'), `${JSON.stringify({
+      type: 'assistant', uuid: '1', sessionId: 'sess', timestamp: new Date(now - MINUTE).toISOString(),
+      message: { id: CLAUDE_ID, model: 'claude-opus-5-6', content: [{ type: 'redacted_thinking', data: 'opaque' }], usage: { input_tokens: 5, output_tokens: 9 } },
+    })}\n`);
+    await runSyncAll(db, { sources: ['claude-code'], claudeProjectsDir: path.dirname(dir), fetchLiveUsage: false });
+    assert.ok(!only(db).reasons.includes('signed'));
+    const unnamed = judgeRequest(toRequestEvent({ claimedModel: 'claude-opus-5-6', flags: [], parsed: { id: CHAT_ID } }));
+    assert.ok(unnamed.reasons.includes('named_by_tool') && !unnamed.reasons.includes('name_same'));
+    const named = judgeRequest(toRequestEvent({ claimedModel: 'claude-opus-5-6', wireModel: 'claude-opus-5-6', flags: [], parsed: { id: CLAUDE_ID } }));
+    assert.ok(named.reasons.includes('named_by_answer') && named.reasons.includes('name_same'));
+  });
+
+  await withDb('Known account facts are not written again', async (db) => {
+    const fact = { account_id: 'relay', source_tool: 'omniroute', provider: 'x', quota_5h_remaining_pct: 40, quota_5h_reset_at: '2026-12-22T20:00:00.000Z', fast_tier: false, detected_plan: 'pro' };
+    assert.equal(upsertAccountIntel(db, [fact]).updated, 1);
+    const writes = db.prepare('SELECT total_changes() AS n').get().n;
+    assert.equal(upsertAccountIntel(db, [fact]).updated, 0);
+    assert.equal(upsertAccountIntel(db, [{ account_id: 'relay', source_tool: 'omniroute' }]).updated, 0);
+    assert.equal(db.prepare('SELECT total_changes() AS n').get().n, writes);
+    for (const news of [{ quota_5h_remaining_pct: 39 }, { fast_tier: true }, { detected_plan: 'max' }]) {
+      assert.equal(upsertAccountIntel(db, [{ ...fact, quota_5h_remaining_pct: 39, ...news }]).updated, 1, JSON.stringify(news));
+      Object.assign(fact, { quota_5h_remaining_pct: 39 }, news);
+    }
+  });
+
+  await check('With masking on, no answer holds an address, and what is shown can be used', async () => {
+    const file = path.join(sandbox, 'privacy.sqlite');
+    const server = await startServer({ port: 0, dbPath: file, enableSyncLoop: false, quiet: true });
+    const base = `http://127.0.0.1:${server.ports[0]}`;
+    const call = async (route, method = 'GET', body) => {
+      const res = await fetch(base + route, { method, headers: { 'Content-Type': 'application/json' }, ...(body && { body: JSON.stringify(body) }) });
+      return res.text();
+    };
+    const stream = new AbortController();
+    try {
+      const people = ['person@example.test', 'polson@example.test'];
+      for (const [i, person] of people.entries()) {
+        const everywhere = { account_id: person, account_email: person, session_id: `agent:${person}`, title: `Mail to ${person}\nand **${person}**`,
+          workspace: `C:\\Users\\x\\${person}`, endpoint: `/v1/${person}`, provider: person, safety_identifier: person };
+        insertRequestBatch(server.db, series(6, 1, { ...everywhere, status: `error: ${person}`, status_code: 429, id: undefined }));
+        insertRequestBatch(server.db, series(4, 20, { ...everywhere, requested: `relay/${person}`, response_id: RESP_ID }));
+        insertRequestBatch(server.db, series(4, 40, { ...everywhere, requested: 'claude-opus-5-6', model_id: 'gpt-6-astra' }));
+        upsertAccountIntel(server.db, [{ account_id: person, source_tool: 'omniroute', email_or_label: person, metadata_json: { login: person, [person]: 1 } }]);
+        upsertQuotaSnapshots(server.db, [30, 15, 0].map((m) => ({ account_id: person, source_tool: 'omniroute', window_key: '5h', provider: `demo-${person}`,
+          remaining_pct: 9 + m, reset_at: new Date(now + 9e6).toISOString(), captured_at: new Date(now - m * MINUTE).toISOString(), raw_json: { person } })));
+        saveForensicCapture(server.db, { capture_id: `cap-${i}`, source_tool: 'tee-proxy', base_url: `https://x.test/${encodeURIComponent(person)}`,
+          account_id: person, requested_model: 'm', raw_excerpt: `id: ${person}` });
+      }
+      updateSettings(server.db, { privacy_mask: true });
+      const frames = [];
+      const events = await fetch(`${base}/api/stream`, { signal: stream.signal });
+      const listening = (async () => { for await (const chunk of events.body) frames.push(Buffer.from(chunk).toString()); })().catch(() => {});
+
+      const { id } = server.db.prepare('SELECT MIN(id) AS id FROM requests').get();
+      const routes = ['overview', 'overview?view=dashboard', 'requests', `requests/${id}`, 'sessions', 'swarm-trees', 'live-context', 'context-live',
+        'accounts/compare', 'accounts', 'models', 'identity', 'warnings', 'check-in', 'check-in?hours=24', 'export?format=json', 'export?format=csv',
+        'forensics/history', 'forensics/capture/cap-0', 'forensics/profiles', 'forensics/tests', 'tee/status', 'tee/snippets', 'sync/status',
+        'maintenance/stats', 'settings', 'settings/compact-snippets', 'integrations', 'health', 'auth/status', 'lan/status', `nothing/${people[0]}`];
+      const leaks = (text) => people.filter((person) => text.includes(person) || text.includes(encodeURIComponent(person)));
+      let held = 0;
+      for (const route of routes) {
+        const text = await call(`/api/${route}`);
+        assert.deepEqual(leaks(text), [], route);
+        if (!route.startsWith('export?format=csv')) JSON.parse(text);
+        if (text.includes('@example.test') || text.includes('%40example.test')) held += 1;
+        const open = `${route}${route.includes('?') ? '&' : '?'}privacyMask=1`;
+        assert.deepEqual(leaks(await call(`/api/${open}`)), [], open);
+      }
+      assert.ok(held >= 12, `the addresses really were in many answers, not only ${held}`);
+      assert.deepEqual(leaks(await call('/api/requests?privacyMask=0')), people, 'open answers stay open');
+
+      // Both people share the mask "p***n". The page can still ask for one of them, and change one of them.
+      const accounts = JSON.parse(await call('/api/accounts')).accounts.map((a) => a.account_id);
+      assert.equal(new Set(accounts).size, accounts.length, accounts.join());
+      const shown = accounts.filter((a) => a.includes('@example.test'));
+      assert.equal(shown.length, 2);
+      const { rows } = JSON.parse(await call('/api/requests?limit=50'));
+      for (const row of rows) {
+        const same = JSON.parse(await call(`/api/requests?limit=50&sessionId=${encodeURIComponent(row.session_id)}`));
+        assert.equal(same.total, 14, row.session_id);
+      }
+      const answer = await call(`/api/accounts/${encodeURIComponent(shown[1])}`, 'PATCH', { display_name: `Work ${shown[1]}` });
+      assert.deepEqual(leaks(answer), []);
+      const saved = server.db.prepare("SELECT account_id, display_name FROM accounts WHERE display_name LIKE 'Work %'").all();
+      assert.equal(saved.length, 1);
+      assert.equal(saved[0].display_name, `Work ${saved[0].account_id}`);
+      for (let i = 0; i < 50 && !frames.join('').includes('account_updated'); i++) await new Promise((resolve) => { setTimeout(resolve, 20); });
+      assert.match(frames.join(''), /account_updated/);
+      assert.deepEqual(leaks(frames.join('')), [], 'live stream');
+      stream.abort();
+      await listening;
+    } finally {
+      stream.abort();
+      await server.close();
+    }
+  });
+
+  await check('Masking leaves everything else alone', () => {
+    for (const text of ['claude-opus-4@20250514', 'npm i wiretok@latest', '@types/node', 'a @ b', '{"a":"\\n@x"}']) assert.equal(maskAddresses(text), text);
+    for (const value of ['\nbob@example.test', '\u0007bob@example.test', 'C:\\bob@example.test', '**bob@example.test**', 'bob%40example.test', 'BOB+x@Example.TEST', 'é.ö@bücher.example']) {
+      const masked = maskAddresses(JSON.stringify({ value, [value]: 1 }));
+      assert.doesNotMatch(masked, /bob@|bob%40|BOB\+x@|é\.ö@/);
+      assert.equal(resolveAddresses(JSON.parse(masked)).value, value);
+      assert.equal(maskAddresses(masked), masked, 'twice is the same');
+    }
+    const started = performance.now();
+    maskAddresses(`${'x'.repeat(1_000_000)}@`);
+    assert.ok(performance.now() - started < 1500);
+  });
+
   await check('Endpoints mask accounts, hide on request and refuse strangers', async () => {
     const file = path.join(sandbox, 'identity-api.sqlite');
     const db = openDatabase(file);
@@ -239,6 +401,21 @@ export async function exerciseIdentity(browser) {
     await line.click();
     await page.getByTestId('request-identity').getByText(/from another maker/).waitFor();
     assert.equal(await page.locator('.nav-count').textContent(), '1');
+    // What arrives while the window is hidden is on the open page as soon as it is shown again.
+    await page.goto(`${base}/requests`);
+    const total = page.getByTestId('req-table').locator('tbody tr');
+    await total.nth(3).waitFor();
+    const show = (hidden) => page.evaluate((value) => {
+      Object.defineProperty(document, 'hidden', { configurable: true, get: () => value });
+      document.dispatchEvent(new Event('visibilitychange'));
+    }, hidden);
+    await show(true);
+    await fetch(`http://127.0.0.1:${srv.ports[0]}/api/ingest`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ source_tool: 'codex', model: 'gpt-6-astra', id: 'while-hidden', input_tokens: 5, output_tokens: 1 }) });
+    await page.waitForTimeout(1500);
+    assert.equal(await total.count(), 4);
+    await show(false);
+    await total.nth(4).waitFor();
     await page.goto(`${base}/forensics`);
     const card = page.getByTestId('identity-card');
     await card.getByText('To look at: 1.', { exact: false }).waitFor();

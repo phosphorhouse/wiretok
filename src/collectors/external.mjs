@@ -160,7 +160,6 @@ export function collectClaudeCode(db, opts = {}) {
           for (const block of msg.content) {
             if (!block || typeof block !== 'object') continue;
             // Only whether it is there. The signature itself is not kept.
-            if (block.type === 'redacted_thinking') tInfo.thinking ??= 'signed';
             if (block.type === 'thinking') {
               const signed = typeof block.signature === 'string' && block.signature.length >= 64;
               tInfo.thinking = signed && tInfo.thinking !== 'unsigned' ? 'signed' : 'unsigned';

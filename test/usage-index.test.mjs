@@ -266,6 +266,26 @@ export async function runUsageIndexSuite(check) {
     }
   });
 
+  await withDb('Time alone can change an answer, and then it is sent again', async (db, file) => {
+    const server = await startServer({ port: 0, dbPath: file, enableSyncLoop: false, quiet: true });
+    const realNow = Date.now;
+    try {
+      const event = { source_tool: 'codex', account_id: 'x', model_id: 'gpt-6-astra', context_tokens: 900, context_window: 1000, input_tokens: 5 };
+      insertRequestBatch(server.db, [14.8, 2].map((minutes, i) => ({
+        ...event, dedup_key: `live-${i}`, session_id: `live-${i}`, created_at: new Date(realNow() - minutes * 60_000).toISOString() })));
+      const ask = (tag) => fetch(`http://127.0.0.1:${server.ports[0]}/api/context-live`, tag ? { headers: { 'If-None-Match': tag } } : {});
+      const first = await ask();
+      assert.equal((await first.json()).activeSessions.length, 2);
+      Date.now = () => realNow() + 30_000;
+      const later = await ask(first.headers.get('etag'));
+      assert.equal(later.status, 200);
+      assert.equal((await later.json()).activeSessions.length, 1);
+    } finally {
+      Date.now = realNow;
+      await server.close();
+    }
+  });
+
   await withDb('A word is searched as a word, also when it is "all"', async (db) => {
     insertRequestBatch(db, sampleEvents(20, now));
     for (const filters of [{ q: 'all' }, { search: 'all' }, { sessionId: 'all' }, { session_id: 'all' }]) {
@@ -309,17 +329,15 @@ export async function runUsageIndexSuite(check) {
     const other = new DatabaseSync(file);
     try {
       const ask = async (route, tag) => fetch(`http://127.0.0.1:${server.ports[0]}${route}`, tag ? { headers: { 'If-None-Match': tag } } : {});
-      for (const route of ['/api/overview?view=dashboard', '/api/context-live', '/api/accounts/compare', '/api/check-in']) {
-        // The minute belongs to the tag, so a test that crosses one asks again.
-        let first, again;
-        for (let i = 0; i < 2 && again?.status !== 304; i++) {
-          first = await ask(route);
-          assert.equal(first.status, 200);
-          again = await ask(route, first.headers.get('etag'));
-        }
+      for (const route of ['/api/overview?view=dashboard', '/api/context-live', '/api/accounts/compare', '/api/identity']) {
+        const first = await ask(route);
+        assert.equal(first.status, 200);
+        const again = await ask(route, first.headers.get('etag'));
         assert.equal(again.status, 304, route);
         assert.equal(await again.text(), '');
-        other.exec('UPDATE requests SET output_tokens = output_tokens + 1 WHERE id = 1');
+        assert.equal((await ask(`${route}${route.includes('?') ? '&' : '?'}privacyMask=0`, first.headers.get('etag'))).status, 200, 'masked and open answers differ');
+        other.exec("UPDATE requests SET output_tokens = output_tokens + 1, context_tokens = context_tokens + 7, model_id = model_id || 'x'");
+        other.exec("UPDATE sessions SET title = COALESCE(title, '') || 'x'");
         assert.equal((await ask(route, first.headers.get('etag'))).status, 200, `${route} after another process wrote`);
       }
       const whole = await (await ask('/api/overview')).json();

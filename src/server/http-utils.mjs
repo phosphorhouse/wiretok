@@ -1,6 +1,7 @@
 /**
  * Wiretok — HTTP Static Asset Server, Security Headers, Safe Body Parser, and SSE Broadcast Hub.
  */
+import { maskAddresses } from './privacy.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -60,9 +61,12 @@ function getPreloadJs() {
   return cachedPreloadJs;
 }
 
+/** Every answer passes here. The server sets `maskAddresses` on the response for a masked viewer. */
+const outgoing = (res, text) => (res.maskAddresses ? maskAddresses(text) : text);
+
 export function sendJson(res, status, data, extraHeaders = {}) {
   if (res.writableEnded) return;
-  const body = JSON.stringify(data);
+  const body = outgoing(res, JSON.stringify(data));
   res.writeHead(status, {
     ...SECURITY_HEADERS,
     'Content-Type': 'application/json; charset=utf-8',
@@ -75,7 +79,7 @@ export function sendJson(res, status, data, extraHeaders = {}) {
 export function sendProblem(res, status, title, detail, extra = {}, extraHeaders = {}) {
   if (res.writableEnded) return;
   const safeDetail = detail || title;
-  const body = JSON.stringify({
+  const body = outgoing(res, JSON.stringify({
     type: `https://httpstatuses.com/${status}`,
     title,
     status,
@@ -83,7 +87,7 @@ export function sendProblem(res, status, title, detail, extra = {}, extraHeaders
     ok: false,
     error: safeDetail,
     ...extra,
-  });
+  }));
   res.writeHead(status, {
     ...SECURITY_HEADERS,
     'Content-Type': 'application/problem+json; charset=utf-8',
@@ -101,7 +105,7 @@ export function sendText(res, status, text, contentType = 'text/plain; charset=u
     'Cache-Control': 'no-store',
     ...extraHeaders,
   });
-  res.end(text);
+  res.end(outgoing(res, text));
 }
 
 /**
@@ -317,7 +321,7 @@ export function createSseHub(heartbeatMs = 15000, maxClients = 16, hubOpts = {})
     const safeInitial =
       connectPayload && typeof connectPayload === 'object' ? connectPayload : {};
     res.write(
-      `event: connected\ndata: ${JSON.stringify({ ts: new Date().toISOString(), ...safeInitial })}\n\n`
+      `event: connected\ndata: ${maskAddresses(JSON.stringify({ ts: new Date().toISOString(), ...safeInitial }))}\n\n`
     );
     clients.set(res, { isLan });
     notifyChange();
@@ -353,14 +357,14 @@ export function createSseHub(heartbeatMs = 15000, maxClients = 16, hubOpts = {})
           lanFrameResolved = true;
           const redacted = transformForLan(eventName, payload);
           if (redacted !== null && redacted !== undefined && typeof redacted === 'object') {
-            lanFrame = `event: ${eventName}\ndata: ${JSON.stringify({ ts, ...redacted })}\n\n`;
+            lanFrame = `event: ${eventName}\ndata: ${maskAddresses(JSON.stringify({ ts, ...redacted }))}\n\n`;
           }
         }
         if (lanFrame === null) continue;
         frame = lanFrame;
       } else {
         if (localFrame === null) {
-          localFrame = `event: ${eventName}\ndata: ${JSON.stringify({ ts, ...payload })}\n\n`;
+          localFrame = `event: ${eventName}\ndata: ${maskAddresses(JSON.stringify({ ts, ...payload }))}\n\n`;
         }
         frame = localFrame;
       }
