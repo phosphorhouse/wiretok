@@ -1,7 +1,7 @@
 /**
  * Wiretok — HTTP Static Asset Server, Security Headers, Safe Body Parser, and SSE Broadcast Hub.
  */
-import { maskAddresses } from './privacy.mjs';
+import { maskPrivateText } from './privacy.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -62,7 +62,7 @@ function getPreloadJs() {
 }
 
 /** Every answer passes here. The server sets `maskAddresses` on the response for a masked viewer. */
-const outgoing = (res, text) => (res.maskAddresses ? maskAddresses(text) : text);
+const outgoing = (res, text) => (res.maskAddresses ? maskPrivateText(text) : text);
 
 export function sendJson(res, status, data, extraHeaders = {}) {
   if (res.writableEnded) return;
@@ -321,7 +321,7 @@ export function createSseHub(heartbeatMs = 15000, maxClients = 16, hubOpts = {})
     const safeInitial =
       connectPayload && typeof connectPayload === 'object' ? connectPayload : {};
     res.write(
-      `event: connected\ndata: ${maskAddresses(JSON.stringify({ ts: new Date().toISOString(), ...safeInitial }))}\n\n`
+      `event: connected\ndata: ${maskPrivateText(JSON.stringify({ ts: new Date().toISOString(), ...safeInitial }))}\n\n`
     );
     clients.set(res, { isLan });
     notifyChange();
@@ -357,14 +357,14 @@ export function createSseHub(heartbeatMs = 15000, maxClients = 16, hubOpts = {})
           lanFrameResolved = true;
           const redacted = transformForLan(eventName, payload);
           if (redacted !== null && redacted !== undefined && typeof redacted === 'object') {
-            lanFrame = `event: ${eventName}\ndata: ${maskAddresses(JSON.stringify({ ts, ...redacted }))}\n\n`;
+            lanFrame = `event: ${eventName}\ndata: ${maskPrivateText(JSON.stringify({ ts, ...redacted }))}\n\n`;
           }
         }
         if (lanFrame === null) continue;
         frame = lanFrame;
       } else {
         if (localFrame === null) {
-          localFrame = `event: ${eventName}\ndata: ${maskAddresses(JSON.stringify({ ts, ...payload }))}\n\n`;
+          localFrame = `event: ${eventName}\ndata: ${maskPrivateText(JSON.stringify({ ts, ...payload }))}\n\n`;
         }
         frame = localFrame;
       }

@@ -8,6 +8,7 @@ import path from 'node:path';
 import { checkInStart } from './check-in.mjs';
 import { pickStreamTelemetry } from '../forensics/fingerprint-engine.mjs';
 import { deepScrubSecrets } from '../forensics/redaction.mjs';
+import { maskPrivateText } from '../server/privacy.mjs';
 import {
   DATA_DIR,
   DB_PATH,
@@ -2429,25 +2430,27 @@ function maybeMaskAccountFields(obj, privacyMask, maskAccountIdDirectly = false)
   if (out.safety_identifier) {
     out.safety_identifier = maskIdentifier(out.safety_identifier);
   }
-  if (out.workspace && typeof out.workspace === 'string') {
-    out.workspace = maskWorkspacePath(out.workspace);
+  for (const field of ['endpoint', 'base_url']) {
+    if (out[field]) out[field] = String(out[field]).replace(/[?#].*$/s, '').replace(/\/\/[^/@]*@/, '//');
   }
-  if (out.title && typeof out.title === 'string') {
-    out.title = maskWorkspacePath(out.title);
-  }
-  if (out.endpoint) {
-    out.endpoint = String(out.endpoint).replace(/[?#].*$/s, '').replace(/\/\/[^/@]*@/, '//');
-  }
-  for (const field of ['meta_json', 'metadata_json', 'raw_json']) {
-    if (typeof out[field] === 'string') out[field] = maskDetails(out[field]);
-  }
-  if (out.meta) out.meta = safeJsonParse(maskDetails(JSON.stringify(out.meta)), null);
-  return out;
+  return Object.fromEntries(Object.entries(out).map(([field, value]) => [field, maskField(field, value)]));
 }
+
+/** Paths lose the user name in every field, stored details also lose keys and logins. */
+function maskField(field, value) {
+  if (typeof value === 'string') return field.endsWith('_json') ? maskDetails(value) : maskWorkspacePath(value);
+  return value && DETAILS.has(field) ? safeJsonParse(maskDetails(JSON.stringify(value)), null) : value;
+}
+
+const DETAILS = new Set(['meta', 'headers', 'analysis', 'attribution']);
+const SECRET_NAME = /secret|passw|credential|authorization|cookie|(?:api|private|access)[-_]?key|token$/i;
 
 /** Stored details as JSON text, without keys and without the user name in a path. */
 function maskDetails(text) {
-  return JSON.stringify(deepScrubSecrets(safeJsonParse(text, text)))
+  const open = (field, value) => (typeof value === 'string' && SECRET_NAME.test(field) ? undefined : value);
+  return JSON.stringify(deepScrubSecrets(safeJsonParse(text, text)), open)
+    .replace(/(https?:\/\/)[^/\s"@]*@/gi, '$1')
+    .replace(/(https?:\/\/[^\s"?#]*)[?#][^\s"\\]*/gi, '$1')
     .replace(/((?:[A-Z]:|[\\/])[\\/]*(?:Users|home)[\\/]+)[^\\/"]+/gi, '$1<user>');
 }
 
@@ -4828,6 +4831,11 @@ function escapeCsvCell(val) {
  * @param {'csv'|'json'} [format='json']
  */
 export function exportData(db, filters = {}, format = 'json') {
+  const text = buildExport(db, filters, format);
+  return (filters.privacyMask ?? getSettings(db).privacyMask) ? maskPrivateText(text) : text;
+}
+
+function buildExport(db, filters, format) {
   const fmt = String(format || filters.format || 'json').toLowerCase();
   const settings = getSettings(db);
   const privacyMask =

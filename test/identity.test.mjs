@@ -1,17 +1,19 @@
 /** What stored requests say about a model, and the few warnings that follow from it. */
 import { sandbox } from './isolated-home.mjs';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import {
-  closeDatabase, getOverview, getRequestById, getSettings, hideWarning, listRequests, saveForensicCapture, insertRequestBatch, openDatabase,
+  closeDatabase, exportData, getOverview, getRequestById, getSettings, hideWarning, listRequests, saveForensicCapture, insertRequestBatch, openDatabase,
   readIdentity, readWarnings, updateSettings, upsertAccountIntel, upsertQuotaSnapshots,
 } from '../src/db/index.mjs';
 import { runSyncAll } from '../src/collectors/index.mjs';
+import { getForensicCaptureById } from '../src/db/queries.mjs';
 import { compareNames, describeId, judgeRequest } from '../src/forensics/passive-judge.mjs';
 import { toRequestEvent } from '../src/forensics/fingerprint-engine.mjs';
-import { maskAddresses, resolveAddresses } from '../src/server/privacy.mjs';
+import { maskAddresses, maskPrivateText, resolveAddresses } from '../src/server/privacy.mjs';
 import { startServer } from '../src/server/server.mjs';
 
 const CLAUDE_ID = 'msg_01AbCdEfGhJkLmNpQrStUvWx';
@@ -283,6 +285,47 @@ export async function runIdentitySuite(check) {
     assert.equal(getRequestById(db, id, { privacyMask: true }).meta.message_id, 'kept');
   });
 
+  await check('With masking on, captures, exports and the command line show no address, key or user name', async () => {
+    const file = path.join(sandbox, 'private-text.sqlite');
+    const db = openDatabase(file);
+    const key = `sk-proj-${'fakeWiretokOnly0123456789'.repeat(2)}`;
+    const person = 'person+work@example.test';
+    const home = 'C:\\Users\\alice\\demo';
+    const hidden = ['person+', encodeURIComponent('person+work'), 'person%2', key, 'alice', 'in-the-query', 'in-the-login', 'in-a-field', 'dXNlcjpwYXNz', 'ghp_0123'];
+    const inside = JSON.stringify({ note: `at ${home}\n${key}`, url: 'https://me:in-the-login@relay.test/v1?key=in-the-query', api_secret: 'in-a-field',
+      custom: 'Basic dXNlcjpwYXNz', pat: `ghp_${'0123456789'.repeat(4)}` });
+    const none = (text, where) => { for (const word of hidden) assert.ok(!text.includes(word), `${where} shows ${word}`); };
+    try {
+      insertRequestBatch(db, series(6, 1, { account_id: person, session_id: `run:${person}:${key}`, title: `Fix ${home} with ${key}`,
+        endpoint: `/v1/${encodeURIComponent(person)}?key=in-the-query`, status: `error: ${key} ${home}`, status_code: 429 }));
+      db.prepare('UPDATE requests SET meta_json = ?').run(inside);
+      upsertQuotaSnapshots(db, [{ account_id: person, source_tool: 'omniroute', window_key: '5h', provider: 'demo', remaining_pct: 9, captured_at: new Date(now).toISOString() }]);
+      saveForensicCapture(db, { capture_id: 'cap', source_tool: 'tee-proxy', base_url: 'https://me:in-the-login@relay.test/v1?key=in-the-query', account_id: person, requested_model: 'm' });
+      db.prepare('UPDATE sse_forensics SET headers_json = ?, analysis_json = ?, attribution_json = ?').run(inside, inside, inside);
+      for (const maskAccountIdDirectly of [true, false]) none(maskPrivateText(JSON.stringify(getForensicCaptureById(db, 'cap', { privacyMask: true, maskAccountIdDirectly }))), 'capture');
+      for (const format of ['json', 'csv']) none(exportData(db, {}, format), format);
+      const run = (...args) => execFileSync(process.execPath, ['--no-warnings', 'bin/wiretok.mjs', ...args, '--db', file], { encoding: 'utf8', windowsHide: true });
+      for (const args of [['export'], ['export', '--format', 'csv'], ['accounts', '--json'], ['today', '--json'], ['status', '--json'], ['accounts']]) none(run(...args), args.join(' '));
+      updateSettings(db, { privacy_mask: false });
+      assert.ok(run('export').includes(person), 'open exports stay open');
+      updateSettings(db, { privacy_mask: true });
+    } finally {
+      closeDatabase(db, file);
+    }
+    const server = await startServer({ port: 0, dbPath: file, enableSyncLoop: false, quiet: true });
+    try {
+      const routes = ['requests', 'requests/1', 'overview', 'sessions', 'warnings', 'accounts', 'live-context', 'forensics/history', 'forensics/capture/cap', 'export?format=json', 'export?format=csv'];
+      const read = async (route) => {
+        const res = await fetch(`http://127.0.0.1:${server.ports[0]}/api/${route}`, { signal: AbortSignal.timeout(30000) });
+        assert.equal(res.status, 200, route);
+        return res.text();
+      };
+      for (const route of routes) none(await read(route), route);
+    } finally {
+      await server.close();
+    }
+  });
+
   await check('The first warnings are read while another process writes', () => {
     const file = path.join(sandbox, 'busy-warnings.sqlite');
     const db = openDatabase(file);
@@ -309,7 +352,7 @@ export async function runIdentitySuite(check) {
     };
     const stream = new AbortController();
     try {
-      const people = ['person@example.test', 'polson@example.test', 'person@123mail.test', 'person@latest.test'];
+      const people = ['person@example.test', 'polson@example.test', 'person@123mail.test', 'person@latest.test', 'person+work@123mail.test', 'per.son_x@123mail.xn--p1ai'];
       for (const [i, person] of people.entries()) {
         const everywhere = { account_id: person, account_email: person, session_id: `agent:${person}`, title: `Mail to ${person}\nand **${person}**`,
           workspace: `C:\\Users\\x\\${person}`, endpoint: `/v1/${person}`, provider: person, safety_identifier: person };

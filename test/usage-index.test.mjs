@@ -189,6 +189,7 @@ export async function runUsageIndexSuite(check) {
     insertRequestBatch(db, sampleEvents(300, now));
     build(db);
     db.exec("UPDATE usage_slots SET cells = substr(cells, 1, 20) WHERE slot % 2 = 0; UPDATE usage_slots SET cells = 'null' WHERE slot % 5 = 0");
+    db.exec(`UPDATE usage_slots SET cells = '[null, []]' WHERE slot % 7 = 0; UPDATE usage_slots SET cells = '[{"bad": null}, []]' WHERE slot % 11 = 0`);
     assertSameAsSql(db, now, 'damaged');
   });
 

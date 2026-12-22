@@ -32,6 +32,7 @@ import {
   getIntegrationStatusLive,
 } from '../src/integrations/integrator.mjs';
 import { DEFAULT_LAN_PORT } from '../src/server/lan-auth.mjs';
+import { maskPrivateText } from '../src/server/privacy.mjs';
 import { startServer } from '../src/server/server.mjs';
 
 const BOOLEAN_FLAGS = new Set([
@@ -661,6 +662,10 @@ async function main() {
   }
 
   const db = dbApi.openDatabase(flags.db);
+  if (dbApi.getSettings(db).privacyMask) {
+    const print = console.log;
+    console.log = (...parts) => print(...parts.map((part) => (typeof part === 'string' ? maskPrivateText(part) : part)));
+  }
 
   try {
     switch (command) {
