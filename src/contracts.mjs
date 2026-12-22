@@ -310,9 +310,9 @@ export function normalizeModelId(rawModel) {
     .replace(/-\d{8}$/, '')
     .replace(/-(xhigh|high|medium|low)$/i, '');
 
-  if (m.startsWith('orchestrator-carbon')) return 'gemini-4-carbon';
-  if (m.startsWith('orchestrator-neon')) return 'gemini-4-neon';
-  if (m.startsWith('orchestrator-argon')) return 'gemini-4-argon';
+  if (m === 'orchestrator-carbon') return 'gemini-4-carbon';
+  if (m === 'orchestrator-neon') return 'gemini-4-neon';
+  if (m === 'orchestrator-argon') return 'gemini-4-argon';
   return m || 'unknown';
 }
 

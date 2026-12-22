@@ -589,7 +589,7 @@ export function parseJsonSafe(s) {
 /* Model id resolution                                                 */
 /* ------------------------------------------------------------------ */
 
-const VARIANT_SUFFIXES = ['xhigh', 'high', 'medium', 'low', 'minimal', 'max', 'free', 'x-c', 'thinking', 'standard', 'request', 'antigravity'];
+const VARIANT_SUFFIXES = ['xhigh', 'high', 'medium', 'low', 'minimal', 'max', 'x-c', 'request', 'antigravity'];
 
 export function knownModelSet(db) {
   const set = new Set(SEED_MODELS.map((m) => m.model_id));
@@ -609,7 +609,7 @@ export function splitEffort(raw) {
 
 /**
  * Resolve a raw model slug / display name to a canonical model_id.
- * Handles "Gemini 4 Argon (Medium)", "gemini-4-hydrogen-xhigh", "gpt-6-astra-max", "deepseek-v4.1-flash-free", "kr/claude-...".
+ * Handles "Gemini 4 Argon (Medium)", "gemini-4-hydrogen-xhigh", "gpt-6-astra-max", "kr/claude-...".
  * Returns { model_id, effort }.
  */
 export function resolveModel(raw, known) {
@@ -628,8 +628,8 @@ export function resolveModel(raw, known) {
   }
   let id = normalizeModelId(s);
   if (known?.has(id)) return { model_id: id, effort: effort || realEffort(s, id) };
-  // Strip up to four variant/tier suffixes (…-max, …-free, …-request-antigravity). Stop as soon as a known model appears;
-  // if none is known, still use the stripped base so variants of one model share a single pricing row.
+  // Strip known effort and harness suffixes only when the base model exists;
+  // otherwise preserve the full slug so new variants do not inherit a sibling price.
   let cur = id;
   let eff = effort;
   const suffixRe = new RegExp(`-(${VARIANT_SUFFIXES.join('|')})$`, 'i');
@@ -640,7 +640,6 @@ export function resolveModel(raw, known) {
     cur = cur.slice(0, -m[0].length);
     if (known?.has(cur)) return { model_id: cur, effort: eff };
   }
-  if (cur !== id) return { model_id: cur, effort: eff };
   return { model_id: id, effort: effort || realEffort(s, id) };
 }
 

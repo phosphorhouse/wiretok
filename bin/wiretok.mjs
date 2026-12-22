@@ -105,7 +105,7 @@ function parseArgs(argv) {
 }
 
 function fmtNum(val, decimals = 0) {
-  const n = Number(val);
+  const n = val == null ? NaN : Number(val);
   if (!Number.isFinite(n)) return '—';
   return n.toLocaleString('en-US', {
     minimumFractionDigits: decimals,
@@ -114,7 +114,7 @@ function fmtNum(val, decimals = 0) {
 }
 
 function fmtTok(val) {
-  const n = Number(val);
+  const n = val == null ? NaN : Number(val);
   if (!Number.isFinite(n)) return '—';
   const a = Math.abs(n);
   if (a >= 1e9) return `${(n / 1e9).toFixed(2)}B`;
@@ -124,7 +124,7 @@ function fmtTok(val) {
 }
 
 function fmtUsd(val, fx = DEFAULT_FX_USD_TRY, withTry = false) {
-  const n = Number(val);
+  const n = val == null ? NaN : Number(val);
   if (!Number.isFinite(n)) return '—';
   const decimals = Math.abs(n) > 0 && Math.abs(n) < 0.05 ? 4 : 2;
   const usdStr = `$${n.toFixed(decimals)}`;
@@ -734,10 +734,10 @@ async function main() {
           const active = activeList.find(
             (s) => (s.latest_context_tokens || s.peak_context_tokens || 0) > 0
           );
-          const ctxPct = active ? `${Number(active.utilization_pct || 0).toFixed(0)}%` : '0%';
+          const ctxPct = active?.utilization_pct != null ? `${active.utilization_pct.toFixed(0)}%` : '--';
           const k = ov.kpis;
           console.log(
-            `Wiretok(${era}): ${fmtTok(k.totalTokens)} tok | ${fmtUsd(k.apiListCostUsd, fx, true)} | Ctx ${ctxPct} | Cache ${k.cacheHitPct}%`
+            `Wiretok(${era}): ${fmtTok(k.totalTokens)} tok | ${fmtUsd(k.apiListCostUsd, fx, true)}${k.unpriced_requests ? ' (partial)' : ''} | Ctx ${ctxPct} | Cache ${k.cacheHitPct}%`
           );
           break;
         }
@@ -755,6 +755,7 @@ async function main() {
           `Tokens:                ${fmtTok(k.totalTokens)} (in ${fmtTok(k.inputTokens)} | cache_read ${fmtTok(k.cacheReadTokens)} | cache_write ${fmtTok(k.cacheWriteTokens)} | out ${fmtTok(k.outputTokens)} | reason ${fmtTok(k.reasoningTokens)})`
         );
         console.log(`Cache Hit Ratio:       ${k.cacheHitPct}%`);
+        if (k.unpriced_requests) console.log(`Missing list prices: ${k.unpriced_requests} requests`);
         console.log(`API Liste Ederi:       ${fmtUsd(k.apiListCostUsd, fx, true)}`);
         console.log(`Effective Paid:        ${fmtUsd(k.effectivePaidUsd, fx, true)} (sub ${fmtUsd(k.subscriptionFeesUsd)} + api ${fmtUsd(k.billedCostUsd)})`);
         console.log(`Liste Ederi Carpani:   ${k.listValueMultiplier !== null ? `${k.listValueMultiplier}x` : '—'}`);
@@ -778,6 +779,10 @@ async function main() {
         const liveList = ov.activeSessions || ov.activeContextSessions || [];
         if (liveList.length) {
           const top = liveList[0];
+          if (!top.effective_context_window) {
+            console.log(`Latest Active Context: ${top.source_tool} ${fmtTok(top.latest_context_tokens)} tokens (limit unknown)`);
+            break;
+          }
           const etaTxt =
             top.turns_until_compaction_eta !== null && top.turns_until_compaction_eta !== undefined
               ? ` | ETA ~${top.turns_until_compaction_eta} turns`
@@ -810,6 +815,7 @@ async function main() {
         console.log(`=== Wiretok Today (since ${fromIso}) ===`);
         console.log(`Requests:        ${fmtNum(k.totalRequests)}`);
         console.log(`Total Tokens:    ${fmtTok(k.totalTokens)} (Cache Hit ${k.cacheHitPct}%)`);
+        if (k.unpriced_requests) console.log(`Missing list prices: ${k.unpriced_requests} requests`);
         console.log(`API Liste Ederi: ${fmtUsd(k.apiListCostUsd, fx, true)}`);
         console.log(`Cache Savings:   ${fmtUsd(k.totalSavingsUsd, fx, true)}`);
         console.log(`Avg $/Request:   ${fmtUsd(k.avgCostPerRequestUsd)}`);
@@ -866,7 +872,7 @@ async function main() {
           [
             { label: 'Model', get: (m) => m.model_id },
             { label: 'Provider', get: (m) => m.provider },
-            { label: 'Ctx', right: true, get: (m) => fmtTok(m.context_window) },
+            { label: 'Ctx', right: true, get: (m) => fmtTok(m.context_window || null) },
             { label: 'In/1M', right: true, get: (m) => `$${m.input_per_1m}` },
             { label: 'Out/1M', right: true, get: (m) => `$${m.output_per_1m}` },
             { label: 'CR/1M', right: true, get: (m) => `$${m.cache_read_per_1m}` },
@@ -888,13 +894,13 @@ async function main() {
         }
         printTable(
           [
-            { label: 'Created', get: (r) => String(r.created_at || '').slice(0, 19).replace('T', ' ') },
+            { label: 'Created (UTC)', get: (r) => String(r.created_at || '').slice(0, 19).replace('T', ' ') },
             { label: 'Tool', get: (r) => r.source_tool },
             { label: 'Model', get: (r) => r.model_id },
             { label: 'In', right: true, get: (r) => fmtTok(r.input_tokens) },
             { label: 'CR', right: true, get: (r) => fmtTok(r.cache_read_tokens) },
             { label: 'Out', right: true, get: (r) => fmtTok(r.output_tokens) },
-            { label: 'Ctx%', right: true, get: (r) => `${r.context_pct ?? 0}%` },
+            { label: 'Ctx%', right: true, get: (r) => r.context_pct == null ? '--' : `${r.context_pct}%` },
             { label: 'TTFT', right: true, get: (r) => (r.ttft_ms != null ? `${Math.round(r.ttft_ms)}ms` : '—') },
             { label: 'API List', right: true, get: (r) => fmtUsd(r.api_list_cost_usd) },
           ],
@@ -918,8 +924,8 @@ async function main() {
             { label: 'Tool', get: (s) => s.source_tool },
             { label: 'Title', get: (s) => String(s.title || s.session_id).slice(0, 32) },
             { label: 'Reqs', right: true, get: (s) => fmtNum(s.total_requests) },
-            { label: 'Ctx', right: true, get: (s) => `${fmtTok(s.latest_context_tokens)}/${fmtTok(s.context_window)}` },
-            { label: 'Ctx%', right: true, get: (s) => `${s.utilization_pct}%` },
+            { label: 'Ctx', right: true, get: (s) => `${fmtTok(s.latest_context_tokens)}/${fmtTok(s.context_window || null)}` },
+            { label: 'Ctx%', right: true, get: (s) => s.utilization_pct == null ? '--' : `${s.utilization_pct}%` },
             { label: 'API List', right: true, get: (s) => fmtUsd(s.total_api_list_cost_usd) },
           ],
           res.items
@@ -957,9 +963,9 @@ async function main() {
             { label: 'Session', get: (s) => String(s.title || s.session_id).slice(0, 28) },
             { label: 'Tool', get: (s) => s.source_tool },
             { label: 'Model', get: (s) => s.model_id || s.primary_model_id || 'unknown' },
-            { label: 'Occupancy', right: true, get: (s) => `${fmtTok(s.latest_context_tokens)}/${fmtTok(s.effective_context_window ?? s.context_window)}` },
+            { label: 'Occupancy', right: true, get: (s) => `${fmtTok(s.latest_context_tokens)}/${fmtTok(s.effective_context_window || null)}` },
             { label: 'Instr/Conv/Free', right: true, get: (s) => `${fmtTok(s.instructions_tokens)}/${fmtTok(s.conversation_tokens)}/${fmtTok(s.free_tokens)}` },
-            { label: 'Ctx%', right: true, get: (s) => `${s.utilization_pct}%` },
+            { label: 'Ctx%', right: true, get: (s) => s.utilization_pct == null ? '--' : `${s.utilization_pct}%` },
             { label: 'ETA', right: true, get: (s) => (s.turns_until_compaction_eta != null ? `~${s.turns_until_compaction_eta}t` : '-') },
             { label: 'Cache%', right: true, get: (s) => `${s.cache_hit_pct}%` },
             { label: 'Alert', get: (s) => (s.warning_level === 'critical' ? 'CRITICAL (/compact)' : s.warning_level === 'warning' ? 'WARN (/compact)' : 'ok') },

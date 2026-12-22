@@ -454,7 +454,7 @@ export function collectOmniroute(db, opts = {}) {
         cache_write_tokens: cacheWrite,
         reasoning_tokens: reasoning,
         compressed_tokens: numOrNull(cl.tokens_compressed),
-        context_tokens: inTok + cacheRead,
+        context_tokens: inTok + cacheRead + cacheWrite,
         context_window: ctxWindow.get(model_id) ?? null,
         ttft_ms,
         ttfr_ms,

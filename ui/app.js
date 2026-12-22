@@ -295,7 +295,7 @@ async function loadLive() {
 
 async function loadOverview() {
   try {
-    const ov = await get('/api/overview', filterParams());
+    const ov = await get('/api/overview', { ...filterParams(), timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone });
     setData('overview', ov);
     if (state.prefs.era === 'all') setData('heat', ov.heatmap || ov.timeseries || []);
   } catch (err) {
@@ -308,7 +308,7 @@ async function loadHeat(force = false) {
   if (state.prefs.era === 'all') return;
   if (!force && Date.now() - heatLoadedAt < 300000 && state.data.heat) return;
   try {
-    const ov = await get('/api/overview', { privacyMask: state.prefs.privacy ? 1 : 0 });
+    const ov = await get('/api/overview', { timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone, privacyMask: state.prefs.privacy ? 1 : 0 });
     heatLoadedAt = Date.now();
     setData('heat', ov.heatmap || ov.timeseries || []);
     return ov;

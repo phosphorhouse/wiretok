@@ -1067,7 +1067,8 @@ export async function startServer(opts = {}) {
           filters.maskAccountIdDirectly = true;
         }
         const days = filters.days ?? 371;
-        const ov = dbApi.getOverview(db, { ...filters, days });
+        const timeZone = reqUrl.searchParams.get('timeZone')?.slice(0, 80);
+        const ov = dbApi.getOverview(db, { ...filters, days, timeZone });
         const settings = dbApi.getSettings(db);
         const activeSessions = ov.activeSessions || ov.activeContextSessions || [];
         const recentSessions = ov.recentSessions || [];

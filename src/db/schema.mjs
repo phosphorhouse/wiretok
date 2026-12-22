@@ -426,6 +426,15 @@ export function runV03Migrations(db, now = new Date().toISOString(), opts = {}) 
  */
 export function runV04Migrations(db, now = new Date().toISOString(), opts = {}) {
   const reqCols = new Set(db.prepare('PRAGMA table_info(requests)').all().map((c) => c.name));
+  // Existing cost columns are NOT NULL. Distinguish missing quotes from real zeros
+  // without rewriting historical estimates when a catalog changes.
+  if (!reqCols.has('pricing_status')) {
+    db.exec("ALTER TABLE requests ADD COLUMN pricing_status TEXT NOT NULL DEFAULT 'legacy'");
+  }
+  const sessionCols = db.prepare('PRAGMA table_info(sessions)').all();
+  if (!sessionCols.some(c => c.name === 'reported_context_window')) {
+    db.exec('ALTER TABLE sessions ADD COLUMN reported_context_window INTEGER');
+  }
   if (!reqCols.has('queue_wait_ms')) {
     db.exec('ALTER TABLE requests ADD COLUMN queue_wait_ms REAL');
   }

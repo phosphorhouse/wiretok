@@ -6,6 +6,7 @@
  */
 import { parseJson, realUserProfile, sandbox, uiCraftCli as UI_CRAFT_CLI } from './isolated-home.mjs';
 import { runV03RegressionSuite } from './v03-regression.test.mjs';
+import { runUsageSuite } from './usage.test.mjs';
 import { runV04TimingSseSuite } from './v04-timing-sse.test.mjs';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
@@ -1246,6 +1247,7 @@ try {
   await runV03RegressionSuite((name, fn) => runCheck('v0.3', name, fn));
 
   console.log('\n[Suite 7] v0.4 timing and SSE Lab');
+  await runUsageSuite((name, fn) => runCheck('usage', name, fn));
   await runV04TimingSseSuite((name, fn) => runCheck('v0.4', name, fn));
 
 } finally {

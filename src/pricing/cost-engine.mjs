@@ -6,20 +6,6 @@ import { SEED_MODELS, normalizeModelId } from '../contracts.mjs';
 
 const SEED_MAP = new Map(SEED_MODELS.map((m) => [m.model_id, m]));
 
-const FALLBACK_MODEL = {
-  model_id: 'unknown',
-  provider: 'unknown',
-  display_name: 'Unknown Model',
-  context_window: 1000000,
-  input_per_1m: 2.0,
-  output_per_1m: 10.0,
-  cache_read_per_1m: 0.2,
-  cache_write_per_1m: 2.5,
-  reasoning_per_1m: 10.0,
-  request_fee_usd: 0,
-  credit_multiplier: 1.0,
-};
-
 function roundCost(n) {
   const v = Number(n);
   if (!Number.isFinite(v)) return 0;
@@ -42,13 +28,7 @@ export function resolveModelPricing(rawModel, modelRowOrMap) {
     }
   }
   if (SEED_MAP.has(normId)) return SEED_MAP.get(normId);
-  // Fuzzy prefix match against SEED_MODELS
-  for (const m of SEED_MODELS) {
-    if (normId.startsWith(m.model_id) || m.model_id.startsWith(normId)) {
-      return m;
-    }
-  }
-  return { ...FALLBACK_MODEL, model_id: normId };
+  return { model_id: normId, provider: 'unknown', context_window: 0, input_per_1m: null, output_per_1m: null };
 }
 
 /**
@@ -87,15 +67,21 @@ export function computeRequestCost(event = {}, modelRow = null, accountRow = nul
   if (event.uncached_input_tokens !== undefined && event.uncached_input_tokens !== null) {
     uncachedInputTokens = Math.max(0, Math.round(Number(event.uncached_input_tokens) || 0));
   } else if (event.input_includes_cache === true) {
-    uncachedInputTokens = Math.max(0, inputTokens - cacheReadTokens);
+    uncachedInputTokens = Math.max(0, inputTokens - cacheReadTokens - cacheWriteTokens);
   } else {
     uncachedInputTokens = inputTokens;
   }
 
-  const inputPer1M = Number(model.input_per_1m ?? 2.0);
-  const outputPer1M = Number(model.output_per_1m ?? 10.0);
-  const cacheReadPer1M = Number(model.cache_read_per_1m ?? inputPer1M * 0.1);
-  const cacheWritePer1M = Number(model.cache_write_per_1m ?? inputPer1M * 1.25);
+  // Collectors emit disjoint buckets. API usage may include cache and reasoning
+  // inside the input and output totals, respectively. Split them only once.
+  const visibleOutput = event.reasoning_included_in_output ? Math.max(0, outputTokens - reasoningTokens) : outputTokens;
+  const priced = model.input_per_1m != null && model.output_per_1m != null &&
+    (!cacheReadTokens || model.cache_read_per_1m != null) &&
+    (!cacheWriteTokens || model.cache_write_per_1m != null);
+  const inputPer1M = Number(model.input_per_1m);
+  const outputPer1M = Number(model.output_per_1m);
+  const cacheReadPer1M = Number(model.cache_read_per_1m ?? 0);
+  const cacheWritePer1M = Number(model.cache_write_per_1m ?? 0);
   const reasoningPer1M = Number(model.reasoning_per_1m ?? outputPer1M);
   const requestFeeUsd = roundCost(event.request_fee_usd ?? model.request_fee_usd ?? 0);
   const creditMultiplier = Number(event.credit_multiplier ?? model.credit_multiplier ?? 1.0);
@@ -103,10 +89,8 @@ export function computeRequestCost(event = {}, modelRow = null, accountRow = nul
   const inputCostUsd = (uncachedInputTokens / 1e6) * inputPer1M;
   const cacheReadCostUsd = (cacheReadTokens / 1e6) * cacheReadPer1M;
   const cacheWriteCostUsd = (cacheWriteTokens / 1e6) * cacheWritePer1M;
-  const outputCostUsd = (outputTokens / 1e6) * outputPer1M;
-  const reasoningCostUsd = event.reasoning_included_in_output
-    ? 0
-    : (reasoningTokens / 1e6) * reasoningPer1M;
+  const outputCostUsd = (visibleOutput / 1e6) * outputPer1M;
+  const reasoningCostUsd = (reasoningTokens / 1e6) * reasoningPer1M;
 
   const tokenCostUsd = roundCost(
     inputCostUsd + cacheReadCostUsd + cacheWriteCostUsd + outputCostUsd + reasoningCostUsd
@@ -121,7 +105,7 @@ export function computeRequestCost(event = {}, modelRow = null, accountRow = nul
     toolSurchargeUsd = roundCost(webSearchCalls * 0.01 + imageGenCalls * 0.04);
   }
 
-  const apiListCostUsd = roundCost(tokenCostUsd + requestFeeUsd + toolSurchargeUsd);
+  const apiListCostUsd = priced ? roundCost(tokenCostUsd + requestFeeUsd + toolSurchargeUsd) : null;
 
   // Plan type resolution: subscription / free vs api
   const planType = event.plan_type || accountRow?.plan_type || 'api';
@@ -141,11 +125,11 @@ export function computeRequestCost(event = {}, modelRow = null, accountRow = nul
     billedCostUsd = apiListCostUsd;
   }
 
-  const rateDiff = Math.max(0, inputPer1M - cacheReadPer1M);
+  const rateDiff = priced ? Math.max(0, inputPer1M - cacheReadPer1M) : 0;
   const cacheSavingsUsd = roundCost((cacheReadTokens * rateDiff) / 1e6);
   const compressionSavingsUsd = roundCost((compressedTokens * inputPer1M) / 1e6);
 
-  const contextWindow = Number(event.context_window ?? model.context_window ?? 1000000) || 1000000;
+  const contextWindow = Number(event.context_window) > 0 ? Number(event.context_window) : Number(model.context_window) || 0;
   const contextTokens =
     event.context_tokens !== undefined && event.context_tokens !== null
       ? Math.max(0, Math.round(Number(event.context_tokens) || 0))
@@ -156,9 +140,9 @@ export function computeRequestCost(event = {}, modelRow = null, accountRow = nul
     model_id: model.model_id || normalizeModelId(event.model_id || event.model_raw || 'unknown'),
     provider: event.provider || model.provider || 'unknown',
     plan_type: planType,
-    input_tokens: inputTokens,
+    input_tokens: uncachedInputTokens,
     uncached_input_tokens: uncachedInputTokens,
-    output_tokens: outputTokens,
+    output_tokens: visibleOutput,
     cache_read_tokens: cacheReadTokens,
     cache_write_tokens: cacheWriteTokens,
     reasoning_tokens: reasoningTokens,
@@ -166,7 +150,7 @@ export function computeRequestCost(event = {}, modelRow = null, accountRow = nul
     context_tokens: contextTokens,
     context_window: contextWindow,
     context_utilization: Number(contextUtilization.toFixed(4)),
-    token_cost_usd: tokenCostUsd,
+    token_cost_usd: priced ? tokenCostUsd : null,
     request_fee_usd: requestFeeUsd,
     tool_surcharge_usd: toolSurchargeUsd,
     api_list_cost_usd: apiListCostUsd,

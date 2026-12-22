@@ -200,10 +200,12 @@ export function sanitizeEvent(e) {
     out.instructions_tokens = Math.max(0, Math.round(Number(out.instructions_tokens) || 0));
   }
   if (out.uncached_input_tokens === undefined || out.uncached_input_tokens === null) {
-    out.uncached_input_tokens = out.input_tokens;
+    out.uncached_input_tokens = out.input_includes_cache
+      ? Math.max(0, out.input_tokens - out.cache_read_tokens - out.cache_write_tokens)
+      : out.input_tokens;
   }
   out.compressed_tokens = Number(out.compressed_tokens) || 0;
-  out.context_tokens = Number(out.context_tokens ?? out.input_tokens + out.cache_read_tokens) || 0;
+  out.context_tokens = Number(out.context_tokens ?? out.uncached_input_tokens + out.cache_read_tokens + out.cache_write_tokens) || 0;
   if (out.context_utilization === undefined && out.context_window) {
     out.context_utilization = out.context_tokens / out.context_window;
   }

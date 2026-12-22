@@ -202,7 +202,7 @@ export function normalizeIngestEvent(raw, opts = {}) {
     )
   );
   const inputIncludesCache =
-    src.input_includes_cache === true ||
+    src.input_includes_cache ??
     Boolean(u.input_tokens_details || u.prompt_tokens_details || u.promptTokenCount !== undefined);
   const reasoningIncludedInOutput =
     src.reasoning_included_in_output !== undefined
@@ -216,11 +216,9 @@ export function normalizeIngestEvent(raw, opts = {}) {
     src.uncached_input_tokens !== undefined
       ? Math.max(0, Math.round(num(src.uncached_input_tokens)))
       : inputIncludesCache
-      ? Math.max(0, inputTokens - cacheReadTokens)
+      ? Math.max(0, inputTokens - cacheReadTokens - cacheWriteTokens)
       : undefined;
-  const defaultContextTokens = inputIncludesCache
-    ? inputTokens + cacheWriteTokens
-    : inputTokens + cacheReadTokens + cacheWriteTokens;
+  const defaultContextTokens = (uncachedInputTokens ?? inputTokens) + cacheReadTokens + cacheWriteTokens;
   const contextTokens = Math.max(0, Math.round(num(src.context_tokens, defaultContextTokens)));
 
   const sourceTool = String(src.source_tool || src.source || 'manual-ingest');
@@ -295,7 +293,8 @@ export function normalizeIngestEvent(raw, opts = {}) {
       src.tok_per_sec === null || src.tokens_per_sec === null
         ? null
         : numOrNull(src.tok_per_sec ?? src.tokens_per_sec) ?? undefined,
-    provider_cost_usd: numOrNull(src.provider_cost_usd ?? src.cost_usd ?? src.cost),
+    billed_cost_usd: numOrNull(src.billed_cost_usd),
+    provider_cost_usd: numOrNull(src.provider_cost_usd ?? src.reported_cost_usd ?? src.cost_usd ?? src.cost),
     service_tier: src.service_tier || null,
     prompt_cache_retention: src.prompt_cache_retention || null,
     safety_identifier: src.safety_identifier || null,

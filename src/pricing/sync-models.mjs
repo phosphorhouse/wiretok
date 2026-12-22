@@ -150,8 +150,8 @@ export function parseOpenRouterModels(json) {
 
     const pPrompt = Number(item.pricing?.prompt);
     const pCompletion = Number(item.pricing?.completion);
-    const pCacheRead = Number(item.pricing?.input_cache_read);
-    const pCacheWrite = Number(item.pricing?.input_cache_write);
+    const pCacheRead = Number(item.pricing?.input_cache_read ?? NaN);
+    const pCacheWrite = Number(item.pricing?.input_cache_write ?? NaN);
     const pRequest = Number(item.pricing?.request);
 
     const inputPer1M =
@@ -165,11 +165,11 @@ export function parseOpenRouterModels(json) {
     const cacheReadPer1M =
       Number.isFinite(pCacheRead) && pCacheRead >= 0
         ? Number((pCacheRead * 1e6).toFixed(4))
-        : Number((inputPer1M * 0.1).toFixed(4));
+        : null;
     const cacheWritePer1M =
       Number.isFinite(pCacheWrite) && pCacheWrite >= 0
         ? Number((pCacheWrite * 1e6).toFixed(4))
-        : Number((inputPer1M * 1.25).toFixed(4));
+        : null;
     const requestFeeUsd =
       Number.isFinite(pRequest) && pRequest > 0 ? Number(pRequest.toFixed(6)) : 0;
 
@@ -182,7 +182,7 @@ export function parseOpenRouterModels(json) {
       model_id: modelId,
       provider,
       display_name: item.name || rawId,
-      context_window: parseContextTokens(item.context_length) || 1000000,
+      context_window: parseContextTokens(item.context_length),
       input_per_1m: inputPer1M,
       output_per_1m: outputPer1M,
       cache_read_per_1m: cacheReadPer1M,
@@ -262,17 +262,19 @@ export async function syncLiveModels(db, opts = {}) {
     if (!item?.model_id || item.model_id === 'unknown') continue;
     const existing = mergedMap.get(item.model_id);
     if (!existing) {
-      const inRate = item.input_per_1m ?? 2.0;
-      const outRate = item.output_per_1m ?? 10.0;
+      // A benchmark-only entry is not a price quote.
+      if (item.input_per_1m == null || item.output_per_1m == null) continue;
+      const inRate = item.input_per_1m;
+      const outRate = item.output_per_1m;
       mergedMap.set(item.model_id, {
         model_id: item.model_id,
         provider: item.provider || 'unknown',
         display_name: item.display_name || item.model_id,
-        context_window: item.context_window || 1000000,
+        context_window: item.context_window || 0,
         input_per_1m: inRate,
         output_per_1m: outRate,
-        cache_read_per_1m: item.cache_read_per_1m ?? Number((inRate * 0.1).toFixed(4)),
-        cache_write_per_1m: item.cache_write_per_1m ?? Number((inRate * 1.25).toFixed(4)),
+        cache_read_per_1m: item.cache_read_per_1m ?? null,
+        cache_write_per_1m: item.cache_write_per_1m ?? null,
         reasoning_per_1m: item.reasoning_per_1m ?? outRate,
         request_fee_usd: item.request_fee_usd ?? 0,
         credit_multiplier: 1.0,
@@ -294,19 +296,18 @@ export async function syncLiveModels(db, opts = {}) {
             ? existing.provider
             : item.provider || 'unknown',
         display_name: existing.display_name || item.display_name || item.model_id,
-        context_window: item.context_window || existing.context_window || 1000000,
+        context_window: item.context_window || existing.context_window || 0,
         input_per_1m: inRate,
         output_per_1m: outRate,
         cache_read_per_1m: isSeedAndTp
           ? existing.cache_read_per_1m
           : item.cache_read_per_1m ??
-            existing.cache_read_per_1m ??
-            Number((inRate * 0.1).toFixed(4)),
+            existing.cache_read_per_1m,
         cache_write_per_1m: isSeedAndTp
           ? existing.cache_write_per_1m
           : item.cache_write_per_1m ??
-            existing.cache_write_per_1m ??
-            Number((inRate * 1.25).toFixed(4)),
+            existing.cache_write_per_1m,
+        request_fee_usd: item.request_fee_usd ?? existing.request_fee_usd,
         reasoning_per_1m: isSeedAndTp
           ? existing.reasoning_per_1m
           : item.reasoning_per_1m ?? existing.reasoning_per_1m ?? outRate,
@@ -355,6 +356,7 @@ export async function syncLiveModels(db, opts = {}) {
         cache_read_per_1m = excluded.cache_read_per_1m,
         cache_write_per_1m = excluded.cache_write_per_1m,
         reasoning_per_1m = excluded.reasoning_per_1m,
+        request_fee_usd = excluded.request_fee_usd,
         aa_intelligence = COALESCE(excluded.aa_intelligence, models.aa_intelligence),
         speed_tok_s = COALESCE(excluded.speed_tok_s, models.speed_tok_s),
         release_date = COALESCE(excluded.release_date, models.release_date),
@@ -376,12 +378,12 @@ export async function syncLiveModels(db, opts = {}) {
           m.model_id,
           m.provider || 'unknown',
           m.display_name || m.model_id,
-          m.context_window || 1000000,
-          m.input_per_1m ?? 2.0,
-          m.output_per_1m ?? 10.0,
-          m.cache_read_per_1m ?? 0.2,
-          m.cache_write_per_1m ?? 2.5,
-          m.reasoning_per_1m ?? m.output_per_1m ?? 10.0,
+          m.context_window || 0,
+          m.input_per_1m,
+          m.output_per_1m,
+          m.cache_read_per_1m ?? -1,
+          m.cache_write_per_1m ?? -1,
+          m.reasoning_per_1m ?? m.output_per_1m,
           m.request_fee_usd ?? 0,
           m.credit_multiplier ?? 1.0,
           m.aa_intelligence ?? null,

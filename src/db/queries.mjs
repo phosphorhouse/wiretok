@@ -46,16 +46,19 @@ const ACCOUNT_COLS = `
   quota_7d_remaining_pct, quota_7d_reset_at, metadata_json, created_at, updated_at
 `;
 
+// The v0.4 catalog uses NOT NULL rates. Reserve -1 for absent quotes, never for a free model.
 const MODEL_COLS = `
-  model_id, provider, display_name, context_window, input_per_1m, output_per_1m,
-  cache_read_per_1m, cache_write_per_1m, reasoning_per_1m, request_fee_usd,
+  model_id, provider, display_name, context_window,
+  NULLIF(input_per_1m, -1) AS input_per_1m, NULLIF(output_per_1m, -1) AS output_per_1m,
+  NULLIF(cache_read_per_1m, -1) AS cache_read_per_1m, NULLIF(cache_write_per_1m, -1) AS cache_write_per_1m,
+  NULLIF(reasoning_per_1m, -1) AS reasoning_per_1m, request_fee_usd,
   credit_multiplier, aa_intelligence, aa_coding, speed_tok_s, release_date,
   source, is_custom, updated_at
 `;
 
 const SESSION_COLS = `
   session_id, source_tool, account_id, title, workspace, parent_session_id,
-  agent_name, group_id, primary_model_id, context_window, latest_context_tokens,
+  agent_name, group_id, primary_model_id, context_window, reported_context_window, latest_context_tokens,
   peak_context_tokens, instructions_tokens, compaction_count, last_compaction_at,
   last_compaction_step, last_compaction_summary_tokens, compacted_since_last_response,
   observed_compaction_peak, effort, detected_plan, metadata_json,
@@ -76,8 +79,12 @@ const REQUEST_COLS = `
   reasoning_tokens, compressed_tokens, instructions_tokens, context_tokens,
   context_window, context_utilization, ttft_ms, ttfr_ms, ttfa_ms, tpot_ms,
   latency_ms, tok_per_sec, queue_wait_ms, added_wait_ms, reasoning_duration_ms,
-  tool_duration_ms, token_cost_usd, request_fee_usd, tool_surcharge_usd,
-  api_list_cost_usd, billed_cost_usd, provider_cost_usd, reported_cost_usd,
+  tool_duration_ms, pricing_status,
+  CASE WHEN pricing_status NOT IN ('unknown','reported') THEN token_cost_usd END AS token_cost_usd,
+  request_fee_usd, tool_surcharge_usd,
+  CASE WHEN pricing_status NOT IN ('unknown','reported') THEN api_list_cost_usd END AS api_list_cost_usd,
+  CASE WHEN pricing_status != 'unknown' THEN billed_cost_usd END AS billed_cost_usd,
+  provider_cost_usd, reported_cost_usd,
   cache_savings_usd, compression_savings_usd, credit_multiplier, service_tier,
   prompt_cache_retention, safety_identifier, response_id, system_fingerprint,
   has_signature, authenticity_score, verdict, status, status_code, meta_json
@@ -1385,6 +1392,7 @@ export function insertRequestBatch(db, events = []) {
       added_wait_ms,
       reasoning_duration_ms,
       tool_duration_ms,
+      pricing_status,
       token_cost_usd,
       request_fee_usd,
       tool_surcharge_usd,
@@ -1414,7 +1422,7 @@ export function insertRequestBatch(db, events = []) {
       ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
       ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
       ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-      ?, ?, ?
+      ?, ?, ?, ?
     )
   `);
 
@@ -1438,6 +1446,7 @@ export function insertRequestBatch(db, events = []) {
         instructions_tokens = MAX(instructions_tokens, ?),
         context_tokens = MAX(context_tokens, ?),
         context_utilization = MAX(context_utilization, ?),
+        pricing_status = ?,
         token_cost_usd = ?,
         api_list_cost_usd = ?,
         billed_cost_usd = ?,
@@ -1504,6 +1513,7 @@ export function insertRequestBatch(db, events = []) {
       agent_name,
       group_id,
       primary_model_id,
+      reported_context_window,
       context_window,
       latest_context_tokens,
       peak_context_tokens,
@@ -1532,7 +1542,7 @@ export function insertRequestBatch(db, events = []) {
       not_fully_idle,
       killed,
       nesting_depth
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(session_id) DO UPDATE SET
       account_id = CASE WHEN sessions.account_id IN ('unknown', 'legacy_unattributed', '') AND excluded.account_id NOT IN ('unknown', 'legacy_unattributed', '') THEN excluded.account_id ELSE sessions.account_id END,
       title = CASE WHEN excluded.title != '' THEN excluded.title ELSE sessions.title END,
@@ -1540,8 +1550,12 @@ export function insertRequestBatch(db, events = []) {
       parent_session_id = COALESCE(excluded.parent_session_id, sessions.parent_session_id),
       agent_name = COALESCE(excluded.agent_name, sessions.agent_name),
       group_id = COALESCE(excluded.group_id, sessions.group_id),
-      primary_model_id = CASE WHEN excluded.primary_model_id != 'unknown' THEN excluded.primary_model_id ELSE sessions.primary_model_id END,
-      context_window = MAX(sessions.context_window, excluded.context_window),
+      primary_model_id = CASE WHEN excluded.last_event_at >= sessions.last_event_at AND excluded.primary_model_id != 'unknown' THEN excluded.primary_model_id ELSE sessions.primary_model_id END,
+      context_window = CASE WHEN excluded.last_event_at >= sessions.last_event_at THEN excluded.context_window ELSE sessions.context_window END,
+      reported_context_window = CASE
+        WHEN excluded.last_event_at < sessions.last_event_at THEN sessions.reported_context_window
+        WHEN excluded.primary_model_id != sessions.primary_model_id THEN excluded.reported_context_window
+        ELSE COALESCE(excluded.reported_context_window, sessions.reported_context_window) END,
       latest_context_tokens = CASE WHEN excluded.last_event_at >= sessions.last_event_at AND excluded.latest_context_tokens > 0 THEN excluded.latest_context_tokens ELSE sessions.latest_context_tokens END,
       peak_context_tokens = MAX(sessions.peak_context_tokens, excluded.peak_context_tokens),
       instructions_tokens = CASE WHEN excluded.last_event_at >= sessions.last_event_at AND excluded.instructions_tokens > 0 THEN excluded.instructions_tokens ELSE sessions.instructions_tokens END,
@@ -1656,6 +1670,8 @@ export function insertRequestBatch(db, events = []) {
         accountRow
       );
 
+      const pricingStatus = cost.api_list_cost_usd !== null ? 'priced'
+        : cost.billed_cost_usd !== null ? 'reported' : 'unknown';
       const latencyMs =
         ev.latency_ms != null
           ? toNullableNum(ev.latency_ms)
@@ -1676,9 +1692,7 @@ export function insertRequestBatch(db, events = []) {
       let tpotMs = toNullableNum(ev.tpot_ms);
       let tokPerSec = toNullableNum(ev.tok_per_sec);
       let speedConfidence = normalizeSpeedConfidence(ev.speed_confidence, 'unknown');
-      const generatedTokens = ev.reasoning_included_in_output
-        ? cost.output_tokens
-        : cost.output_tokens + cost.reasoning_tokens;
+      const generatedTokens = cost.output_tokens + cost.reasoning_tokens;
       const genMs =
         latencyMs !== null && latencyMs > 0
           ? ttftMs !== null && ttftMs >= 0 && latencyMs > ttftMs
@@ -1794,11 +1808,12 @@ export function insertRequestBatch(db, events = []) {
         addedWaitMs,
         reasoningDurationMs,
         toolDurationMs,
-        cost.token_cost_usd,
+        pricingStatus,
+        cost.token_cost_usd ?? 0,
         cost.request_fee_usd,
         cost.tool_surcharge_usd,
-        cost.api_list_cost_usd,
-        cost.billed_cost_usd,
+        cost.api_list_cost_usd ?? 0,
+        cost.billed_cost_usd ?? 0,
         cost.provider_cost_usd,
         ev.reported_cost_usd != null ? Number(ev.reported_cost_usd) : null,
         cost.cache_savings_usd,
@@ -1831,6 +1846,7 @@ export function insertRequestBatch(db, events = []) {
             agentName,
             groupId,
             cost.model_id,
+            Number(ev.context_window) > 0 && Number(ev.context_window) !== modelRow.context_window ? cost.context_window : null,
             cost.context_window,
             cost.context_tokens,
             cost.context_tokens,
@@ -1849,8 +1865,8 @@ export function insertRequestBatch(db, events = []) {
             countInSession ? cost.cache_read_tokens : 0,
             countInSession ? cost.cache_write_tokens : 0,
             countInSession ? cost.reasoning_tokens : 0,
-            countInSession ? cost.api_list_cost_usd : 0,
-            countInSession ? cost.billed_cost_usd : 0,
+            countInSession ? cost.api_list_cost_usd ?? 0 : 0,
+            countInSession ? cost.billed_cost_usd ?? 0 : 0,
             countInSession ? cost.cache_savings_usd : 0,
             era,
             createdAt,
@@ -1884,9 +1900,10 @@ export function insertRequestBatch(db, events = []) {
             instructionsTokens,
             cost.context_tokens,
             cost.context_utilization,
-            cost.token_cost_usd,
-            cost.api_list_cost_usd,
-            cost.billed_cost_usd,
+            pricingStatus,
+            cost.token_cost_usd ?? 0,
+            cost.api_list_cost_usd ?? 0,
+            cost.billed_cost_usd ?? 0,
             cost.cache_savings_usd,
             ttftMs,
             ttfrMs,
@@ -1915,8 +1932,8 @@ export function insertRequestBatch(db, events = []) {
                 cost.cache_read_tokens - Number(existing.cache_read_tokens || 0),
                 cost.cache_write_tokens - Number(existing.cache_write_tokens || 0),
                 cost.reasoning_tokens - Number(existing.reasoning_tokens || 0),
-                cost.api_list_cost_usd - Number(existing.api_list_cost_usd || 0),
-                cost.billed_cost_usd - Number(existing.billed_cost_usd || 0),
+                (cost.api_list_cost_usd ?? 0) - Number(existing.api_list_cost_usd || 0),
+                (cost.billed_cost_usd ?? 0) - Number(existing.billed_cost_usd || 0),
                 cost.cache_savings_usd - Number(existing.cache_savings_usd || 0),
                 cost.context_tokens,
                 cost.context_tokens,
@@ -2365,6 +2382,7 @@ function queryRolling5hStats(db, { includeRawHops = false, includeProbes = false
       `SELECT
          account_id,
          COUNT(*) AS requests,
+         COUNT(*) FILTER (WHERE pricing_status IN ('unknown','reported')) AS unpriced_requests,
          COALESCE(SUM(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens + reasoning_tokens), 0) AS tokens,
          COALESCE(SUM(api_list_cost_usd), 0) AS api_list_cost_usd,
          COALESCE(SUM(billed_cost_usd), 0) AS billed_cost_usd
@@ -2401,6 +2419,7 @@ function queryRolling5hStats(db, { includeRawHops = false, includeProbes = false
     byAccount,
     global: {
       window_hours: ROLLING_WINDOW_HOURS,
+      unpriced_requests: rows.reduce((sum, r) => sum + r.unpriced_requests, 0),
       since: sinceIso,
       requests: totalRequests,
       tokens: totalTokens,
@@ -2432,6 +2451,8 @@ export function listAccounts(db, filters = {}) {
          MAX(source_tool) AS source_tool,
          MAX(provider) AS provider,
          MAX(account_email) AS account_email,
+         COUNT(*) FILTER (WHERE pricing_status IN ('unknown','reported')) AS unpriced_requests,
+         COUNT(*) FILTER (WHERE pricing_status = 'unknown') AS unbilled_requests,
          COUNT(*) AS requests,
          COALESCE(SUM(input_tokens), 0) AS input_tokens,
          COALESCE(SUM(uncached_input_tokens), 0) AS uncached_input_tokens,
@@ -2528,14 +2549,15 @@ export function listAccounts(db, filters = {}) {
     const totalTokens =
       inputTokens + outputTokens + cacheReadTokens + cacheWriteTokens + reasoningTokens;
 
-    const cacheDenom = uncachedInputTokens + cacheReadTokens;
+    const cacheDenom = uncachedInputTokens + cacheReadTokens + cacheWriteTokens;
     const cacheHitPct = cacheDenom > 0 ? roundNum((cacheReadTokens / cacheDenom) * 100, 1) : 0;
 
     const apiListUsd = roundNum(u.api_list_cost_usd || 0, 6);
     const billedUsd = roundNum(u.billed_cost_usd || 0, 6);
     const cacheSavingsUsd = roundNum(u.cache_savings_usd || 0, 6);
     const compressionSavingsUsd = roundNum(u.compression_savings_usd || 0, 6);
-    const avgCostPerRequestUsd = requests > 0 ? roundNum(apiListUsd / requests, 6) : 0;
+    const priced = requests - (u.unpriced_requests || 0);
+    const avgCostPerRequestUsd = priced > 0 ? roundNum(apiListUsd / priced, 6) : 0;
 
     const valueStats = computeAccountValueStats(apiListUsd, {
       ...acc,
@@ -2555,6 +2577,8 @@ export function listAccounts(db, filters = {}) {
       quota_7d_reset_at: acc.quota_7d_reset_at || null,
       requests,
       total_requests: requests,
+      unpriced_requests: u.unpriced_requests ?? 0,
+      unbilled_requests: u.unbilled_requests ?? 0,
       input_tokens: inputTokens,
       uncached_input_tokens: uncachedInputTokens,
       output_tokens: outputTokens,
@@ -2576,7 +2600,7 @@ export function listAccounts(db, filters = {}) {
       subscription_fee_try: roundNum(valueStats.subscription_fee_usd * fxUsdTry, 2),
       effective_paid_usd: valueStats.effective_paid_usd,
       effective_paid_try: roundNum(valueStats.effective_paid_usd * fxUsdTry, 2),
-      list_value_multiplier: valueStats.list_value_multiplier,
+      list_value_multiplier: u.unpriced_requests ? null : valueStats.list_value_multiplier,
       cache_savings_usd: cacheSavingsUsd,
       compression_savings_usd: compressionSavingsUsd,
       total_savings_usd: roundNum(cacheSavingsUsd + compressionSavingsUsd, 6),
@@ -2621,6 +2645,7 @@ export function compareAccounts(db, filters = {}) {
          account_id,
          model_id,
          COUNT(*) AS requests,
+         COUNT(*) FILTER (WHERE pricing_status IN ('unknown','reported')) AS unpriced_requests,
          COALESCE(SUM(input_tokens + output_tokens + cache_read_tokens + cache_write_tokens + reasoning_tokens), 0) AS total_tokens,
          COALESCE(SUM(api_list_cost_usd), 0) AS api_list_cost_usd
        FROM requests
@@ -2641,6 +2666,7 @@ export function compareAccounts(db, filters = {}) {
       arr.push({
         model_id: r.model_id,
         requests: Number(r.requests || 0),
+        unpriced_requests: r.unpriced_requests,
         total_tokens: Number(r.total_tokens || 0),
         api_list_cost_usd: roundNum(r.api_list_cost_usd || 0, 6),
       });
@@ -2689,6 +2715,8 @@ export function compareAccounts(db, filters = {}) {
       cache_hit_pct: acc.cache_hit_pct,
       cache_savings_usd: acc.cache_savings_usd,
       total_requests: acc.total_requests,
+      unpriced_requests: acc.unpriced_requests,
+      unbilled_requests: acc.unbilled_requests,
       total_tokens: acc.total_tokens,
       rolling_5h_tokens: acc.rolling_5h_tokens,
       rolling_5h_requests: acc.rolling_5h_requests,
@@ -2950,14 +2978,14 @@ export function updateModel(db, modelId, patch = {}) {
 
   const provider = String(patch.provider ?? existing?.provider ?? 'custom').trim();
   const displayName = String(patch.display_name ?? existing?.display_name ?? id).trim();
-  const contextWindow = Number(patch.context_window ?? existing?.context_window ?? 1000000);
-  const inputPer1M = Number(patch.input_per_1m ?? existing?.input_per_1m ?? 2.0);
-  const outputPer1M = Number(patch.output_per_1m ?? existing?.output_per_1m ?? 10.0);
+  const contextWindow = Number(patch.context_window ?? existing?.context_window ?? 0);
+  const inputPer1M = Number(patch.input_per_1m ?? existing?.input_per_1m ?? -1);
+  const outputPer1M = Number(patch.output_per_1m ?? existing?.output_per_1m ?? -1);
   const cacheReadPer1M = Number(
-    patch.cache_read_per_1m ?? existing?.cache_read_per_1m ?? inputPer1M * 0.1
+    patch.cache_read_per_1m ?? existing?.cache_read_per_1m ?? -1
   );
   const cacheWritePer1M = Number(
-    patch.cache_write_per_1m ?? existing?.cache_write_per_1m ?? inputPer1M * 1.25
+    patch.cache_write_per_1m ?? existing?.cache_write_per_1m ?? -1
   );
   const reasoningPer1M = Number(
     patch.reasoning_per_1m ?? existing?.reasoning_per_1m ?? outputPer1M
@@ -3159,13 +3187,13 @@ export function listRequests(db, filters = {}) {
 
   const items = pageRows.map((r) => {
     const contextPct =
-      r.context_window > 0 ? roundNum((r.context_tokens / r.context_window) * 100, 1) : 0;
+      r.context_window > 0 ? roundNum((r.context_tokens / r.context_window) * 100, 1) : null;
     const item = {
       ...r,
       context_pct: contextPct,
       tokens_per_sec: r.tok_per_sec,
-      api_list_cost_try: roundNum((r.api_list_cost_usd || 0) * fxUsdTry, 4),
-      billed_cost_try: roundNum((r.billed_cost_usd || 0) * fxUsdTry, 4),
+      api_list_cost_try: r.api_list_cost_usd == null ? null : roundNum(r.api_list_cost_usd * fxUsdTry, 4),
+      billed_cost_try: r.billed_cost_usd == null ? null : roundNum(r.billed_cost_usd * fxUsdTry, 4),
       merged_hop: hopSummaries.get(r.id) || null,
     };
     return maybeMaskAccountFields(item, privacyMask, maskIdDirectly);
@@ -3226,8 +3254,8 @@ export function getRequestById(db, requestId, opts = {}) {
           ...h,
           meta: parsedMeta,
           tokens_per_sec: h.tok_per_sec,
-          api_list_cost_try: roundNum((h.api_list_cost_usd || 0) * fxUsdTry, 4),
-          billed_cost_try: roundNum((h.billed_cost_usd || 0) * fxUsdTry, 4),
+          api_list_cost_try: h.api_list_cost_usd == null ? null : roundNum(h.api_list_cost_usd * fxUsdTry, 4),
+          billed_cost_try: h.billed_cost_usd == null ? null : roundNum(h.billed_cost_usd * fxUsdTry, 4),
         },
         privacyMask,
         maskIdDirectly
@@ -3251,15 +3279,15 @@ export function getRequestById(db, requestId, opts = {}) {
   }
 
   const contextPct =
-    row.context_window > 0 ? roundNum((row.context_tokens / row.context_window) * 100, 1) : 0;
+    row.context_window > 0 ? roundNum((row.context_tokens / row.context_window) * 100, 1) : null;
 
   return maybeMaskAccountFields(
     {
       ...row,
       context_pct: contextPct,
       tokens_per_sec: row.tok_per_sec,
-      api_list_cost_try: roundNum((row.api_list_cost_usd || 0) * fxUsdTry, 4),
-      billed_cost_try: roundNum((row.billed_cost_usd || 0) * fxUsdTry, 4),
+      api_list_cost_try: row.api_list_cost_usd == null ? null : roundNum(row.api_list_cost_usd * fxUsdTry, 4),
+      billed_cost_try: row.billed_cost_usd == null ? null : roundNum(row.billed_cost_usd * fxUsdTry, 4),
       meta: safeJsonParse(row.meta_json, null),
       merged_hops: hops,
       parent_request: parentRequest,
@@ -3333,7 +3361,7 @@ function fetchLatestSessionTimings(db, sessionIds) {
     const rows = db
       .prepare(
         `SELECT session_id, ttft_ms, tpot_ms, tok_per_sec, speed_confidence,
-                instructions_tokens, model_id, effort
+                instructions_tokens, model_id, effort, unpriced_requests, unbilled_requests
          FROM (
            SELECT
              session_id,
@@ -3344,6 +3372,8 @@ function fetchLatestSessionTimings(db, sessionIds) {
              instructions_tokens,
              model_id,
              effort,
+             SUM(pricing_status IN ('unknown', 'reported')) OVER (PARTITION BY session_id) AS unpriced_requests,
+             SUM(pricing_status = 'unknown') OVER (PARTITION BY session_id) AS unbilled_requests,
              ROW_NUMBER() OVER (
                PARTITION BY session_id
                ORDER BY
@@ -3426,7 +3456,7 @@ function resolveEffectiveContextWindow(session, modelId, modelWindowMap, overrid
   const src = String(session.source_tool || '');
   const normModel = normalizeModelId(modelId || session.primary_model_id || 'unknown');
   const nominal =
-    Number(modelWindowMap.get(normModel) || session.context_window || 1000000) || 1000000;
+    Number(modelWindowMap.get(normModel)) || 0;
 
   if (overrides && typeof overrides === 'object') {
     const pairKey = `${src}:${normModel}`;
@@ -3440,6 +3470,10 @@ function resolveEffectiveContextWindow(session, modelId, modelWindowMap, overrid
     if (overrides[wildKey] > 0) {
       return { effective: overrides[wildKey], nominal, source: 'override' };
     }
+  }
+
+  if (session.reported_context_window > 0 && !HARNESS_DEFAULT_CONTEXT_WINDOWS[src]) {
+    return { effective: session.reported_context_window, nominal, source: 'reported' };
   }
 
   if (calibrated) {
@@ -3463,7 +3497,7 @@ function resolveEffectiveContextWindow(session, modelId, modelWindowMap, overrid
     };
   }
 
-  return { effective: nominal, nominal, source: 'model_seed' };
+  return { effective: nominal, nominal, source: nominal ? 'model_seed' : 'unknown' };
 }
 
 function fetchSessionGrowthRates(db, sessions) {
@@ -3550,7 +3584,7 @@ function enrichSessionRows(db, rows, fxUsdTry, privacyMask, opts = {}) {
     db
       .prepare('SELECT model_id, context_window FROM models LIMIT 5000')
       .all()
-      .map((m) => [m.model_id, Number(m.context_window || 1000000)])
+      .map((m) => [m.model_id, Number(m.context_window || 0)])
   );
   const accPlanMap = new Map(
     db
@@ -3595,7 +3629,7 @@ function enrichSessionRows(db, rows, fxUsdTry, privacyMask, opts = {}) {
 
     const avgTurnGrowth = growthMap.get(s.session_id) ?? null;
     const turnsUntilEta =
-      avgTurnGrowth && avgTurnGrowth > 0 ? Math.floor(freeTokens / avgTurnGrowth) : null;
+      effectiveWindow && avgTurnGrowth && avgTurnGrowth > 0 ? Math.floor(freeTokens / avgTurnGrowth) : null;
 
     const compactMatch = resolveCompactTarget(s.source_tool, modelId, settings.compact_targets);
     const compactTargetTokens = compactMatch.tokens;
@@ -3610,17 +3644,19 @@ function enrichSessionRows(db, rows, fxUsdTry, privacyMask, opts = {}) {
         ? Math.max(0, Math.floor((compactTargetTokens - activeCtx) / avgTurnGrowth))
         : null;
 
-    const cacheDenom = Number(s.total_input_tokens || 0) + Number(s.total_cache_read_tokens || 0);
+    const cacheDenom = Number(s.total_input_tokens || 0) + Number(s.total_cache_read_tokens || 0) + Number(s.total_cache_write_tokens || 0);
     const cacheHitPct =
       cacheDenom > 0 ? roundNum((Number(s.total_cache_read_tokens || 0) / cacheDenom) * 100, 1) : 0;
 
-    let warningLevel = 'normal';
+    let warningLevel = effectiveWindow ? 'normal' : 'unknown';
     if (utilizationPct >= critPct) warningLevel = 'critical';
     else if (utilizationPct >= warnPct) warningLevel = 'warning';
 
     const speedTokS = timing?.tok_per_sec != null ? roundNum(timing.tok_per_sec, 1) : null;
     const item = {
       ...s,
+      unpriced_requests: timing?.unpriced_requests ?? 0,
+      unbilled_requests: timing?.unbilled_requests ?? 0,
       model_id: modelId,
       primary_model_id: modelId,
       effort: s.effort || timing?.effort || null,
@@ -3631,9 +3667,9 @@ function enrichSessionRows(db, rows, fxUsdTry, privacyMask, opts = {}) {
       window_source: win.source,
       instructions_tokens: instructionsTokens,
       conversation_tokens: conversationTokens,
-      free_tokens: freeTokens,
-      utilization_pct: utilizationPct,
-      peak_utilization_pct: peakUtilizationPct,
+      free_tokens: effectiveWindow ? freeTokens : null,
+      utilization_pct: effectiveWindow ? utilizationPct : null,
+      peak_utilization_pct: effectiveWindow ? peakUtilizationPct : null,
       instructions_pct: instructionsPct,
       conversation_pct: conversationPct,
       free_pct: freePct,
@@ -3869,6 +3905,8 @@ export function getOverview(db, filters = {}) {
       .prepare(
         `SELECT
            COUNT(*) AS total_requests,
+           COUNT(*) FILTER (WHERE pricing_status IN ('unknown', 'reported')) AS unpriced_requests,
+           COUNT(*) FILTER (WHERE pricing_status = 'unknown') AS unbilled_requests,
            COALESCE(SUM(input_tokens), 0) AS input_tokens,
            COALESCE(SUM(uncached_input_tokens), 0) AS uncached_input_tokens,
            COALESCE(SUM(output_tokens), 0) AS output_tokens,
@@ -3880,7 +3918,7 @@ export function getOverview(db, filters = {}) {
            COALESCE(SUM(billed_cost_usd), 0) AS billed_cost_usd,
            COALESCE(SUM(cache_savings_usd), 0) AS cache_savings_usd,
            COALESCE(SUM(compression_savings_usd), 0) AS compression_savings_usd,
-           MIN(api_list_cost_usd) AS min_cost_usd,
+           MIN(api_list_cost_usd) FILTER (WHERE pricing_status NOT IN ('unknown', 'reported')) AS min_cost_usd,
            MAX(api_list_cost_usd) AS max_cost_usd,
            AVG(CASE WHEN ttft_ms >= 0 AND ttft_ms <= ? AND (latency_ms IS NULL OR latency_ms <= 0 OR ttft_ms <= latency_ms * 1.05) THEN ttft_ms END) AS avg_ttft_ms,
            SUM(CASE WHEN ttft_ms IS NOT NULL AND ttft_ms >= 0 AND ttft_ms <= ? AND (latency_ms IS NULL OR latency_ms <= 0 OR ttft_ms <= latency_ms * 1.05) THEN 1 ELSE 0 END) AS sane_ttft_count,
@@ -3912,14 +3950,16 @@ export function getOverview(db, filters = {}) {
 
   // Constant-memory SQL quantile lookups (avoids copying 500k rows into V8 heap)
   const andWhere = (extra) => (whereSql ? `${whereSql} AND (${extra})` : `WHERE ${extra}`);
+  const pricedRequests = totalRequests - kpiRow.unpriced_requests;
   let p50CostUsd = 0;
   let p95CostUsd = 0;
-  if (totalRequests > 0) {
+  if (pricedRequests > 0) {
+    const pricedWhere = andWhere("pricing_status NOT IN ('unknown', 'reported')");
     const qStmt = db.prepare(
-      `SELECT api_list_cost_usd FROM requests ${whereSql} ORDER BY api_list_cost_usd ASC LIMIT 1 OFFSET ?`
+      `SELECT api_list_cost_usd FROM requests ${pricedWhere} ORDER BY api_list_cost_usd ASC LIMIT 1 OFFSET ?`
     );
-    const p50Off = Math.floor((totalRequests - 1) * 0.5);
-    const p95Off = Math.floor((totalRequests - 1) * 0.95);
+    const p50Off = Math.floor((pricedRequests - 1) * 0.5);
+    const p95Off = Math.floor((pricedRequests - 1) * 0.95);
     p50CostUsd = roundNum(qStmt.get(...params, p50Off)?.api_list_cost_usd || 0, 6);
     p95CostUsd = roundNum(qStmt.get(...params, p95Off)?.api_list_cost_usd || 0, 6);
   }
@@ -3981,13 +4021,13 @@ export function getOverview(db, filters = {}) {
     saneTpsCount > 0 ? roundNum((measuredSpeedCount / saneTpsCount) * 100, 1) : 0;
   const avgQueueWaitMs =
     kpiRow.avg_queue_wait_ms != null ? roundNum(kpiRow.avg_queue_wait_ms, 1) : null;
-  const avgCostUsd = totalRequests > 0 ? roundNum(apiListCostUsd / totalRequests, 6) : 0;
+  const avgCostUsd = pricedRequests > 0 ? roundNum(apiListCostUsd / pricedRequests, 6) : 0;
   const maxCostUsd = totalRequests > 0 ? roundNum(kpiRow.max_cost_usd || 0, 6) : 0;
   const minCostUsd = totalRequests > 0 ? roundNum(kpiRow.min_cost_usd || 0, 6) : 0;
   const rolling5h = queryRolling5hStats(db, vis).global;
 
   const perRequestStats = {
-    count: totalRequests,
+    count: pricedRequests,
     avg: avgCostUsd,
     p50: p50CostUsd,
     p95: p95CostUsd,
@@ -4021,7 +4061,7 @@ export function getOverview(db, filters = {}) {
   }
   subscriptionFeesUsd = roundNum(subscriptionFeesUsd, 2);
   effectivePaidUsd = roundNum(effectivePaidUsd, 4);
-  const listValueMultiplier =
+  const listValueMultiplier = kpiRow.unpriced_requests ? null :
     effectivePaidUsd > 0
       ? roundNum(apiListCostUsd / effectivePaidUsd, 2)
       : apiListCostUsd > 0
@@ -4037,10 +4077,12 @@ export function getOverview(db, filters = {}) {
   const compressedTokens = Number(kpiRow.compressed_tokens || 0);
   const totalTokens =
     inputTokens + outputTokens + cacheReadTokens + cacheWriteTokens + reasoningTokens;
-  const cacheDenom = uncachedInputTokens + cacheReadTokens;
+  const cacheDenom = uncachedInputTokens + cacheReadTokens + cacheWriteTokens;
   const cacheHitPct = cacheDenom > 0 ? roundNum((cacheReadTokens / cacheDenom) * 100, 1) : 0;
 
   const kpis = {
+    unpriced_requests: kpiRow.unpriced_requests,
+    unbilled_requests: kpiRow.unbilled_requests,
     requests: totalRequests,
     totalRequests,
     total_requests: totalRequests,
@@ -4130,6 +4172,7 @@ export function getOverview(db, filters = {}) {
       `SELECT
          model_id,
          MAX(provider) AS provider,
+         COUNT(*) FILTER (WHERE pricing_status IN ('unknown', 'reported')) AS unpriced_requests,
          COUNT(*) AS requests,
          COALESCE(SUM(input_tokens), 0) AS input_tokens,
          COALESCE(SUM(output_tokens), 0) AS output_tokens,
@@ -4162,6 +4205,7 @@ export function getOverview(db, filters = {}) {
       model_id: m.model_id,
       display_name: cat?.display_name || m.model_id,
       provider: cat?.provider || m.provider || 'unknown',
+      unpriced_requests: m.unpriced_requests,
       requests: reqs,
       input_tokens: Number(m.input_tokens || 0),
       output_tokens: Number(m.output_tokens || 0),
@@ -4173,7 +4217,7 @@ export function getOverview(db, filters = {}) {
       api_list_cost_try: roundNum(listCost * fxUsdTry, 2),
       billed_cost_usd: roundNum(m.billed_cost_usd || 0, 6),
       cache_savings_usd: roundNum(m.cache_savings_usd || 0, 6),
-      avg_cost_per_request_usd: reqs > 0 ? roundNum(listCost / reqs, 6) : 0,
+      avg_cost_per_request_usd: reqs > m.unpriced_requests ? roundNum(listCost / (reqs - m.unpriced_requests), 6) : null,
       avg_ttft_ms: m.avg_ttft_ms != null ? roundNum(m.avg_ttft_ms, 1) : null,
       avg_tok_per_sec: m.avg_tok_per_sec != null ? roundNum(m.avg_tok_per_sec, 1) : null,
     };
@@ -4213,7 +4257,7 @@ export function getOverview(db, filters = {}) {
       cacheRead +
       Number(s.cache_write_tokens || 0) +
       Number(s.reasoning_tokens || 0);
-    const denom = uncachedIn + cacheRead;
+    const denom = uncachedIn + cacheRead + Number(s.cache_write_tokens || 0);
     const listCost = roundNum(s.api_list_cost_usd || 0, 6);
     return {
       source_tool: s.source_tool,
@@ -4252,6 +4296,28 @@ export function getOverview(db, filters = {}) {
       ? Math.min(375, Math.max(1, Math.round(rawDays)))
       : 371;
 
+  // The heatmap uses the viewing browser's calendar, not UTC or today's
+  // fixed offset. Format each interval once even on dense usage histories.
+  let dayExpression = 'date(created_at)';
+  if (filters.timeZone && filters.timeZone !== 'UTC' && typeof db.function === 'function') {
+    let calendar;
+    try {
+      calendar = new Intl.DateTimeFormat('sv-SE', { timeZone: filters.timeZone });
+    } catch (error) {
+      if (!(error instanceof RangeError)) throw error;
+    }
+    if (calendar) {
+      const days = new Map();
+      db.function('wiretok_day', (iso) => {
+        const ms = Date.parse(iso);
+        if (!Number.isFinite(ms)) return null;
+        const interval = Math.floor(ms / 900000);
+        if (!days.has(interval)) days.set(interval, calendar.format(ms));
+        return days.get(interval);
+      });
+      dayExpression = 'wiretok_day(created_at)';
+    }
+  }
   const tsRows = db
     .prepare(
       `SELECT
@@ -4268,7 +4334,7 @@ export function getOverview(db, filters = {}) {
          cache_savings_usd
        FROM (
          SELECT
-           SUBSTR(created_at, 1, 10) AS date,
+           ${dayExpression} AS date,
            COUNT(*) AS requests,
            COALESCE(SUM(input_tokens), 0) AS input_tokens,
            COALESCE(SUM(uncached_input_tokens), 0) AS uncached_input_tokens,
@@ -4281,7 +4347,7 @@ export function getOverview(db, filters = {}) {
            COALESCE(SUM(cache_savings_usd), 0) AS cache_savings_usd
          FROM requests
          ${whereSql}
-         GROUP BY SUBSTR(created_at, 1, 10)
+         GROUP BY date
          ORDER BY date DESC
          LIMIT ?
        ) sub
@@ -4298,7 +4364,7 @@ export function getOverview(db, filters = {}) {
     const outTok = Number(d.output_tokens || 0);
     const reasonTok = Number(d.reasoning_tokens || 0);
     const totalTok = inTok + cacheRead + cacheWrite + outTok + reasonTok;
-    const cacheDenom = uncachedIn + cacheRead;
+    const cacheDenom = uncachedIn + cacheRead + cacheWrite;
     const cacheHit = cacheDenom > 0 ? roundNum((cacheRead / cacheDenom) * 100, 1) : 0;
     const apiList = roundNum(d.api_list_cost_usd || 0, 6);
     const billed = roundNum(d.billed_cost_usd || 0, 6);

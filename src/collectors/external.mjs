@@ -6,7 +6,7 @@
  *   4) 9Router       ~/.9router (JSONL / SQLite, best-effort) + <DATA_DIR>/ingest_events.jsonl
  *
  * Token semantics emitted (all sources): input_tokens = UNCACHED input, cache_read_tokens/cache_write_tokens separate,
- * output_tokens EXCLUDES reasoning_tokens, context_tokens = input + cache_read.
+ * output_tokens EXCLUDES reasoning_tokens, context_tokens = input + cache_read + cache_write.
  *
  * NEVER touches: ~/.claude/.credentials.json, ~/.codex/auth.json, opencode auth.json / `credential` / `account` /
  * `control_account` tables.
@@ -242,7 +242,7 @@ export function collectClaudeCode(db, opts = {}) {
           cache_write_5m_tokens: w5,
           cache_write_1h_tokens: w1,
           reasoning_tokens: 0,
-          context_tokens: inTok + cacheRead,
+          context_tokens: inTok + cacheRead + cacheWrite,
           context_window: ctx.get(model_id) ?? null,
           ttft_ms,
           ttfr_ms,
@@ -437,7 +437,7 @@ export function collectCodex(db, opts = {}) {
           const rawIn = num(last.input_tokens);
           const reasoning = num(last.reasoning_output_tokens);
           const rawOut = num(last.output_tokens);
-          const inTok = Math.max(0, rawIn - cached);
+          const inTok = Math.max(0, rawIn - cached - num(last.cache_write_input_tokens));
           const outTok = Math.max(0, rawOut - reasoning);
           const { model_id, effort } = resolveModel(st.model || 'unknown', known);
           const created = toIso(o.timestamp);
@@ -495,7 +495,7 @@ export function collectCodex(db, opts = {}) {
             cache_read_tokens: cached,
             cache_write_tokens: num(last.cache_write_input_tokens),
             reasoning_tokens: reasoning,
-            context_tokens: inTok + cached,
+            context_tokens: rawIn,
             context_window: numOrNull(p.info.model_context_window) ?? ctx.get(model_id) ?? null,
             ttft_ms,
             ttfr_ms,
@@ -898,7 +898,7 @@ export function collectOpencode(db, opts = {}) {
           cache_read_tokens: cr,
           cache_write_tokens: cw,
           reasoning_tokens: reasoning,
-          context_tokens: inTok + cr,
+          context_tokens: inTok + cr + cw,
           context_window: ctx.get(model_id) ?? null,
           ttft_ms: timing.ttft_ms,
           ttfr_ms: timing.ttfr_ms,
@@ -1031,7 +1031,7 @@ export function collectOpencode(db, opts = {}) {
           cache_read_tokens: cr,
           cache_write_tokens: cw,
           reasoning_tokens: reasoning,
-          context_tokens: inTok + cr,
+          context_tokens: inTok + cr + cw,
           context_window: ctx.get(model_id) ?? null,
           ttft_ms: timing.ttft_ms,
           ttfr_ms: timing.ttfr_ms,
@@ -1209,18 +1209,18 @@ export function normalizeGenericRecord(o, { defaultTool, known, ctx, milestoneMs
   const created = toIso(o.created_at ?? o.timestamp ?? o.ts ?? o.time ?? o.createdAt);
   const tool = SOURCE_TOOLS.includes(o.source_tool) ? o.source_tool : defaultTool;
   const isInclusiveInput =
-    o.uncached_input_tokens === undefined &&
+    o.input_includes_cache ??
     (o.prompt_tokens !== undefined || u.prompt_tokens !== undefined || u.input_tokens_details?.cached_tokens !== undefined);
   const isInclusiveOutput =
-    o.completion_tokens !== undefined ||
+    o.reasoning_included_in_output ?? (o.completion_tokens !== undefined ||
     u.completion_tokens !== undefined ||
     u.output_tokens_details?.reasoning_tokens !== undefined ||
-    u.completion_tokens_details?.reasoning_tokens !== undefined;
+    u.completion_tokens_details?.reasoning_tokens !== undefined);
   const rawIn = num(input);
   const rawOut = num(output);
   const cr = num(cacheRead);
   const reas = num(reasoning);
-  const inTok = isInclusiveInput && cr > 0 && rawIn >= cr ? rawIn - cr : rawIn;
+  const inTok = numOrNull(o.uncached_input_tokens) ?? (isInclusiveInput ? Math.max(0, rawIn - cr - num(cacheWrite)) : rawIn);
   const outTok = isInclusiveOutput && reas > 0 && rawOut >= reas ? rawOut - reas : rawOut;
   const mode = ENDPOINT_MODES.includes(o.endpoint_mode) ? o.endpoint_mode : endpointModeFromId(o.id || o.response_id || o.request_id) || 'unknown';
   const rawTps = numOrNull(o.tok_per_sec ?? o.tokPerSec);
@@ -1284,7 +1284,7 @@ export function normalizeGenericRecord(o, { defaultTool, known, ctx, milestoneMs
     cache_write_1h_tokens: numOrNull(o.cache_write_1h_tokens) ?? undefined,
     reasoning_tokens: reas,
     compressed_tokens: numOrNull(o.compressed_tokens ?? o.tokens_compressed),
-    context_tokens: o.context_tokens !== undefined ? num(o.context_tokens) : inTok + cr,
+    context_tokens: o.context_tokens !== undefined ? num(o.context_tokens) : inTok + cr + num(cacheWrite),
     context_window: numOrNull(o.context_window) ?? ctx.get(model_id) ?? null,
     ttft_ms: ttftMs,
     ttfr_ms: ttfrMs,
@@ -1298,6 +1298,7 @@ export function normalizeGenericRecord(o, { defaultTool, known, ctx, milestoneMs
     speed_confidence: guardedSpeed.speed_confidence,
     latency_ms: latMs,
     is_probe: inTok + outTok + cr + num(cacheWrite) + reas <= 0 ? 1 : 0,
+    billed_cost_usd: numOrNull(o.billed_cost_usd),
     provider_cost_usd: numOrNull(o.provider_cost_usd),
     reported_cost_usd: numOrNull(o.reported_cost_usd ?? o.cost_usd ?? o.cost),
     combo_name: o.combo_name ?? null,

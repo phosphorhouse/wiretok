@@ -567,9 +567,9 @@ function mount(root, ctx, initialParams = {}) {
   /* ---------------- Request Inspector drawer */
   function buildInspectorContent(req) {
     const totalTok = rowTotalTokens(req);
-    const cacheInDenom = (Number(req.input_tokens) || 0) + (Number(req.cache_read_tokens) || 0);
+    const cacheInDenom = (Number(req.uncached_input_tokens ?? req.input_tokens) || 0) + (Number(req.cache_read_tokens) || 0) + (Number(req.cache_write_tokens) || 0);
     const cacheHitPct = cacheInDenom > 0 ? ((Number(req.cache_read_tokens) || 0) / cacheInDenom) * 100 : null;
-    const ctxWin = numOrNull(req.context_window);
+    const ctxWin = numOrNull(req.context_window) || null;
     const ctxTok = numOrNull(req.context_tokens);
     const ctxPct = numOrNull(req.context_pct) ?? (ctxWin && ctxTok !== null ? (ctxTok / ctxWin) * 100 : null);
 
