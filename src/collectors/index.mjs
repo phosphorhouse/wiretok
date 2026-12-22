@@ -348,7 +348,8 @@ function applyAccountIntel(db, items, dbHelper) {
   if (typeof dbHelper === 'function') {
     try {
       const res = dbHelper(db, items);
-      const c = typeof res === 'number' ? res : Number(res?.updated ?? res?.upserted ?? items.length) || items.length;
+      // Zero stays zero: nothing new, so no open page has to be woken.
+      const c = typeof res === 'number' ? res : Number(res?.updated ?? res?.upserted ?? items.length);
       return { count: c, ok: true };
     } catch (err) {
       debugLog(err, 'applyAccountIntel:helper');

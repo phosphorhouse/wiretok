@@ -299,6 +299,7 @@ function decode(text) {
 }
 
 function unpack([routes, groups]) {
+  if (!Object.values(routes).every(Array.isArray)) throw new TypeError('damaged routes');
   const part = { groups: {}, routes };
   for (const [id, cells, top, samples] of groups) {
     const group = { cells: new Map(), top, samples: {} };
@@ -419,7 +420,7 @@ function readConsistently(db, timeZone, read) {
   try {
     return tooMany() ? null : read(openZone(db, timeZone));
   } finally {
-    if (own) db.exec('COMMIT');
+    if (own && db.isTransaction) db.exec('COMMIT');
   }
 }
 
