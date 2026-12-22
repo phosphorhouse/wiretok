@@ -8,16 +8,18 @@
  * a multiple of 15 minutes.
  *
  * Percentiles stay exact: a slot also keeps the measured values themselves.
+ * While a slot is read, every answer in it is also judged once (see passive-judge.mjs).
  */
 import { MAX_SANE_TOK_PER_SEC, MAX_SANE_TTFT_MS } from '../contracts.mjs';
+import { addToRoutes, hasAnswer, joinRoutes } from '../forensics/passive-judge.mjs';
 
 const SLOT_MS = 900_000;
 const TOP_REQUESTS = 15;
 const MAX_ZONES = 2;
 /** This row only counts how often slots were built. Slot -1 holds times that cannot be read. */
 const COUNTER = -2;
-/** Bump when the shape of a stored cell changes; every slot is then built again. */
-const FORMAT = '1';
+/** Bump when a slot stores or judges something differently; every slot is then built again. */
+const FORMAT = '2';
 
 /** Columns whose change makes a slot stale. */
 const TRACKED = [
@@ -27,6 +29,7 @@ const TRACKED = [
   'reasoning_tokens', 'compressed_tokens', 'api_list_cost_usd', 'billed_cost_usd',
   'cache_savings_usd', 'compression_savings_usd',
   'ttft_ms', 'latency_ms', 'tok_per_sec', 'queue_wait_ms', 'reasoning_duration_ms',
+  'response_id', 'combo_name', 'has_signature', 'status', 'status_code', 'meta_json',
 ];
 
 const TOKENS = [
@@ -148,7 +151,7 @@ function named({ numbers, ...cell }) {
 
 /** Requests that are hidden for the same reason share one group. */
 const groupKey = (row) => (row.merged_into_id === null ? 0 : 1) + (row.is_probe ? 2 : 0);
-const emptyGroup = () => ({ cells: new Map(), top: [], samples: Object.fromEntries(SAMPLES.map((s) => [s, []])) });
+const emptyGroup = () => ({ cells: new Map(), top: [], routes: {}, samples: Object.fromEntries(SAMPLES.map((s) => [s, []])) });
 const cellKey = (c) => `${c.account_id}\u0000${c.source_tool}\u0000${c.model_id}`;
 const byCost = (a, b) => b[0] - a[0] || b[1] - a[1];
 
@@ -201,6 +204,7 @@ function buildPart(rows) {
     }
     if (queue !== null && queue >= 0) measure('queue', queue);
     if (reasoning !== null && reasoning > 0) group.samples.reasoning.push(reasoning);
+    if (hasAnswer(row)) addToRoutes(group.routes, row);
     // The request list shows no price for these, and sorts them last.
     group.top.push([unpriced ? -1 : row.api_list_cost_usd, row.id]);
   }
@@ -227,6 +231,7 @@ function mergeParts(parts) {
         mergeCell(sum, cell);
       }
       for (const entry of group.top) target.top.push(entry);
+      joinRoutes(target.routes, group.routes);
       for (const name of SAMPLES) target.lists[name].push(group.samples[name]);
     }
   }
@@ -253,13 +258,13 @@ const FIELDS = [
 ];
 
 const encode = (part) => JSON.stringify(Object.entries(part).map(([id, g]) => [
-  Number(id), [...g.cells.values()].map((c) => [...FIELDS.map((f) => c[f]), ...c.numbers]), g.top, SAMPLES.map((s) => [...g.samples[s]]),
+  Number(id), [...g.cells.values()].map((c) => [...FIELDS.map((f) => c[f]), ...c.numbers]), g.top, SAMPLES.map((s) => [...g.samples[s]]), g.routes,
 ]));
 
 function decode(text) {
   const part = {};
-  for (const [id, cells, top, samples] of JSON.parse(text)) {
-    const group = { cells: new Map(), top, samples: {} };
+  for (const [id, cells, top, samples, routes] of JSON.parse(text)) {
+    const group = { cells: new Map(), top, routes, samples: {} };
     for (const values of cells) {
       const cell = emptyCell();
       for (let i = 0; i < FIELDS.length; i += 1) cell[FIELDS[i]] = values[i];
@@ -275,7 +280,7 @@ function decode(text) {
 
 const minuteText = (slot) => new Date(slot * SLOT_MS).toISOString().slice(0, 16);
 const rowsBetween = (db, from, to, inclusive = false) => db.prepare(
-  `SELECT id, ${TRACKED.join(', ')} FROM requests WHERE created_at >= ? AND created_at ${inclusive ? '<=' : '<'} ?`
+  `SELECT id, ${TRACKED.join(', ')} FROM requests WHERE created_at >= ? AND created_at ${inclusive ? '<=' : '<'} ? ORDER BY created_at, id`
 ).all(from, to);
 const buildSlot = (db, slot) => buildPart(rowsBetween(db, minuteText(slot), minuteText(slot + 1)));
 
@@ -364,10 +369,10 @@ function touch(zone, slot) {
 function slotsBetween(db, zone, first, last) {
   const parts = [];
   for (const row of db.prepare('SELECT slot, cells FROM usage_slots WHERE slot BETWEEN ? AND ? AND rev > 0').all(first, last)) {
-    if (!zone.unsaved.has(row.slot)) parts.push(decode(row.cells));
+    if (!zone.unsaved.has(row.slot)) parts.push([row.slot, decode(row.cells)]);
   }
-  for (const [slot, part] of zone.unsaved) if (slot >= first && slot <= last) parts.push(part);
-  return mergeParts(parts);
+  for (const [slot, part] of zone.unsaved) if (slot >= first && slot <= last) parts.push([slot, part]);
+  return mergeParts(parts.sort((a, b) => a[0] - b[0]).map(([, part]) => part));
 }
 
 /** Read a few days ahead of the first question. Returns how many are left. */
@@ -416,6 +421,11 @@ export function readUsage(db, filters = {}, timeZone = 'UTC') {
   const last = to ? Math.floor((toMs + 1) / SLOT_MS) - 1 : Infinity;
   const days = [];
   const push = (date, part) => { if (Object.keys(part).length) days.push({ date, part }); };
+  const edge = (start, end) => {
+    if (start <= end) push(zone.dayOf(Math.floor(Date.parse(start) / SLOT_MS)), buildPart(rowsBetween(db, start, end, true)));
+  };
+  const iso = (ms) => new Date(ms).toISOString();
+  if (from && fromMs % SLOT_MS) edge(from, iso(Math.min(toMs, first * SLOT_MS - 1)));
   for (const day of zone.days.values()) {
     if (day.last < first || day.first > last) continue;
     if (day.first >= first && day.last <= last) {
@@ -425,15 +435,12 @@ export function readUsage(db, filters = {}, timeZone = 'UTC') {
       push(day.date, slotsBetween(db, zone, Math.max(first, day.first), Math.min(last, day.last)));
     }
   }
-  const edge = (start, end) => {
-    if (start <= end) push(zone.dayOf(Math.floor(Date.parse(start) / SLOT_MS)), buildPart(rowsBetween(db, start, end, true)));
-  };
-  const iso = (ms) => new Date(ms).toISOString();
-  if (from && fromMs % SLOT_MS) edge(from, iso(Math.min(toMs, first * SLOT_MS - 1)));
   if (to && (toMs + 1) % SLOT_MS && !(from && fromMs % SLOT_MS && first > last + 1)) {
     edge(iso(Math.max(fromMs, (last + 1) * SLOT_MS)), to);
   }
 
+  // Edges and days in calendar order, because runs of a route are joined in time.
+  days.sort((a, b) => compareText(a.date, b.date));
   const groups = [];
   for (const { date, part } of days) {
     for (const [id, group] of Object.entries(part)) {
@@ -535,6 +542,11 @@ class Usage {
 
   sampleCount(name) {
     return this.groups.reduce((sum, { group }) => sum + group.samples[name].length, 0);
+  }
+
+  /** What the answers of each route looked like, as runs in time order. */
+  routes() {
+    return this.groups.reduce((all, { group }) => joinRoutes(all, group.routes), {});
   }
 
   /** IDs of the most expensive requests, highest first. */

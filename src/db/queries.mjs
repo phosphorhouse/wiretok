@@ -34,6 +34,7 @@ import {
 } from '../pricing/cost-engine.mjs';
 import { LEGACY_PLACEHOLDER, CATALOG_WINDOW, catalogWindows } from './catalog.mjs';
 import { prepareQuotaHistory } from './quota-outlook.mjs';
+import { hasAnswer, judgeRequest } from '../forensics/passive-judge.mjs';
 import { HAS_TIMING_SQL, mostExpensiveFirst, readUsage } from './usage-index.mjs';
 import { getUsdTry } from '../pricing/fx.mjs';
 
@@ -97,6 +98,7 @@ const REQUEST_COLS = `
 const SPEED_CONFIDENCE_SET = new Set(SPEED_CONFIDENCES);
 const WATCH_MODE_SET = new Set(WATCH_MODES);
 const PROBE_MODELS_SET = new Set(['connection-test', 'model-sync', 'health-check', 'healthcheck']);
+const WARNING_SWITCHES = ['warn_quota', 'warn_model', 'warn_cost', 'warn_failing'];
 const DEFAULT_ALERTS = Object.freeze({
   enabled: true,
   compaction_warn: true,
@@ -584,6 +586,7 @@ export function getSettings(db) {
       parsedAlerts.compaction_crit !== undefined
         ? Boolean(parsedAlerts.compaction_crit)
         : DEFAULT_ALERTS.compaction_crit,
+    ...Object.fromEntries(WARNING_SWITCHES.map((key) => [key, parsedAlerts[key] !== undefined ? Boolean(parsedAlerts[key]) : true])),
     daily_budget_usd: Math.max(0, Number(parsedAlerts.daily_budget_usd ?? DEFAULT_ALERTS.daily_budget_usd) || 0),
     quota_low_pct: Math.min(
       100,
@@ -745,6 +748,7 @@ export function updateSettings(db, patch = {}) {
       ...(clean.enabled !== undefined ? { enabled: Boolean(clean.enabled) } : {}),
       ...(clean.compaction_warn !== undefined ? { compaction_warn: Boolean(clean.compaction_warn) } : {}),
       ...(clean.compaction_crit !== undefined ? { compaction_crit: Boolean(clean.compaction_crit) } : {}),
+      ...Object.fromEntries(WARNING_SWITCHES.filter((key) => clean[key] !== undefined).map((key) => [key, Boolean(clean[key])])),
       ...(clean.daily_budget_usd !== undefined
         ? { daily_budget_usd: Math.max(0, Number(clean.daily_budget_usd) || 0) }
         : {}),
@@ -3402,6 +3406,9 @@ export function getRequestById(db, requestId, opts = {}) {
       api_list_cost_try: row.api_list_cost_usd == null ? null : roundNum(row.api_list_cost_usd * fxUsdTry, 4),
       billed_cost_try: row.billed_cost_usd == null ? null : roundNum(row.billed_cost_usd * fxUsdTry, 4),
       meta: safeJsonParse(row.meta_json, null),
+      // A tool may log no ID while the router's own record of the same request has one.
+      identity: [row, ...hops].filter(hasAnswer).map(judgeRequest).find((seen) => seen.verdict !== 'none') ??
+        (hasAnswer(row) ? judgeRequest(row) : null),
       merged_hops: hops,
       parent_request: parentRequest,
     },

@@ -156,9 +156,16 @@ export function collectClaudeCode(db, opts = {}) {
           };
           timingByMsg.set(msgKey, tInfo);
         }
-        if (tsMs && Array.isArray(msg.content)) {
+        if (Array.isArray(msg.content)) {
           for (const block of msg.content) {
             if (!block || typeof block !== 'object') continue;
+            // Only whether it is there. The signature itself is not kept.
+            if (block.type === 'redacted_thinking') tInfo.thinking ??= 'signed';
+            if (block.type === 'thinking') {
+              const signed = typeof block.signature === 'string' && block.signature.length >= 64;
+              tInfo.thinking = signed && tInfo.thinking !== 'unsigned' ? 'signed' : 'unsigned';
+            }
+            if (!tsMs) continue;
             if ((block.type === 'thinking' || block.type === 'redacted_thinking') && !tInfo.firstReasonMs) {
               tInfo.firstReasonMs = tsMs;
             } else if (block.type === 'text' && !tInfo.firstTextMs) {
@@ -248,6 +255,7 @@ export function collectClaudeCode(db, opts = {}) {
           meta_json: JSON.stringify({
             message_id: msg.id || undefined,
             request_id: o.requestId || undefined,
+            thinking: tInfo.thinking,
             service_tier: u.service_tier || undefined,
             speed_confidence: speed.speed_confidence,
             cache_write_5m_tokens: w5 || undefined,
