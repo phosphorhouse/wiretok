@@ -253,8 +253,10 @@ function repairPrivateModelIds(db, now) {
   db.exec('SAVEPOINT repair_model_ids');
   try {
     for (const { model_id: old, model_raw: raw } of rows) {
-      const id = normalizeModelId(raw);
-      if (id === old || old !== unmaskedModelId(raw)) continue;
+      // Events that came through the ingest route went through the rule twice.
+      const once = unmaskedModelId(raw);
+      const id = old === once ? normalizeModelId(raw) : normalizeModelId(normalizeModelId(raw));
+      if (id === old || (old !== once && old !== unmaskedModelId(once))) continue;
       moveRequests.run(id, old, raw);
       followRequests.run(old, id, raw);
     }

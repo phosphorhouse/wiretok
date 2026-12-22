@@ -248,7 +248,9 @@ export function restoreShown(body, stored, cover, field = '') {
   if (names.size < known.length) throw unclear(`A name in ${field}`);
   return Object.fromEntries(Object.entries(body).map(([key, item]) => {
     const name = names.get(key) ?? key;
-    return [name, restoreShown(item, stored?.[name], cover, name)];
+    // Settings can also be sent as contextWindowOverrides, but they are stored as context_window_overrides.
+    const before = stored?.[name] ?? stored?.[name.replace(/[A-Z]/g, (letter) => `_${letter.toLowerCase()}`)];
+    return [name, restoreShown(item, before, cover, name)];
   }));
 }
 
@@ -414,8 +416,8 @@ export const forPairedViewer = (value) => onlyListed(maskPrivate(value));
 /* ------------------------------------------------------------- Exports that are made to be shared */
 
 const PARTS = new Set('filters kpis rolling5h perRequestStats byAccount byModel bySource requests quotas merged_hop'.split(' '));
-const NAMES = new Set('account_id account_id_masked account_email session_id parent_session_id model_id modelId model_raw raw_model provider source_tool sourceTool workspace'.split(' '));
-const CODES = new Set('era plan_type detected_plan effort service_tier window_key speed_confidence pricing_status endpoint_mode verdict'.split(' '));
+const NAMES = new Set('account_id account_id_masked account_email session_id parent_session_id model_id modelId model_raw raw_model workspace'.split(' '));
+const CODES = new Set('provider source_tool sourceTool era plan_type detected_plan effort service_tier window_key speed_confidence pricing_status endpoint_mode verdict'.split(' '));
 const TIME = /_at$|^(?:from|to|since|window_start|window_reset)$/;
 const STATUS = /^(?:(?:error:)?\d{3}|ok|success|succeeded|completed?|error|failed|failure|timeout|cancell?ed|aborted|incomplete|pending|running|unknown)$/i;
 
