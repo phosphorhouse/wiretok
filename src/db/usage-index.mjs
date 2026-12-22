@@ -4,8 +4,11 @@
  * `usage_slots` keeps one row per quarter hour with everything the dashboard adds up.
  * Triggers on `requests` mark a slot as stale (rev = 0) whoever writes it: this server,
  * the CLI or an older Wiretok. Only stale slots are read again. In memory the slots are
- * joined to calendar days of the viewer's time zone, because every zone offset in use is
- * a multiple of 15 minutes.
+ * joined to calendar days of the viewer's time zone. That works from 2020 on, because since
+ * then no zone has had an offset or a change of clocks inside a quarter hour.
+ *
+ * Requests from before 2020, or with a time in any other shape than toISOString() writes, are
+ * never put into a slot. They are read again for every question and compared as text like in SQL.
  *
  * Percentiles stay exact: a slot also keeps the measured values themselves.
  * While a slot is read, every answer in it is also judged once (see passive-judge.mjs).
@@ -14,16 +17,18 @@ import { MAX_SANE_TOK_PER_SEC, MAX_SANE_TTFT_MS } from '../contracts.mjs';
 import { addToRoutes, hasAnswer, joinRoutes } from '../forensics/passive-judge.mjs';
 
 const SLOT_MS = 900_000;
+const FIRST_MS = Date.UTC(2020, 0, 1);
 const TOP_REQUESTS = 15;
 const MAX_ZONES = 2;
-/** This row only counts how often slots were built. Slot -1 holds times that cannot be read. */
-const COUNTER = -2;
+/** Slots built in one go. More than this many stale ones are left to the background. */
+const STEP = 40;
+const STEP_MS = 80;
 /** Bump when a slot stores or judges something differently; every slot is then built again. */
-const FORMAT = '2';
+const FORMAT = '3';
 
 /** Columns whose change makes a slot stale. */
 const TRACKED = [
-  'created_at', 'account_id', 'account_email', 'source_tool', 'model_id', 'provider',
+  'id', 'created_at', 'account_id', 'account_email', 'source_tool', 'model_id', 'provider',
   'merged_into_id', 'is_probe', 'pricing_status', 'speed_confidence',
   'input_tokens', 'uncached_input_tokens', 'output_tokens', 'cache_read_tokens', 'cache_write_tokens',
   'reasoning_tokens', 'compressed_tokens', 'api_list_cost_usd', 'billed_cost_usd',
@@ -49,12 +54,18 @@ const WIDTH = CARRY + BROKEN.length;
 const AT = Object.fromEntries([...WHOLE, ...BROKEN].map((key, i) => [key, i]));
 const SAMPLES = ['cost', 'ttft', 'tps', 'latency', 'reasoning'];
 
-/** Any other shape than UTC ISO text cannot be ordered as text and lands in slot -1. */
-const slotSql = (col) => `CASE WHEN ${col} GLOB '????-??-??T??:??:??*Z' THEN unixepoch(${col}) / 900 ELSE -1 END`;
+/** True for a time that has a certain place. The CASE keeps text like 'now' away from strftime(). */
+const placedSql = (col) => `CASE WHEN ${col} >= '2020-01-01T00:00:00.000Z' AND ${col}
+  GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9].[0-9][0-9][0-9]Z'
+  AND substr(${col}, 12, 2) < '24' THEN strftime('%Y-%m-%dT%H:%M:%fZ', ${col}) IS ${col} ELSE 0 END`;
+const PLACED = placedSql('created_at');
+/** Number of the quarter hour, or NULL. */
+const slotSql = (col) => `CASE WHEN ${placedSql(col)} THEN unixepoch(${col}) / 900 END`;
 const markSql = (row) => `
   UPDATE usage_slots SET rev = 0 WHERE slot = ${slotSql(`${row}.created_at`)} AND rev != 0;
   INSERT INTO usage_slots (slot) SELECT ${slotSql(`${row}.created_at`)}
-    WHERE NOT EXISTS (SELECT 1 FROM usage_slots WHERE slot = ${slotSql(`${row}.created_at`)});`;
+    WHERE ${placedSql(`${row}.created_at`)}
+      AND NOT EXISTS (SELECT 1 FROM usage_slots WHERE slot = ${slotSql(`${row}.created_at`)});`;
 
 /** A request with any measured time, as the session index stores it. */
 export const HAS_TIMING_SQL = 'ttft_ms IS NOT NULL OR tpot_ms IS NOT NULL OR tok_per_sec IS NOT NULL';
@@ -82,8 +93,10 @@ export function initUsageIndex(db) {
       WHERE merged_into_id IS NULL AND COALESCE(is_probe, 0) = 0;
     CREATE INDEX IF NOT EXISTS idx_requests_session_shown
       ON requests(session_id, created_at, id, context_tokens, (${HAS_TIMING_SQL}), pricing_status)
-      WHERE merged_into_id IS NULL AND COALESCE(is_probe, 0) = 0;`);
-  if (db.prepare("SELECT value FROM meta WHERE key = 'usage_index'").get()?.value === FORMAT) return;
+      WHERE merged_into_id IS NULL AND COALESCE(is_probe, 0) = 0;
+    CREATE INDEX IF NOT EXISTS idx_requests_unplaced ON requests(created_at) WHERE NOT (${PLACED});`);
+  const triggers = db.prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'usage_slot_%'").get().n;
+  if (triggers === 4 && db.prepare("SELECT value FROM meta WHERE key = 'usage_index'").get()?.value === FORMAT) return;
   const list = (row) => TRACKED.map((c) => `${row}.${c}`).join(', ');
   db.exec('SAVEPOINT usage_index');
   try {
@@ -91,13 +104,19 @@ export function initUsageIndex(db) {
       DROP TRIGGER IF EXISTS usage_slot_insert;
       DROP TRIGGER IF EXISTS usage_slot_delete;
       DROP TRIGGER IF EXISTS usage_slot_update;
+      DROP TRIGGER IF EXISTS usage_slot_replace;
+      -- INSERT OR REPLACE removes the old row without telling the delete trigger.
+      CREATE TRIGGER usage_slot_replace BEFORE INSERT ON requests BEGIN
+        UPDATE usage_slots SET rev = 0 WHERE rev != 0 AND slot IN (SELECT ${slotSql('created_at')} FROM requests
+          WHERE (dedup_key = NEW.dedup_key OR id = NEW.id) AND created_at IS NOT NEW.created_at);
+      END;
       CREATE TRIGGER usage_slot_insert AFTER INSERT ON requests BEGIN ${markSql('NEW')} END;
       CREATE TRIGGER usage_slot_delete AFTER DELETE ON requests BEGIN ${markSql('OLD')} END;
       CREATE TRIGGER usage_slot_update AFTER UPDATE OF ${TRACKED.join(', ')} ON requests
         WHEN (${list('OLD')}) IS NOT (${list('NEW')})
         BEGIN ${markSql('OLD')} ${markSql('NEW')} END;
-      DELETE FROM usage_slots WHERE slot != ${COUNTER};
-      INSERT INTO usage_slots (slot) SELECT DISTINCT ${slotSql('created_at')} FROM requests;
+      DELETE FROM usage_slots;
+      INSERT INTO usage_slots (slot) SELECT DISTINCT ${slotSql('created_at')} FROM requests WHERE ${PLACED};
       INSERT INTO meta (key, value, updated_at) VALUES ('usage_index', '${FORMAT}', strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at;
       RELEASE usage_index`);
@@ -149,17 +168,21 @@ function named({ numbers, ...cell }) {
   return cell;
 }
 
-/** Requests that are hidden for the same reason share one group. */
+/**
+ * A part is what one stretch of time adds up to: `groups` by why a request is hidden, and the
+ * `routes` of all of them together, because only then their answers are in order.
+ */
+const emptyPart = () => ({ groups: {}, routes: {} });
 const groupKey = (row) => (row.merged_into_id === null ? 0 : 1) + (row.is_probe ? 2 : 0);
-const emptyGroup = () => ({ cells: new Map(), top: [], routes: {}, samples: Object.fromEntries(SAMPLES.map((s) => [s, []])) });
+const emptyGroup = () => ({ cells: new Map(), top: [], samples: Object.fromEntries(SAMPLES.map((s) => [s, []])) });
 const cellKey = (c) => `${c.account_id}\u0000${c.source_tool}\u0000${c.model_id}`;
 const byCost = (a, b) => b[0] - a[0] || b[1] - a[1];
 
-/** Add up raw request rows into a part: `{ [group]: { cells, top, samples } }`. */
-function buildPart(rows) {
-  const part = {};
+/** Add up raw request rows, oldest first. */
+function buildPart(rows, { judge = true } = {}) {
+  const part = emptyPart();
   for (const row of rows) {
-    const group = (part[groupKey(row)] ??= emptyGroup());
+    const group = (part.groups[groupKey(row)] ??= emptyGroup());
     const key = cellKey(row);
     let cell = group.cells.get(key);
     if (!cell) group.cells.set(key, (cell = emptyCell(row.account_id, row.source_tool, row.model_id, key)));
@@ -204,7 +227,7 @@ function buildPart(rows) {
     }
     if (queue !== null && queue >= 0) measure('queue', queue);
     if (reasoning !== null && reasoning > 0) group.samples.reasoning.push(reasoning);
-    if (hasAnswer(row)) addToRoutes(group.routes, row);
+    if (judge && !row.is_probe && hasAnswer(row)) addToRoutes(part.routes, row);
     // The request list shows no price for these, and sorts them last.
     group.top.push([unpriced ? -1 : row.api_list_cost_usd, row.id]);
   }
@@ -212,7 +235,7 @@ function buildPart(rows) {
 }
 
 function finishPart(part) {
-  for (const group of Object.values(part)) {
+  for (const group of Object.values(part.groups)) {
     group.top = group.top.sort(byCost).slice(0, TOP_REQUESTS);
     for (const name of SAMPLES) group.samples[name] = Float64Array.from(group.samples[name]).sort();
   }
@@ -221,21 +244,21 @@ function finishPart(part) {
 
 function mergeParts(parts) {
   if (parts.length === 1) return parts[0];
-  const out = {};
+  const out = emptyPart();
   for (const part of parts) {
-    for (const [id, group] of Object.entries(part)) {
-      const target = (out[id] ??= { ...emptyGroup(), lists: Object.fromEntries(SAMPLES.map((s) => [s, []])) });
+    joinRoutes(out.routes, part.routes);
+    for (const [id, group] of Object.entries(part.groups)) {
+      const target = (out.groups[id] ??= { ...emptyGroup(), lists: Object.fromEntries(SAMPLES.map((s) => [s, []])) });
       for (const [key, cell] of group.cells) {
         let sum = target.cells.get(key);
         if (!sum) target.cells.set(key, (sum = emptyCell(cell.account_id, cell.source_tool, cell.model_id, key)));
         mergeCell(sum, cell);
       }
       for (const entry of group.top) target.top.push(entry);
-      joinRoutes(target.routes, group.routes);
       for (const name of SAMPLES) target.lists[name].push(group.samples[name]);
     }
   }
-  for (const group of Object.values(out)) {
+  for (const group of Object.values(out.groups)) {
     group.top = group.top.sort(byCost).slice(0, TOP_REQUESTS);
     for (const name of SAMPLES) {
       const lists = group.lists[name];
@@ -257,14 +280,15 @@ const FIELDS = [
   'first_seen_at', 'last_seen_at', 'min_cost', 'max_cost',
 ];
 
-const encode = (part) => JSON.stringify(Object.entries(part).map(([id, g]) => [
-  Number(id), [...g.cells.values()].map((c) => [...FIELDS.map((f) => c[f]), ...c.numbers]), g.top, SAMPLES.map((s) => [...g.samples[s]]), g.routes,
-]));
+const encode = (part) => JSON.stringify([part.routes, Object.entries(part.groups).map(([id, g]) => [
+  Number(id), [...g.cells.values()].map((c) => [...FIELDS.map((f) => c[f]), ...c.numbers]), g.top, SAMPLES.map((s) => [...g.samples[s]]),
+])]);
 
 function decode(text) {
-  const part = {};
-  for (const [id, cells, top, samples, routes] of JSON.parse(text)) {
-    const group = { cells: new Map(), top, routes, samples: {} };
+  const [routes, groups] = JSON.parse(text);
+  const part = { groups: {}, routes };
+  for (const [id, cells, top, samples] of groups) {
+    const group = { cells: new Map(), top, samples: {} };
     for (const values of cells) {
       const cell = emptyCell();
       for (let i = 0; i < FIELDS.length; i += 1) cell[FIELDS[i]] = values[i];
@@ -273,115 +297,155 @@ function decode(text) {
       group.cells.set(cell.key, cell);
     }
     SAMPLES.forEach((name, i) => { group.samples[name] = Float64Array.from(samples[i]); });
-    part[id] = group;
+    part.groups[id] = group;
   }
   return part;
 }
 
 const minuteText = (slot) => new Date(slot * SLOT_MS).toISOString().slice(0, 16);
 const rowsBetween = (db, from, to, inclusive = false) => db.prepare(
-  `SELECT id, ${TRACKED.join(', ')} FROM requests WHERE created_at >= ? AND created_at ${inclusive ? '<=' : '<'} ? ORDER BY created_at, id`
+  `SELECT ${TRACKED.join(', ')} FROM requests
+    WHERE created_at >= ? AND created_at ${inclusive ? '<=' : '<'} ? AND ${PLACED} ORDER BY created_at, id`
 ).all(from, to);
 const buildSlot = (db, slot) => buildPart(rowsBetween(db, minuteText(slot), minuteText(slot + 1)));
 
-/**
- * Build stale slots. Another process may hold the write lock for a while, and a page must
- * not wait for it, so a slot that cannot be saved is only answered from memory.
- * @returns {{ left: number, unsaved: Map<number, object> }}
- */
-export function refreshUsageIndex(db, limit = Infinity) {
-  const unsaved = new Map();
-  const stale = db.prepare('SELECT slot FROM usage_slots WHERE rev = 0 AND slot >= 0 ORDER BY slot DESC').all();
-  if (!stale.length) return { left: 0, unsaved };
-  const batch = stale.slice(0, limit);
-  const nested = db.isTransaction === true;
-  let writable = !nested;
-  if (writable) {
-    try {
-      db.exec('PRAGMA busy_timeout = 0; BEGIN IMMEDIATE');
-    } catch {
-      writable = false; // busy: another process is writing
-    } finally {
-      db.exec('PRAGMA busy_timeout = 5000');
-    }
+/** Requests without a certain place, by the day that SQL gives them. */
+function unplacedDays(db, from, to, timeZone) {
+  const rows = db.prepare(`SELECT ${TRACKED.join(', ')}, date(created_at) AS utc_day FROM requests
+    WHERE NOT (${PLACED}) AND created_at >= ? ${to ? 'AND created_at <= ?' : ''} ORDER BY created_at, id`).all(from, ...(to ? [to] : []));
+  const dayOf = timeZone && timeZone !== 'UTC' ? dayFormatter(timeZone) : null;
+  const days = new Map();
+  for (const row of rows) {
+    const date = dayOf ? dayOf(row.created_at) : row.utc_day;
+    if (!days.has(date)) days.set(date, []);
+    days.get(date).push(row);
   }
-  if (!writable) {
-    for (const { slot } of batch) unsaved.set(slot, buildSlot(db, slot));
-    return { left: stale.length, unsaved };
+  // Without a certain time nobody knows which answer came first, so these are not judged.
+  return [...days].map(([date, list]) => ({ date, part: buildPart(list, { judge: false }) }));
+}
+
+const staleSlots = (db, limit) => db.prepare('SELECT slot FROM usage_slots WHERE rev = 0 ORDER BY slot DESC LIMIT ?').all(limit).map((r) => r.slot);
+const otherWrites = (db) => db.prepare('PRAGMA data_version').get().data_version;
+
+/**
+ * Build a few stale slots and save them. They are added up before the write lock is taken, so
+ * the lock is held for a moment only, and nobody waits for it: while another process or a
+ * transaction of the caller is writing, the built parts are only handed back.
+ * @returns {{ left: number, blocked: boolean, unsaved: Map<number, object> }}
+ */
+export function refreshUsageIndex(db, limit = STEP) {
+  const stale = staleSlots(db, limit + 1);
+  const version = otherWrites(db);
+  const started = performance.now();
+  const parts = new Map();
+  const add = (slots) => {
+    for (const slot of slots) {
+      parts.set(slot, buildSlot(db, slot));
+      if (performance.now() - started > STEP_MS && limit <= STEP) break;
+    }
+  };
+  add(stale.slice(0, limit));
+  const result = (saved) => ({ left: saved ? stale.length - parts.size : stale.length, blocked: !saved, unsaved: saved ? new Map() : parts });
+  if (!parts.size) return result(true);
+  if (db.isTransaction) return result(false);
+  try {
+    db.exec('PRAGMA busy_timeout = 0; BEGIN IMMEDIATE');
+  } catch {
+    return result(false); // busy: another process is writing
+  } finally {
+    db.exec('PRAGMA busy_timeout = 5000');
   }
   try {
+    if (otherWrites(db) !== version) add([...parts.keys()]);
     // Not MAX(rev) + 1: editing the newest slot would hand out a number that was already seen.
-    const { rev } = db.prepare(`INSERT INTO usage_slots (slot, rev) VALUES (${COUNTER}, 1)
-      ON CONFLICT(slot) DO UPDATE SET rev = rev + 1 RETURNING rev`).get();
+    const { rev } = db.prepare(`INSERT INTO meta (key, value, updated_at)
+      VALUES ('usage_index_rev', '1', strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+      ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1 RETURNING CAST(value AS INTEGER) AS rev`).get();
     const save = db.prepare('UPDATE usage_slots SET rev = ?, cells = ? WHERE slot = ?');
-    for (const { slot } of batch) save.run(rev, encode(buildSlot(db, slot)), slot);
+    for (const [slot, part] of parts) save.run(rev, encode(part), slot);
     db.exec('COMMIT');
   } catch (err) {
     db.exec('ROLLBACK');
     throw err;
   }
-  return { left: stale.length - batch.length, unsaved };
+  return result(true);
 }
 
-/** @type {WeakMap<object, { seen: number, zones: Map<string, object> }>} */
+/** @type {WeakMap<object, Map<string, object>>} */
 const memory = new WeakMap();
 
-function zoneFormatter(timeZone) {
-  if (!timeZone || timeZone === 'UTC') return (slot) => new Date(slot * SLOT_MS).toISOString().slice(0, 10);
-  const calendar = new Intl.DateTimeFormat('sv-SE', { timeZone });
-  return (slot) => calendar.format(slot * SLOT_MS);
+/**
+ * Calendar day of a time in one zone. Formatting is slow, so since 2020 it is done once per
+ * quarter hour. Older clock changes can lie inside one.
+ */
+export function dayFormatter(timeZone) {
+  const calendar = new Intl.DateTimeFormat('sv-SE', { timeZone: timeZone || 'UTC' });
+  const known = new Map();
+  return (time) => {
+    const ms = typeof time === 'number' ? time : Date.parse(time);
+    if (!Number.isFinite(ms)) return null;
+    if (ms < FIRST_MS) return calendar.format(ms);
+    const slot = Math.floor(ms / SLOT_MS);
+    if (!known.has(slot)) known.set(slot, calendar.format(ms));
+    return known.get(slot);
+  };
 }
 
-/** Days of one time zone, kept up to date slot by slot. */
+/**
+ * Days of one time zone, kept up to date slot by slot. Null while more is stale than a
+ * question should have to wait for.
+ */
 function openZone(db, timeZone) {
-  let state = memory.get(db);
-  if (!state) memory.set(db, (state = { zones: new Map() }));
-  let zone = state.zones.get(timeZone);
-  if (zone) {
-    state.zones.delete(timeZone);
-  } else {
-    zone = { seen: 0, dayOf: zoneFormatter(timeZone), days: new Map() };
-  }
-  state.zones.set(timeZone, zone);
-  if (state.zones.size > MAX_ZONES) state.zones.delete(state.zones.keys().next().value);
+  if (staleSlots(db, STEP + 1).length > STEP) return null;
+  let zones = memory.get(db);
+  if (!zones) memory.set(db, (zones = new Map()));
+  let zone = zones.get(timeZone);
+  if (zone) zones.delete(timeZone);
+  else zone = { seen: 0, dayOf: dayFormatter(timeZone), days: new Map() };
+  zones.set(timeZone, zone);
+  if (zones.size > MAX_ZONES) zones.delete(zones.keys().next().value);
 
-  const { unsaved } = refreshUsageIndex(db);
-  const changed = db.prepare('SELECT slot, rev FROM usage_slots WHERE rev > ? AND slot >= 0').all(zone.seen);
-  for (const { slot, rev } of changed) {
-    touch(zone, slot);
-    if (rev > zone.seen) zone.next = Math.max(zone.next || 0, rev);
+  zone.unsaved = refreshUsageIndex(db, STEP + 1).unsaved;
+  let seen = zone.seen;
+  for (const { slot, rev } of db.prepare('SELECT slot, rev FROM usage_slots WHERE rev > ?').all(zone.seen)) {
+    const date = zone.dayOf(slot * SLOT_MS);
+    let day = zone.days.get(date);
+    if (!day) zone.days.set(date, (day = { date, first: slot, last: slot, part: null }));
+    day.first = Math.min(day.first, slot);
+    day.last = Math.max(day.last, slot);
+    day.part = null;
+    seen = Math.max(seen, rev);
   }
-  if (zone.next) zone.seen = zone.next;
-  for (const slot of unsaved.keys()) touch(zone, slot);
-  zone.unsaved = unsaved;
+  zone.seen = seen;
   return zone;
 }
 
 /** The zone that was asked for last, so that its days are not joined a second time for UTC. */
-const lastZone = (db) => [...(memory.get(db)?.zones.keys() ?? [])].pop() ?? 'UTC';
+const lastZone = (db) => [...(memory.get(db)?.keys() ?? [])].pop() ?? 'UTC';
 
-function touch(zone, slot) {
-  const date = zone.dayOf(slot);
-  let day = zone.days.get(date);
-  if (!day) zone.days.set(date, (day = { date, first: slot, last: slot, part: null }));
-  day.first = Math.min(day.first, slot);
-  day.last = Math.max(day.last, slot);
-  day.part = null;
-}
-
-function slotsBetween(db, zone, first, last) {
-  const parts = [];
-  for (const row of db.prepare('SELECT slot, cells FROM usage_slots WHERE slot BETWEEN ? AND ? AND rev > 0').all(first, last)) {
-    if (!zone.unsaved.has(row.slot)) parts.push([row.slot, decode(row.cells)]);
+/** The saved slots of a day, or the piece of it that lies inside a period, with those not saved yet. */
+function readDay(db, zone, day, first = day.first, last = day.last) {
+  const mine = (slot) => slot >= first && slot <= last && zone.dayOf(slot * SLOT_MS) === day.date;
+  const parts = [...zone.unsaved].filter(([slot]) => mine(slot));
+  // What is not saved may still be taken back, so it is never kept in memory.
+  const whole = !parts.length && first <= day.first && last >= day.last;
+  if (whole && day.part) return day.part;
+  if (day.first <= day.last) {
+    const rows = db.prepare('SELECT slot, cells FROM usage_slots WHERE slot BETWEEN ? AND ? AND rev > 0')
+      .all(Math.max(first, day.first), Math.min(last, day.last));
+    for (const { slot, cells } of rows) if (!zone.unsaved.has(slot) && mine(slot)) parts.push([slot, decode(cells)]);
   }
-  for (const [slot, part] of zone.unsaved) if (slot >= first && slot <= last) parts.push([slot, part]);
-  return mergeParts(parts.sort((a, b) => a[0] - b[0]).map(([, part]) => part));
+  const part = mergeParts(parts.sort((a, b) => a[0] - b[0]).map(([, p]) => p));
+  if (whole) day.part = part;
+  return part;
 }
 
 /** Read a few days ahead of the first question. Returns how many are left. */
 export function warmUsageIndex(db, timeZone, limit = 5) {
-  const cold = [...openZone(db, timeZone).days.values()].filter((day) => !day.part);
-  for (const day of cold.slice(0, limit)) day.part = slotsBetween(db, openZone(db, timeZone), day.first, day.last);
+  const zone = openZone(db, timeZone);
+  if (!zone) return 0;
+  const cold = [...zone.days.values()].filter((day) => !day.part);
+  for (const day of cold.slice(0, limit)) readDay(db, zone, day);
   return Math.max(0, cold.length - limit);
 }
 
@@ -389,17 +453,21 @@ const UTC_ISO = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
 /** Filters that the index does not know are answered by the plain SQL in queries.mjs. */
 const OTHER_FILTERS = [
   'era', 'accountId', 'account_id', 'account', 'modelId', 'model_id', 'model', 'sourceTool', 'source_tool',
-  'source', 'workspace', 'sessionId', 'session_id', 'status', 'q', 'search', 'checkInRow',
+  'source', 'workspace', 'status',
 ];
+/** For these "all" is a word like any other. */
+const LITERAL_FILTERS = ['sessionId', 'session_id', 'q', 'search', 'checkInRow'];
 
 /**
- * Totals for a period, or null when this question needs the plain SQL.
+ * Totals for a period, or null when this question needs the plain SQL: for a filter that is
+ * unknown here, and while many slots are still to be built.
  * @param {import('node:sqlite').DatabaseSync} db
  * @param {{ from?: string, to?: string, includeRawHops?: boolean, includeProbes?: boolean }} filters
  * @param {string} [timeZone] only matters for byDay()
  */
 export function readUsage(db, filters = {}, timeZone = lastZone(db)) {
   if (OTHER_FILTERS.some((key) => filters[key] && filters[key] !== 'all')) return null;
+  if (LITERAL_FILTERS.some((key) => filters[key])) return null;
   let from = filters.from ? String(filters.from).trim() : '';
   let to = filters.to ? String(filters.to).trim() : '';
   if (/^\d{4}-\d{2}-\d{2}$/.test(from)) from += 'T00:00:00.000Z';
@@ -408,8 +476,6 @@ export function readUsage(db, filters = {}, timeZone = lastZone(db)) {
   const fromMs = from ? Date.parse(from) : -Infinity;
   const toMs = to ? Date.parse(to) : Infinity;
   if (Number.isNaN(fromMs) || Number.isNaN(toMs)) return null;
-  if (db.prepare(`SELECT 1 FROM usage_slots WHERE slot = -1 AND EXISTS
-      (SELECT 1 FROM requests WHERE ${slotSql('created_at')} = -1)`).get()) return null;
 
   let zone;
   try {
@@ -418,41 +484,39 @@ export function readUsage(db, filters = {}, timeZone = lastZone(db)) {
     if (err instanceof RangeError) return readUsage(db, filters, 'UTC'); // unknown time zone name
     throw err;
   }
+  if (!zone) return null;
 
   // Slots that lie completely inside the period; its two ends are cut from the requests.
   const first = from ? Math.ceil(fromMs / SLOT_MS) : -Infinity;
   const last = to ? Math.floor((toMs + 1) / SLOT_MS) - 1 : Infinity;
   const days = [];
-  const push = (date, part) => { if (Object.keys(part).length) days.push({ date, part }); };
   const edge = (start, end) => {
-    if (start <= end) push(zone.dayOf(Math.floor(Date.parse(start) / SLOT_MS)), buildPart(rowsBetween(db, start, end, true)));
+    if (start <= end) days.push({ date: zone.dayOf(start), part: buildPart(rowsBetween(db, start, end, true)) });
   };
   const iso = (ms) => new Date(ms).toISOString();
   if (from && fromMs % SLOT_MS) edge(from, iso(Math.min(toMs, first * SLOT_MS - 1)));
-  for (const day of zone.days.values()) {
-    if (day.last < first || day.first > last) continue;
-    if (day.first >= first && day.last <= last) {
-      day.part ??= slotsBetween(db, zone, day.first, day.last);
-      push(day.date, day.part);
-    } else {
-      push(day.date, slotsBetween(db, zone, Math.max(first, day.first), Math.min(last, day.last)));
-    }
+  const dates = new Map(zone.days);
+  for (const slot of zone.unsaved.keys()) {
+    const date = zone.dayOf(slot * SLOT_MS);
+    if (!dates.has(date)) dates.set(date, { date, first: Infinity, last: -Infinity });
   }
+  for (const day of dates.values()) days.push({ date: day.date, part: readDay(db, zone, day, first, last) });
   if (to && (toMs + 1) % SLOT_MS && !(from && fromMs % SLOT_MS && first > last + 1)) {
     edge(iso(Math.max(fromMs, (last + 1) * SLOT_MS)), to);
   }
+  days.push(...unplacedDays(db, filters.from ? String(filters.from).trim() : '', to, timeZone));
 
   // Edges and days in calendar order, because runs of a route are joined in time.
-  days.sort((a, b) => compareText(a.date, b.date));
+  days.sort((a, b) => compareText(a.date ?? '', b.date ?? ''));
   const groups = [];
   for (const { date, part } of days) {
-    for (const [id, group] of Object.entries(part)) {
+    for (const [id, group] of Object.entries(part.groups)) {
       if (id & 1 && !filters.includeRawHops) continue;
       if (id & 2 && !filters.includeProbes) continue;
       groups.push({ date, group });
     }
   }
-  return new Usage(groups);
+  return new Usage(groups, days);
 }
 
 /** k-th smallest value of several sorted lists. */
@@ -503,8 +567,9 @@ function sumBy(cells, keyOf) {
 }
 
 class Usage {
-  constructor(groups) {
+  constructor(groups, days) {
     this.groups = groups;
+    this.days = days;
   }
 
   /** One summed cell per account, tool and model. Every other view adds these up. */
@@ -525,7 +590,7 @@ class Usage {
     }
     return [...days]
       .map(([date, cells]) => ({ ...named(sumBy(cells, () => '')[0]), date }))
-      .sort((a, b) => compareText(a.date, b.date));
+      .sort((a, b) => compareText(a.date ?? '', b.date ?? ''));
   }
 
   total() {
@@ -547,9 +612,9 @@ class Usage {
     return this.groups.reduce((sum, { group }) => sum + group.samples[name].length, 0);
   }
 
-  /** What the answers of each route looked like, as runs in time order. */
+  /** What the answers of each route looked like, hidden hops included, as runs in time order. */
   routes() {
-    return this.groups.reduce((all, { group }) => joinRoutes(all, group.routes), {});
+    return this.days.reduce((all, { part }) => joinRoutes(all, part.routes), {});
   }
 
   /** IDs of the most expensive requests, highest first. */

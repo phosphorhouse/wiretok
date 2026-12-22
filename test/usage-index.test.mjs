@@ -45,7 +45,27 @@ function sampleEvents(count, now, seed = 7) {
   });
 }
 
+/** What the server does in the background: short steps until nothing is stale, or somebody else writes. */
+function build(db) {
+  for (let step = refreshUsageIndex(db); step.left && !step.blocked; step = refreshUsageIndex(db));
+}
+
+/** Take the database back to the state in which the published version leaves it. */
+function withoutTotals(db) {
+  db.exec(`DROP TRIGGER usage_slot_insert; DROP TRIGGER usage_slot_update; DROP TRIGGER usage_slot_delete;
+    DROP TRIGGER IF EXISTS usage_slot_replace; DROP INDEX IF EXISTS idx_requests_unplaced;
+    DROP TABLE usage_slots; DELETE FROM meta WHERE key LIKE 'usage_index%'`);
+}
+
+/** Times that older versions and other writers may have stored. */
+const ODD_TIMES = [
+  '2026-12-20T00:10:xxZ', '2026-13-40T12:15:00Z', '2026-12-20T24:00:00.000Z', '2026-02-30T01:00:00.000Z', '2026-12-20T00:14:59Z',
+  '2025-01-01T04:05:06+01:00', '1969-12-30T00:00:00.000Z', '1969-12-31T23:30:00.000Z', '20 Dec 2026', '', 'now',
+  '2006-10-29T02:15:00.000Z', '2006-10-29T02:30:00.000Z', '2006-10-29T02:45:00.000Z', '2006-10-29T03:30:00.000Z',
+];
+
 function assertSameAsSql(db, now, note) {
+  if (!db.isTransaction) build(db);
   const at = (hours, ms = 0) => new Date(now - hours * HOUR + ms).toISOString();
   const periods = [
     {}, { from: at(30, 1234) }, { from: at(24 * 8, 777) }, { to: at(50, 5) },
@@ -56,7 +76,7 @@ function assertSameAsSql(db, now, note) {
     for (const hidden of [{}, { includeRawHops: true }, { includeProbes: true, includeRawHops: true }]) {
       const filters = { ...period, ...hidden, privacyMask: false };
       assert.ok(readUsage(db, filters), `${note}: the totals must answer`);
-      for (const timeZone of ['Europe/Istanbul', 'America/St_Johns']) {
+      for (const timeZone of ['Europe/Istanbul', 'America/St_Johns', 'UTC']) {
         assert.deepEqual(strip(getOverview(db, { ...filters, timeZone })), strip(getOverview(db, { ...filters, ...PLAIN, timeZone })), note);
       }
       const { updatedAt: _a, ...compared } = compareAccounts(db, filters);
@@ -104,7 +124,7 @@ export async function runUsageIndexSuite(check) {
 
   await withDb('Only touched quarter hours are built again', async (db) => {
     insertRequestBatch(db, sampleEvents(400, now));
-    refreshUsageIndex(db);
+    build(db);
     const stale = () => db.prepare('SELECT COUNT(*) AS n FROM usage_slots WHERE rev = 0').get().n;
     assert.equal(stale(), 0);
     insertRequestBatch(db, sampleEvents(400, now));
@@ -120,6 +140,8 @@ export async function runUsageIndexSuite(check) {
     insertRequestBatch(db, sampleEvents(50, now, 3));
     const other = new DatabaseSync(file);
     try {
+      build(db);
+      other.exec('UPDATE requests SET output_tokens = output_tokens + 1 WHERE id < 20');
       other.exec('BEGIN IMMEDIATE');
       const started = performance.now();
       readUsage(db);
@@ -141,16 +163,121 @@ export async function runUsageIndexSuite(check) {
     assert.deepEqual(db.prepare('SELECT created_at FROM requests ORDER BY id').all().map((r) => r.created_at),
       ['2026-12-20T00:10:00.000Z', '2026-12-20T00:14:59.000Z']);
     assert.equal(readUsage(db).requests, 2);
-    // A time that no other row can be ordered against sends every question to plain SQL.
-    db.exec("UPDATE requests SET created_at = '20 Dec 2026' WHERE dedup_key = 'short'");
+  });
+
+  await withDb('Times that fit no quarter hour never block an upgrade and count like in SQL', async (db, file) => {
+    insertRequestBatch(db, sampleEvents(200 + ODD_TIMES.length, now));
+    withoutTotals(db);
+    ODD_TIMES.forEach((time, i) => db.prepare('UPDATE requests SET created_at = ? WHERE id = ?').run(time, 201 + i));
+    // The neighbours of an unreadable time: its place must not be given to it as a free number.
+    db.exec("UPDATE requests SET created_at = '2026-12-20T00:00:00.000Z' WHERE id = 1; UPDATE requests SET created_at = '2026-12-20T00:15:00.000Z' WHERE id = 2");
+    closeDatabase(db, file);
+    const upgraded = openDatabase(file);
+    try {
+      const { n } = upgraded.prepare('SELECT COUNT(*) AS n FROM requests').get();
+      assert.equal(n, 200 + ODD_TIMES.length, 'nothing is lost');
+      assertSameAsSql(upgraded, now, 'odd times');
+      upgraded.exec("UPDATE requests SET created_at = '2026-12-19T10:00:00.000Z' WHERE id = 203");
+      upgraded.exec("UPDATE requests SET created_at = 'yesterday' WHERE id = 5");
+      upgraded.exec('DELETE FROM requests WHERE id = 206');
+      assertSameAsSql(upgraded, now, 'odd times moved');
+      const to = '2026-12-20T00:14:59.999Z';
+      assert.equal(readUsage(upgraded, { to }).requests, getOverview(upgraded, { to, ...PLAIN }).kpis.requests, 'compared as text, like SQL');
+    } finally {
+      closeDatabase(upgraded, file);
+    }
+  });
+
+  await withDb('An old time cannot reset what the totals have already seen', async (db) => {
+    const all = { includeProbes: true, includeRawHops: true };
+    const set = (tokens) => db.prepare('UPDATE requests SET input_tokens = ? WHERE id = 1').run(tokens);
+    const same = () => assert.equal(readUsage(db, all).total().input_tokens, db.prepare('SELECT SUM(input_tokens) AS n FROM requests').get().n);
+    insertRequestBatch(db, sampleEvents(1, now));
+    for (const tokens of [50, 2, 3]) { set(tokens); same(); }
+    for (const [i, time] of ['1969-12-31T23:30:00.000Z', '1969-12-31T23:45:00.000Z', '1970-01-01T00:00:00.000Z'].entries()) {
+      insertRequestBatch(db, [{ ...sampleEvents(1, now, 20 + i)[0], created_at: time }]);
+      set(900 + i);
+      same();
+    }
+  });
+
+  await withDb('Clocks that go back over midnight put every request on one day', async (db) => {
+    const event = { source_tool: 'codex', account_id: 'x', model_id: 'gpt-6-astra', input_tokens: 5, output_tokens: 1 };
+    // Asunción: 27 March 2022, 00:00 became 23:00 of the day before.
+    insertRequestBatch(db, ['2022-03-27T02:15', '2022-03-27T02:59', '2022-03-27T03:10', '2022-03-27T03:59', '2022-03-27T04:01',
+      '2006-10-29T02:15', '2006-10-29T02:30', '2006-10-29T02:45', '2006-10-29T03:30'].map((time, i) => ({
+      ...event, dedup_key: `clock-${i}`, created_at: `${time}:00.000Z` })));
+    build(db);
+    for (const timeZone of ['America/Asuncion', 'America/St_Johns', 'America/Goose_Bay', 'Asia/Kathmandu', 'UTC']) {
+      const days = getOverview(db, { timeZone }).timeseries;
+      assert.deepEqual(days, getOverview(db, { timeZone, ...PLAIN }).timeseries, timeZone);
+      assert.equal(days.reduce((n, day) => n + day.requests, 0), 9, timeZone);
+    }
+  });
+
+  await withDb('Edits that are rolled back leave no trace', async (db) => {
+    insertRequestBatch(db, sampleEvents(60, now));
+    build(db);
+    const tokens = () => readUsage(db).total().input_tokens;
+    const committed = tokens();
+    db.exec('BEGIN; UPDATE requests SET input_tokens = 123 WHERE id < 20');
+    assert.notEqual(tokens(), committed);
+    db.exec('ROLLBACK');
+    assert.equal(tokens(), committed);
+    db.exec("BEGIN; UPDATE requests SET input_tokens = 123 WHERE id < 20; UPDATE requests SET created_at = '2025-05-05T05:05:05.000Z' WHERE id = 4");
+    assertSameAsSql(db, now, 'inside');
+    db.exec('ROLLBACK');
+    assertSameAsSql(db, now, 'rolled back');
+    db.exec('BEGIN; UPDATE requests SET input_tokens = 321 WHERE id > 40');
+    assertSameAsSql(db, now, 'inside again');
+    db.exec('COMMIT');
+    assertSameAsSql(db, now, 'committed');
+  });
+
+  await withDb('Replaced rows and changed ids move with their request', async (db) => {
+    insertRequestBatch(db, sampleEvents(80, now));
+    assertSameAsSql(db, now, 'before');
+    const columns = db.prepare('PRAGMA table_info(requests)').all().map((c) => c.name).filter((name) => name !== 'id');
+    const read = columns.map((name) => (name === 'created_at' ? "'2026-12-01T08:00:00.000Z'" : name));
+    db.exec(`INSERT OR REPLACE INTO requests (${columns}) SELECT ${read} FROM requests WHERE id = 7`);
+    assertSameAsSql(db, now, 'replaced by its key');
+    db.exec(`INSERT OR REPLACE INTO requests (id, ${columns}) SELECT id, ${read.map((c) => (c === 'dedup_key' ? "'other'" : c))} FROM requests WHERE id = 9`);
+    assertSameAsSql(db, now, 'replaced by its id');
+    db.exec('UPDATE requests SET id = 5000 WHERE id = 11');
+    assertSameAsSql(db, now, 'new id');
+  });
+
+  await withDb('A page that asks before the totals are ready takes no lock', async (db, file) => {
+    insertRequestBatch(db, sampleEvents(900, now));
+    const stale = () => db.prepare('SELECT COUNT(*) AS n FROM usage_slots WHERE rev = 0').get().n;
+    const before = stale();
+    assert.ok(before > 300);
     assert.equal(readUsage(db), null);
-    assert.equal(getOverview(db).kpis.requests, 2);
+    assert.equal(getOverview(db).kpis.requests, getOverview(db, PLAIN).kpis.requests, 'plain SQL answers');
+    assert.equal(stale(), before, 'and nothing was built under a lock');
+    refreshUsageIndex(db);
+    assert.ok(stale() < before && stale() > 0, 'one step stays short');
+    const server = await startServer({ port: 0, dbPath: file, enableSyncLoop: false, quiet: true });
+    try {
+      const { routes } = await (await fetch(`http://127.0.0.1:${server.ports[0]}/api/identity`)).json();
+      assert.ok(routes.length > 5, 'the model check waits for the totals instead of finding nothing');
+    } finally {
+      await server.close();
+    }
+  });
+
+  await withDb('A word is searched as a word, also when it is "all"', async (db) => {
+    insertRequestBatch(db, sampleEvents(20, now));
+    for (const filters of [{ q: 'all' }, { search: 'all' }, { sessionId: 'all' }, { session_id: 'all' }]) {
+      const { items, total } = listRequests(db, filters);
+      assert.deepEqual([items.length, total], [0, 0], JSON.stringify(filters));
+    }
+    assert.equal(listRequests(db, { accountId: 'all', model: 'all', status: 'all' }).total, listRequests(db).total);
   });
 
   await withDb('A database from before the totals is taken over once', async (db, file) => {
     insertRequestBatch(db, sampleEvents(300, now));
-    db.exec(`DROP TRIGGER usage_slot_insert; DROP TRIGGER usage_slot_update; DROP TRIGGER usage_slot_delete;
-      DROP TABLE usage_slots; DELETE FROM meta WHERE key = 'usage_index'`);
+    withoutTotals(db);
     closeDatabase(db, file);
     const upgraded = openDatabase(file);
     try {
