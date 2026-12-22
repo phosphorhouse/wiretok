@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { normalizeModelId } from '../src/contracts.mjs';
 import {
-  closeDatabase, exportData, insertRequestBatch, listRequests, openDatabase, saveForensicCapture, updateSettings, upsertAccountIntel, upsertQuotaSnapshots,
+  closeDatabase, exportData, insertRequestBatch, listRequests, openDatabase, saveForensicCapture, updateModel, updateSettings, upsertAccountIntel, upsertQuotaSnapshots,
 } from '../src/db/index.mjs';
 import { getForensicCaptureById, listForensicCaptures } from '../src/db/queries.mjs';
 import { maskPrivate, maskPrivateText } from '../src/server/privacy.mjs';
@@ -309,7 +309,7 @@ export async function runMaskingSuite(check) {
   await check('Secrets go whatever type or place they have, counters stay', async () => {
     const strange = `ghp_${'CanaryHiddenFieldTestLoremIpsumDolor'}`;
     const secret = { one_time_token: 783403, accessToken: 761904, pin: 4711, api_key: 815, auth_tokens: [99887], [strange]: 1, deep: { [strange]: { refresh_token: 55443 } } };
-    const counters = { input_tokens: 101, token_count: 102, totalTokenCount: 103, max_tokens: 104, tokens: { input: 105 }, first_token_ms: 106, tokens_per_sec: 107 };
+    const counters = { input_tokens: 101, token_count: 102, totalTokenCount: 103, max_tokens: 104, tokens: { input: 105 }, time_first_token_ms: 106, input_cost_per_token: 108, cached_token_count: 109, tokens_per_sec: 107 };
     const file = await store('number-secrets', (db) => {
       insertRequestBatch(db, requests(1, {}));
       db.prepare('UPDATE requests SET meta_json = ?').run(JSON.stringify({ ...secret, ...counters }));
@@ -344,20 +344,41 @@ export async function runMaskingSuite(check) {
     for (const command of ['requests', 'models', 'live']) assert.deepEqual(shows(cli(file, command, '--era', 'all'), hidden), [], command);
   });
 
-  await check('Model names stored by an older version are repaired once, others stay', async () => {
-    const raw = winHome('OldOwner', 'models', 'qwen.gguf');
+  await check('Only model IDs that an older version made from a private name are repaired', async () => {
+    const owner = winHome('OldOwner', 'models', 'qwen.gguf');
+    const last = winHome('LastOwner', 'last.gguf');
+    const folder = ['C:', 'models', 'atlas', 'weights.gguf'].join('\\');
+    // What the version before stored for these names.
+    const madeByOld = { [owner]: 'cusersoldownermodelsqwen.gguf', [last]: 'cuserslastownerlast.gguf' };
     const file = await store('old-model-names', (db) => {
-      insertRequestBatch(db, [...requests(3, { model: raw, model_id: undefined, session_id: 'old' }), ...requests(2, { model: 'claude-opus-4@20250514', model_id: undefined }), ...requests(1, { model: 'x@y.test', model_id: 'gpt-5' })]);
-      db.exec("UPDATE requests SET model_id = 'cusersoldownermodelsqwen.gguf' WHERE model_raw LIKE '%OldOwner%'; UPDATE sessions SET primary_model_id = 'cusersoldownermodelsqwen.gguf' WHERE session_id = 'old'; DELETE FROM meta WHERE key = 'v05_model_ids'");
+      insertRequestBatch(db, [
+        ...requests(3, { model: owner, session_id: 'old' }), ...requests(1, { model: 'atlas', session_id: 'normal' }), ...requests(1, { model: folder, model_id: 'atlas', session_id: 'runner' }),
+        ...requests(1, { model: 'weights.gguf', session_id: 'other' }), ...requests(1, { model: 'x@y.test', model_id: 'gpt-5', session_id: 'mail' }),
+        ...requests(1, {}).flatMap((row) => Array.from({ length: 5001 }, (_, i) => ({ ...row, dedup_key: `filler:${i}`, model: `a-${i}@20250514` }))), ...requests(1, { model: last, session_id: 'last' }),
+      ].map((row) => ({ ...row, model_id: row.model_id === 'claude-opus-5-6' ? undefined : row.model_id })));
+      for (const [raw, id] of Object.entries(madeByOld)) db.prepare('UPDATE requests SET model_id = ? WHERE model_raw = ?').run(id, raw);
+      db.prepare('UPDATE sessions SET primary_model_id = ? WHERE session_id = ?').run(madeByOld[owner], 'old');
+      db.prepare('UPDATE sessions SET primary_model_id = ? WHERE session_id = ?').run(madeByOld[last], 'last');
+      for (const [id, price] of [['atlas', 17.25], ['weights.gguf', 9], ['priced-private', 3]]) updateModel(db, id, { input_per_1m: price });
+      db.prepare("UPDATE models SET model_id = ? WHERE model_id = 'priced-private'").run(madeByOld[owner]);
+      db.exec("DELETE FROM meta WHERE key = 'v05_model_ids'");
     });
-    const db = openDatabase(file);
-    try {
-      const count = db.prepare('SELECT model_id, COUNT(*) AS n FROM requests GROUP BY model_id ORDER BY model_id').all().map((row) => [row.model_id, row.n]);
-      assert.deepEqual(count, [['claude-opus-420250514', 2], ['gpt-5', 1], ['qwen.gguf', 3]]);
-      assert.doesNotMatch(exportData(db, {}) + JSON.stringify(listRequests(db, { privacyMask: true })), /oldowner/i);
-    } finally {
-      closeDatabase(db, file);
-    }
+    const snapshot = () => {
+      const db = openDatabase(file);
+      try {
+        const pairs = (sql) => Object.fromEntries(db.prepare(sql).all().map((row) => Object.values(row)));
+        return {
+          requests: pairs("SELECT session_id, model_id FROM requests WHERE session_id != 'plain'"), sessions: pairs("SELECT session_id, primary_model_id FROM sessions WHERE session_id != 'plain'"),
+          prices: pairs("SELECT model_id, input_per_1m FROM models WHERE source = 'custom'"), leaks: /oldowner|lastowner/i.test(exportData(db, {}, 'csv')),
+        };
+      } finally {
+        closeDatabase(db, file);
+      }
+    };
+    const models = { old: 'qwen.gguf', normal: 'atlas', runner: 'atlas', other: 'weights.gguf', mail: 'gpt-5', last: 'last.gguf' };
+    const expected = { requests: models, sessions: models, prices: { atlas: 17.25, 'weights.gguf': 9, [madeByOld[owner]]: 3 }, leaks: false };
+    assert.deepEqual(snapshot(), expected);
+    assert.deepEqual(snapshot(), expected, 'opening it again changes nothing');
   });
 
   await check('The live stream and the plain inspection follow the same rule', async () => {
