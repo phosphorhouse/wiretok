@@ -685,7 +685,9 @@ export function collectOmniroute(db, opts = {}) {
     if (quotas.length) {
       const hash = sha1(JSON.stringify(quotas.map(q => q.undated ? { ...q, captured_at: null } : q)));
       const qKey = 'omr:quota_hash';
-      if (getCursor(db, qKey).last_id !== hash) {
+      // Reapply current state after replay even when an undated balance has
+      // returned to its previous value between polls.
+      if (res.quotas.length || getCursor(db, qKey).last_id !== hash) {
         res.quotas.push(...quotas);
         res.cursorUpdates.push({ key: qKey, last_id: hash });
       }
