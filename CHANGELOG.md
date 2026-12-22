@@ -17,6 +17,7 @@ All notable changes to Wiretok are documented in this file.
 ### Fixed
 - **Masked addresses:** With masking on, no answer of the local API, no export and no command line output contains an e-mail address any more, also not inside a quota ID, a session name or a key. Known forms of API keys, the user name in stored paths, and the login and query of stored web addresses are removed as well.
 - An open page catches up as soon as its window becomes visible again or the connection returns.
+- **Mini window in the Windows app:** Its buttons for opening, resizing, closing and going back to the dashboard work. The app had refused these commands from its own page.
 
 ## [0.4.0] - 2026-12-07
 

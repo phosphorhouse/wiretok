@@ -8,6 +8,10 @@
   },
   "permissions": [
     "core:default",
-    "core:window:allow-start-dragging"
+    "core:window:allow-start-dragging",
+    "allow-toggle-hud",
+    "allow-hide-hud",
+    "allow-resize-hud",
+    "allow-open-main-window"
   ]
 }

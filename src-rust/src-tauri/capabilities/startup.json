@@ -1,0 +1,13 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "startup",
+  "description": "The built-in start page asks whether the local server is up and can try again",
+  "windows": [
+    "main",
+    "hud"
+  ],
+  "permissions": [
+    "allow-get-startup-status",
+    "allow-retry-sidecar-startup"
+  ]
+}
