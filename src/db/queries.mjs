@@ -34,6 +34,7 @@ import {
 } from '../pricing/cost-engine.mjs';
 import { LEGACY_PLACEHOLDER, CATALOG_WINDOW, catalogWindows } from './catalog.mjs';
 import { prepareQuotaHistory } from './quota-outlook.mjs';
+import { HAS_TIMING_SQL, mostExpensiveFirst, readUsage } from './usage-index.mjs';
 import { getUsdTry } from '../pricing/fx.mjs';
 
 const SYNC_CURSOR_COLS = `
@@ -155,6 +156,8 @@ function parseBoolFlag(value, fallback = false) {
   if (['0', 'false', 'no', 'off', ''].includes(s)) return false;
   return fallback;
 }
+
+const average = (sum, count) => (count ? sum / count : null);
 
 function toNullableNum(val) {
   if (val === null || val === undefined || val === '') return null;
@@ -1304,6 +1307,13 @@ function queryLatestQuotaSnapshots(db, limit = 100) {
     .all(safeLimit);
 }
 
+/** Times are compared as text, so every stored time needs the same shape. */
+function canonicalTime(value) {
+  if (!value) return '';
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) ? new Date(ms).toISOString() : String(value);
+}
+
 function pricingStatus(listCost, billed) {
   if (listCost !== null) return 'priced';
   return billed !== null ? 'reported' : 'unknown';
@@ -1618,7 +1628,7 @@ export function insertRequestBatch(db, events = []) {
           `${ev.source_tool || 'manual'}:${ev.session_id || 'nosess'}:${ev.step_index ?? ''}:${ev.created_at || now}:${crypto.randomUUID()}`
       ).trim();
 
-      const createdAt = ev.created_at ? String(ev.created_at) : now;
+      const createdAt = canonicalTime(ev.created_at) || now;
       const completedAt = ev.completed_at ? String(ev.completed_at) : null;
       const era =
         ev.era === 'live' || ev.era === 'pre_milestone'
@@ -2409,12 +2419,11 @@ function maybeMaskAccountFields(obj, privacyMask, maskAccountIdDirectly = false)
   return out;
 }
 
-function queryRolling5hStats(db, { includeRawHops = false, includeProbes = false } = {}) {
-  const sinceIso = new Date(Date.now() - ROLLING_WINDOW_MS).toISOString();
+function queryRolling5hRows(db, sinceIso, { includeRawHops, includeProbes }) {
   const clauses = ['created_at >= ?'];
   if (!includeRawHops) clauses.push('merged_into_id IS NULL');
   if (!includeProbes) clauses.push('COALESCE(is_probe, 0) = 0');
-  const rows = db
+  return db
     .prepare(
       `SELECT
          account_id,
@@ -2428,6 +2437,17 @@ function queryRolling5hStats(db, { includeRawHops = false, includeProbes = false
        GROUP BY account_id`
     )
     .all(sinceIso);
+}
+
+function queryRolling5hStats(db, { includeRawHops = false, includeProbes = false } = {}) {
+  const sinceIso = new Date(Date.now() - ROLLING_WINDOW_MS).toISOString();
+  const usage = readUsage(db, { from: sinceIso, includeRawHops, includeProbes });
+  const rows = usage
+    ? usage.by((cell) => cell.account_id).map((cell) => ({
+        ...cell,
+        tokens: cell.input_tokens + cell.output_tokens + cell.cache_read_tokens + cell.cache_write_tokens + cell.reasoning_tokens,
+      }))
+    : queryRolling5hRows(db, sinceIso, { includeRawHops, includeProbes });
 
   const byAccount = new Map();
   let totalRequests = 0;
@@ -2481,7 +2501,10 @@ export function listAccounts(db, filters = {}) {
   const vis = resolveVisibilityFlags(filters, settings);
 
   const { whereSql, params } = buildFilterClause({ ...filters, ...vis });
-  const usageRows = db
+  const usage = readUsage(db, { ...filters, ...vis }, filters.timeZone);
+  const usageRows = usage
+    ? usage.by((cell) => cell.account_id).map((cell) => ({ ...cell, source_tool: cell.source_max }))
+    : db
     .prepare(
       `SELECT
          account_id,
@@ -2654,6 +2677,15 @@ export function listAccounts(db, filters = {}) {
   return results;
 }
 
+/** Visible requests and the newest one per tool. */
+export function sourceCounts(db) {
+  const usage = readUsage(db);
+  return usage
+    ? usage.by((cell) => cell.source_tool)
+    : db.prepare(`SELECT source_tool, COUNT(*) AS requests, MAX(created_at) AS last_seen_at FROM requests
+        WHERE merged_into_id IS NULL AND COALESCE(is_probe, 0) = 0 GROUP BY source_tool`).all();
+}
+
 /**
  * Side-by-side comparison cards for accounts/slots with rolling 5h burn rate and top models.
  * @param {import('node:sqlite').DatabaseSync} db
@@ -2676,7 +2708,16 @@ export function compareAccounts(db, filters = {}) {
   });
 
   const { whereSql, params } = buildFilterClause({ ...filters, ...vis });
-  const topModelRows = db
+  const usage = readUsage(db, { ...filters, ...vis }, filters.timeZone);
+  const topModelRows = usage
+    ? usage
+        .by((cell) => `${cell.account_id}\u0000${cell.model_id}`)
+        .sort(mostExpensiveFirst)
+        .map((cell) => ({
+          ...cell,
+          total_tokens: cell.input_tokens + cell.output_tokens + cell.cache_read_tokens + cell.cache_write_tokens + cell.reasoning_tokens,
+        }))
+    : db
     .prepare(
       `SELECT
          account_id,
@@ -2932,7 +2973,14 @@ export function listModels(db, filters = {}) {
   const settings = getSettings(db);
   const vis = resolveVisibilityFlags(filters, settings);
   const { whereSql, params } = buildFilterClause({ ...filters, ...vis });
-  const usageRows = db
+  const usage = readUsage(db, { ...filters, ...vis });
+  const usageRows = usage
+    ? usage.by((cell) => cell.model_id).map((cell) => ({
+        ...cell,
+        avg_ttft_ms: average(cell.ttft_all_sum, cell.ttft_all_n),
+        avg_tok_per_sec: average(cell.tps_all_sum, cell.tps_all_n),
+      }))
+    : db
     .prepare(
       `SELECT
          model_id,
@@ -3194,10 +3242,9 @@ export function listRequests(db, filters = {}) {
     : null;
   const useCursor = rawCursor !== null && Number.isInteger(rawCursor) && rawCursor > 0;
 
-  const countRow = db
-    .prepare(`SELECT COUNT(*) AS cnt FROM requests ${whereSql}`)
-    .get(...params);
-  const total = Number(countRow?.cnt || 0);
+  const total =
+    readUsage(db, { ...filters, ...vis })?.requests ??
+    Number(db.prepare(`SELECT COUNT(*) AS cnt FROM requests ${whereSql}`).get(...params)?.cnt || 0);
 
   let pageWhere = whereSql;
   let pageParams = [...params];
@@ -3234,26 +3281,7 @@ export function listRequests(db, filters = {}) {
 
   const hasMoreCursor = useCursor && sortKey === 'created_at' && rows.length > limit;
   const pageRows = hasMoreCursor ? rows.slice(0, limit) : rows;
-  const hopSummaries = fetchMergedHopSummaries(
-    db,
-    pageRows.map((r) => r.id),
-    privacyMask,
-    maskIdDirectly
-  );
-
-  const items = pageRows.map((r) => {
-    const contextPct =
-      r.context_window > 0 ? roundNum((r.context_tokens / r.context_window) * 100, 1) : null;
-    const item = {
-      ...r,
-      context_pct: contextPct,
-      tokens_per_sec: r.tok_per_sec,
-      api_list_cost_try: r.api_list_cost_usd == null ? null : roundNum(r.api_list_cost_usd * fxUsdTry, 4),
-      billed_cost_try: r.billed_cost_usd == null ? null : roundNum(r.billed_cost_usd * fxUsdTry, 4),
-      merged_hop: hopSummaries.get(r.id) || null,
-    };
-    return maybeMaskAccountFields(item, privacyMask, maskIdDirectly);
-  });
+  const items = presentRequestRows(db, pageRows, { fxUsdTry, privacyMask, maskIdDirectly });
 
   const nextCursor =
     pageRows.length > 0 && (hasMoreCursor || offset + pageRows.length < total)
@@ -3273,6 +3301,35 @@ export function listRequests(db, filters = {}) {
     fxUsdTry,
     privacyMask,
   };
+}
+
+/** Stored request rows in the order of the given ids. */
+function requestRowsById(db, ids) {
+  const row = db.prepare(`SELECT ${REQUEST_COLS} FROM requests WHERE id = ?`);
+  return ids.map((id) => row.get(id)).filter(Boolean);
+}
+
+/** Add context share, lira amounts and the merged proxy hop to stored request rows. */
+function presentRequestRows(db, rows, { fxUsdTry, privacyMask, maskIdDirectly }) {
+  const hopSummaries = fetchMergedHopSummaries(
+    db,
+    rows.map((r) => r.id),
+    privacyMask,
+    maskIdDirectly
+  );
+  return rows.map((r) => {
+    const contextPct =
+      r.context_window > 0 ? roundNum((r.context_tokens / r.context_window) * 100, 1) : null;
+    const item = {
+      ...r,
+      context_pct: contextPct,
+      tokens_per_sec: r.tok_per_sec,
+      api_list_cost_try: r.api_list_cost_usd == null ? null : roundNum(r.api_list_cost_usd * fxUsdTry, 4),
+      billed_cost_try: r.billed_cost_usd == null ? null : roundNum(r.billed_cost_usd * fxUsdTry, 4),
+      merged_hop: hopSummaries.get(r.id) || null,
+    };
+    return maybeMaskAccountFields(item, privacyMask, maskIdDirectly);
+  });
 }
 
 /**
@@ -3406,49 +3463,25 @@ function buildSessionFilterClause(filters = {}) {
   return { clauses, params };
 }
 
+const SHOWN_IN_SESSION = 'session_id = ? AND merged_into_id IS NULL AND COALESCE(is_probe, 0) = 0';
+
+/** Newest request per session, preferring one with a measured time. */
 function fetchLatestSessionTimings(db, sessionIds) {
   const map = new Map();
   if (!Array.isArray(sessionIds) || sessionIds.length === 0) return map;
-
-  const CHUNK_SIZE = 400;
-  for (let i = 0; i < sessionIds.length; i += CHUNK_SIZE) {
-    const chunk = sessionIds.slice(i, i + CHUNK_SIZE);
-    const placeholders = chunk.map(() => '?').join(', ');
-    const rows = db
-      .prepare(
-        `SELECT session_id, ttft_ms, tpot_ms, tok_per_sec, speed_confidence,
-                instructions_tokens, model_id, effort, unpriced_requests, unbilled_requests
-         FROM (
-           SELECT
-             session_id,
-             ttft_ms,
-             tpot_ms,
-             tok_per_sec,
-             speed_confidence,
-             instructions_tokens,
-             model_id,
-             effort,
-             SUM(pricing_status IN ('unknown', 'reported')) OVER (PARTITION BY session_id) AS unpriced_requests,
-             SUM(pricing_status = 'unknown') OVER (PARTITION BY session_id) AS unbilled_requests,
-             ROW_NUMBER() OVER (
-               PARTITION BY session_id
-               ORDER BY
-                 CASE WHEN ttft_ms IS NOT NULL OR tpot_ms IS NOT NULL OR tok_per_sec IS NOT NULL THEN 0 ELSE 1 END ASC,
-                 created_at DESC,
-                 id DESC
-             ) AS rn
-           FROM requests
-           WHERE session_id IN (${placeholders})
-             AND merged_into_id IS NULL
-             AND COALESCE(is_probe, 0) = 0
-         ) ranked
-         WHERE rn = 1
-         LIMIT ?`
-      )
-      .all(...chunk, chunk.length);
-    for (const r of rows) {
-      map.set(r.session_id, r);
-    }
+  // Three short index walks per session instead of reading all its requests.
+  const newest = (extra) => `(SELECT id FROM requests INDEXED BY idx_requests_session_shown
+    WHERE ${SHOWN_IN_SESSION.replace('?', '?1')}${extra} ORDER BY created_at DESC, id DESC LIMIT 1)`;
+  const latest = db.prepare(`SELECT session_id, ttft_ms, tpot_ms, tok_per_sec, speed_confidence,
+      instructions_tokens, model_id, effort
+    FROM requests WHERE id = COALESCE(${newest(` AND (${HAS_TIMING_SQL})`)}, ${newest('')})`);
+  const missing = db.prepare(`SELECT
+      COALESCE(SUM(pricing_status IN ('unknown', 'reported')), 0) AS unpriced_requests,
+      COALESCE(SUM(pricing_status = 'unknown'), 0) AS unbilled_requests
+    FROM requests INDEXED BY idx_requests_session_shown WHERE ${SHOWN_IN_SESSION}`);
+  for (const id of sessionIds) {
+    const row = latest.get(id);
+    if (row) map.set(id, { ...row, ...missing.get(id) });
   }
   return map;
 }
@@ -3488,10 +3521,11 @@ function fetchCalibratedWindows(db) {
     sList.push(peak);
   }
 
+  const medians = new Map();
   const medianSnap = (vals, sourceTool) => {
     if (!vals || vals.length === 0) return null;
-    const sorted = [...vals].sort((a, b) => a - b);
-    const med = Math.round(quantile(sorted, 0.5));
+    if (!medians.has(vals)) medians.set(vals, Math.round(quantile([...vals].sort((a, b) => a - b), 0.5)));
+    const med = medians.get(vals);
     if (String(sourceTool).startsWith('antigravity') && med >= 480_000 && med <= 560_000) {
       return 524288;
     }
@@ -3560,67 +3594,22 @@ function fetchSessionGrowthRates(db, sessions) {
   const map = new Map();
   if (!Array.isArray(sessions) || sessions.length === 0) return map;
 
-  const compAtBySession = new Map(sessions.map((s) => [s.session_id, s.last_compaction_at || '']));
-  const ids = sessions.map((s) => s.session_id);
-  const CHUNK_SIZE = 200;
-
-  for (let i = 0; i < ids.length; i += CHUNK_SIZE) {
-    const chunk = ids.slice(i, i + CHUNK_SIZE);
-    const placeholders = chunk.map(() => '?').join(', ');
-    const rows = db
-      .prepare(
-        `SELECT session_id, created_at, context_tokens
-         FROM (
-           SELECT
-             session_id,
-             created_at,
-             context_tokens,
-             ROW_NUMBER() OVER (
-               PARTITION BY session_id
-               ORDER BY created_at DESC, id DESC
-             ) AS rn
-           FROM requests
-           WHERE session_id IN (${placeholders})
-             AND merged_into_id IS NULL
-             AND COALESCE(is_probe, 0) = 0
-             AND context_tokens > 0
-         ) recent
-         WHERE rn <= 12
-         ORDER BY session_id ASC, created_at ASC`
-      )
-      .all(...chunk);
-
-    const series = new Map();
-    for (const r of rows) {
-      const compAt = compAtBySession.get(r.session_id) || '';
-      if (compAt && String(r.created_at) < compAt) continue;
-      let list = series.get(r.session_id);
-      if (!list) {
-        list = [];
-        series.set(r.session_id, list);
-      }
-      list.push(Number(r.context_tokens || 0));
-    }
-
-    for (const [sid, pts] of series.entries()) {
-      if (pts.length < 2) continue;
-      const posDeltas = [];
-      for (let j = 1; j < pts.length; j += 1) {
-        const d = pts[j] - pts[j - 1];
-        if (d > 0) posDeltas.push(d);
-      }
-      if (posDeltas.length === 0) continue;
-      // Linear recency weights (1, 2, ..., k) emphasize recent turn context expansion
-      let weightedSum = 0;
-      let weightTotal = 0;
-      for (let k = 0; k < posDeltas.length; k += 1) {
-        const w = k + 1;
-        weightedSum += posDeltas[k] * w;
-        weightTotal += w;
-      }
-      const avgGrowth = Math.round(weightedSum / weightTotal);
-      if (avgGrowth > 0) map.set(sid, avgGrowth);
-    }
+  const recent = db.prepare(`SELECT created_at, context_tokens
+    FROM requests INDEXED BY idx_requests_session_shown
+    WHERE ${SHOWN_IN_SESSION} AND context_tokens > 0
+    ORDER BY created_at DESC, id DESC LIMIT 12`);
+  for (const session of sessions) {
+    const since = session.last_compaction_at || '';
+    const pts = recent
+      .all(session.session_id)
+      .filter((r) => !since || String(r.created_at) >= since)
+      .map((r) => Number(r.context_tokens || 0))
+      .reverse();
+    const growths = pts.slice(1).map((n, i) => n - pts[i]).filter((d) => d > 0);
+    // Linear recency weights (1, 2, ..., k) emphasize recent turn context expansion
+    const weights = (growths.length * (growths.length + 1)) / 2;
+    const average = Math.round(growths.reduce((sum, d, i) => sum + d * (i + 1), 0) / weights);
+    if (average > 0) map.set(session.session_id, average);
   }
   return map;
 }
@@ -3933,10 +3922,30 @@ export function getSwarmTrees(db, filters = {}) {
   return rolledRoots.slice(0, 30);
 }
 
+/** The totals row of the overview, from the usage index instead of a table scan. */
+function usageKpis(cell, usage) {
+  return {
+    ...cell,
+    total_requests: cell.requests,
+    min_cost_usd: cell.min_cost,
+    max_cost_usd: cell.max_cost,
+    avg_ttft_ms: average(cell.ttft_sum, cell.ttft_n),
+    sane_ttft_count: cell.ttft_n,
+    avg_latency_ms: average(cell.latency_sum, cell.latency_n),
+    sane_latency_count: usage.sampleCount('latency'),
+    avg_tok_per_sec: average(cell.tps_sum, cell.tps_n),
+    sane_tps_count: cell.tps_n,
+    measured_speed_count: cell.measured_n,
+    avg_queue_wait_ms: average(cell.queue_sum, cell.queue_n),
+    sane_reasoning_count: usage.sampleCount('reasoning'),
+  };
+}
+
 /**
  * Get comprehensive dashboard overview: KPIs, per-request quantiles, byAccount, byModel, bySource,
  * topExpensiveRequests, timeseries, activeContextSessions, swarmTrees, quotas, FX, milestone, privacy.
  * @param {import('node:sqlite').DatabaseSync} db
+ * `view: 'dashboard'` leaves out what the page does not show.
  * @param {object} [filters]
  */
 export function getOverview(db, filters = {}) {
@@ -3950,8 +3959,9 @@ export function getOverview(db, filters = {}) {
   const effectiveFilters = { ...filters, ...vis };
 
   const { whereSql, params } = buildFilterClause(effectiveFilters);
+  const usage = readUsage(db, effectiveFilters, filters.timeZone);
 
-  const kpiRow =
+  const kpiRow = usage ? usageKpis(usage.total(), usage) :
     db
       .prepare(
         `SELECT
@@ -4004,7 +4014,10 @@ export function getOverview(db, filters = {}) {
   const pricedRequests = totalRequests - kpiRow.unpriced_requests;
   let p50CostUsd = 0;
   let p95CostUsd = 0;
-  if (pricedRequests > 0) {
+  if (usage) {
+    p50CostUsd = roundNum(usage.quantile('cost', 0.5) || 0, 6);
+    p95CostUsd = roundNum(usage.quantile('cost', 0.95) || 0, 6);
+  } else if (pricedRequests > 0) {
     const pricedWhere = andWhere("pricing_status NOT IN ('unknown', 'reported')");
     const qStmt = db.prepare(
       `SELECT api_list_cost_usd FROM requests ${pricedWhere} ORDER BY api_list_cost_usd ASC LIMIT 1 OFFSET ?`
@@ -4018,7 +4031,10 @@ export function getOverview(db, filters = {}) {
   let p50TtftMs = null;
   let p95TtftMs = null;
   const saneTtftCount = Number(kpiRow.sane_ttft_count || 0);
-  if (saneTtftCount > 0) {
+  if (usage && saneTtftCount > 0) {
+    p50TtftMs = roundNum(usage.quantile('ttft', 0.5), 1);
+    p95TtftMs = roundNum(usage.quantile('ttft', 0.95), 1);
+  } else if (saneTtftCount > 0) {
     const ttftWhere = andWhere(
       'ttft_ms IS NOT NULL AND ttft_ms >= 0 AND ttft_ms <= ? AND (latency_ms IS NULL OR latency_ms <= 0 OR ttft_ms <= latency_ms * 1.05)'
     );
@@ -4034,7 +4050,10 @@ export function getOverview(db, filters = {}) {
   let p50Tps = null;
   let p95Tps = null;
   const saneTpsCount = Number(kpiRow.sane_tps_count || 0);
-  if (saneTpsCount > 0) {
+  if (usage && saneTpsCount > 0) {
+    p50Tps = roundNum(usage.quantile('tps', 0.5), 1);
+    p95Tps = roundNum(usage.quantile('tps', 0.95), 1);
+  } else if (saneTpsCount > 0) {
     const tpsWhere = andWhere('tok_per_sec IS NOT NULL AND tok_per_sec > 0 AND tok_per_sec <= ?');
     const tpsQStmt = db.prepare(
       `SELECT tok_per_sec FROM requests ${tpsWhere} ORDER BY tok_per_sec ASC LIMIT 1 OFFSET ?`
@@ -4047,7 +4066,9 @@ export function getOverview(db, filters = {}) {
 
   let p50LatencyMs = null;
   const saneLatencyCount = Number(kpiRow.sane_latency_count || 0);
-  if (saneLatencyCount > 0) {
+  if (usage && saneLatencyCount > 0) {
+    p50LatencyMs = roundNum(usage.quantile('latency', 0.5), 1);
+  } else if (saneLatencyCount > 0) {
     const latWhere = andWhere('latency_ms IS NOT NULL AND latency_ms > 0');
     const r50 = db
       .prepare(`SELECT latency_ms FROM requests ${latWhere} ORDER BY latency_ms ASC LIMIT 1 OFFSET ?`)
@@ -4057,7 +4078,9 @@ export function getOverview(db, filters = {}) {
 
   let p50ReasoningMs = null;
   const saneReasoningCount = Number(kpiRow.sane_reasoning_count || 0);
-  if (saneReasoningCount > 0) {
+  if (usage && saneReasoningCount > 0) {
+    p50ReasoningMs = roundNum(usage.quantile('reasoning', 0.5), 1);
+  } else if (saneReasoningCount > 0) {
     const reasonWhere = andWhere('reasoning_duration_ms IS NOT NULL AND reasoning_duration_ms > 0');
     const r50 = db
       .prepare(
@@ -4218,7 +4241,16 @@ export function getOverview(db, filters = {}) {
       .all()
       .map((m) => [m.model_id, m])
   );
-  const byModelRows = db
+  const byModelRows = usage
+    ? usage
+        .by((cell) => cell.model_id)
+        .sort(mostExpensiveFirst)
+        .map((cell) => ({
+          ...cell,
+          avg_ttft_ms: average(cell.ttft_sum, cell.ttft_n),
+          avg_tok_per_sec: average(cell.tps_sum, cell.tps_n),
+        }))
+    : db
     .prepare(
       `SELECT
          model_id,
@@ -4275,7 +4307,9 @@ export function getOverview(db, filters = {}) {
   });
 
   // By Source Tool breakdown
-  const bySourceRows = db
+  const bySourceRows = usage
+    ? usage.by((cell) => cell.source_tool).sort(mostExpensiveFirst)
+    : db
     .prepare(
       `SELECT
          source_tool,
@@ -4330,7 +4364,11 @@ export function getOverview(db, filters = {}) {
   });
 
   // Top Expensive Requests
-  const topExpensiveRequests = listRequests(db, {
+  // The page itself shows none of these; they stay in the default answer for scripts.
+  const slim = filters.view === 'dashboard';
+  const topExpensiveRequests = slim ? undefined : usage
+    ? presentRequestRows(db, requestRowsById(db, usage.topRequestIds(15)), { fxUsdTry, privacyMask, maskIdDirectly })
+    : listRequests(db, {
     ...effectiveFilters,
     privacyMask,
     maskAccountIdDirectly: maskIdDirectly,
@@ -4350,7 +4388,7 @@ export function getOverview(db, filters = {}) {
   // The heatmap uses the viewing browser's calendar, not UTC or today's
   // fixed offset. Format each interval once even on dense usage histories.
   let dayExpression = 'date(created_at)';
-  if (filters.timeZone && filters.timeZone !== 'UTC' && typeof db.function === 'function') {
+  if (!usage && filters.timeZone && filters.timeZone !== 'UTC' && typeof db.function === 'function') {
     let calendar;
     try {
       calendar = new Intl.DateTimeFormat('sv-SE', { timeZone: filters.timeZone });
@@ -4369,7 +4407,9 @@ export function getOverview(db, filters = {}) {
       dayExpression = 'wiretok_day(created_at)';
     }
   }
-  const tsRows = db
+  const tsRows = usage
+    ? usage.byDay().slice(-daysLimit)
+    : db
     .prepare(
       `SELECT
          date,
@@ -4441,20 +4481,20 @@ export function getOverview(db, filters = {}) {
     };
   });
 
-  const liveCtx = getLiveContext(db, {
+  const liveCtx = slim ? {} : getLiveContext(db, {
     ...filters,
     privacyMask,
     maskAccountIdDirectly: maskIdDirectly,
     limit: 15,
   });
 
-  const swarmTrees = getSwarmTrees(db, { ...filters, privacyMask, maskAccountIdDirectly: maskIdDirectly });
+  const swarmTrees = slim ? undefined : getSwarmTrees(db, { ...filters, privacyMask, maskAccountIdDirectly: maskIdDirectly });
 
-  const quotas = queryLatestQuotaSnapshots(db, 100).map((q) =>
+  const quotas = slim ? undefined : queryLatestQuotaSnapshots(db, 100).map((q) =>
     maybeMaskAccountFields(q, privacyMask, maskIdDirectly)
   );
 
-  const heatmap = timeseries.map((d) => ({
+  const heatmap = slim ? undefined : timeseries.map((d) => ({
     date: d.date,
     count: d.requests,
     requests: d.requests,
@@ -4472,7 +4512,7 @@ export function getOverview(db, filters = {}) {
     kpis,
     rolling5h,
     perRequestStats,
-    byAccount,
+    byAccount: slim ? undefined : byAccount,
     byModel,
     bySource,
     topExpensiveRequests,

@@ -80,7 +80,7 @@ export function getCheckIn(db, { now = Date.now(), after, sinceRow, hours, priva
   const rows = db.prepare(`SELECT id, created_at, account_id, source_tool, session_id, model_id,
     input_tokens, uncached_input_tokens, cache_read_tokens, cache_write_tokens, output_tokens,
     reasoning_tokens, ttft_ms, status_code, status, pricing_status, billed_cost_usd, api_list_cost_usd
-    FROM requests WHERE merged_into_id IS NULL AND is_probe = 0 AND ${lower.clause} AND created_at <= ? AND id <= ?
+    FROM requests WHERE merged_into_id IS NULL AND COALESCE(is_probe, 0) = 0 AND ${lower.clause} AND created_at <= ? AND id <= ?
     ORDER BY created_at, id`).iterate(...lower.params, to, throughRow);
   for (const r of rows) {
     const key = JSON.stringify([r.account_id, r.source_tool, r.session_id, r.model_id]);

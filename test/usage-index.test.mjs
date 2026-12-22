@@ -1,0 +1,177 @@
+/** The quarter-hour totals must answer exactly like plain SQL over all requests. */
+import { sandbox } from './isolated-home.mjs';
+import assert from 'node:assert/strict';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import {
+  closeDatabase, compareAccounts, getOverview, getSwarmTrees, insertRequestBatch, listAccounts,
+  listModels, listRequests, openDatabase, refreshUsageIndex, sourceCounts, updateAccount,
+} from '../src/db/index.mjs';
+import { readUsage } from '../src/db/usage-index.mjs';
+
+/** Matches every workspace, but is a filter the totals do not know, so plain SQL answers. */
+const PLAIN = { workspace: '%' };
+const HOUR = 3_600_000;
+
+function randomizer(seed) {
+  let n = seed;
+  return (limit) => {
+    n = (n * 1103515245 + 12345) % 2147483648;
+    return Math.floor((n / 2147483648) * limit);
+  };
+}
+
+function sampleEvents(count, now, seed = 7) {
+  const pick = randomizer(seed);
+  return Array.from({ length: count }, (_, i) => {
+    const latency = pick(5) ? 200 + pick(90_000) : null;
+    return {
+      dedup_key: `sample:${seed}:${i}`,
+      created_at: new Date(now - pick(40 * 24) * HOUR - pick(HOUR)).toISOString(),
+      source_tool: ['codex', 'claude-code', 'opencode'][pick(3)],
+      account_id: ['a@example.test', 'team', 'proxy'][pick(3)],
+      session_id: `session-${pick(12)}`,
+      model_id: ['claude-opus-5-6', 'gpt-6-astra', 'nobody-knows-this-model', 'gemini-3.1-pro'][pick(4)],
+      provider: ['anthropic', 'openai', 'router'][pick(3)],
+      input_tokens: pick(200_000), output_tokens: pick(9000), cache_read_tokens: pick(90_000),
+      cache_write_tokens: pick(3000), reasoning_tokens: pick(500),
+      latency_ms: latency, ttft_ms: pick(3) ? pick(latency ?? 9000) : null,
+      reasoning_duration_ms: pick(4) ? null : pick(4000), queue_wait_ms: pick(4) ? null : pick(50),
+      ...(pick(9) ? {} : { billed_cost_usd: pick(1000) / 3000 }),
+      ...(pick(12) ? {} : { is_probe: true }),
+      ...(pick(12) ? {} : { merged_into_id: 1 + pick(20) }),
+    };
+  });
+}
+
+function assertSameAsSql(db, now, note) {
+  const at = (hours, ms = 0) => new Date(now - hours * HOUR + ms).toISOString();
+  const periods = [
+    {}, { from: at(30, 1234) }, { from: at(24 * 8, 777) }, { to: at(50, 5) },
+    { from: at(90, 61_000), to: at(20, 1) }, { from: at(40), to: at(40, 90_000) }, { from: '2026-12-01', to: '2026-12-10' },
+  ];
+  const strip = (overview) => ({ ...overview, rolling5h: { ...overview.rolling5h, since: null } });
+  for (const period of periods) {
+    for (const hidden of [{}, { includeRawHops: true }, { includeProbes: true, includeRawHops: true }]) {
+      const filters = { ...period, ...hidden, privacyMask: false };
+      assert.ok(readUsage(db, filters), `${note}: the totals must answer`);
+      for (const timeZone of ['Europe/Istanbul', 'America/St_Johns']) {
+        assert.deepEqual(strip(getOverview(db, { ...filters, timeZone })), strip(getOverview(db, { ...filters, ...PLAIN, timeZone })), note);
+      }
+      const { updatedAt: _a, ...compared } = compareAccounts(db, filters);
+      const { updatedAt: _b, ...expected } = compareAccounts(db, { ...filters, ...PLAIN });
+      assert.deepEqual(compared, expected, note);
+      assert.deepEqual(listAccounts(db, filters), listAccounts(db, { ...filters, ...PLAIN }), note);
+      assert.deepEqual(listModels(db, filters), listModels(db, { ...filters, ...PLAIN }), note);
+      assert.equal(listRequests(db, filters).total, listRequests(db, { ...filters, ...PLAIN }).total, note);
+    }
+  }
+}
+
+export async function runUsageIndexSuite(check) {
+  const now = Date.parse('2026-12-20T09:41:17.500Z');
+  const withDb = async (name, run) => check(name, async () => {
+    const file = path.join(sandbox, `usage-${name.length}-${Math.random().toString(36).slice(2)}.sqlite`);
+    const db = openDatabase(file);
+    try {
+      await run(db, file);
+    } finally {
+      closeDatabase(db, file);
+    }
+  });
+
+  await withDb('Totals equal plain SQL after inserts, edits, moves and deletions', async (db) => {
+    insertRequestBatch(db, sampleEvents(1500, now));
+    assertSameAsSql(db, now, 'first import');
+    insertRequestBatch(db, sampleEvents(300, now, 11));
+    db.exec("UPDATE requests SET created_at = '2026-12-19T23:59:59.999Z' WHERE id % 17 = 0");
+    db.exec('UPDATE requests SET merged_into_id = 1 WHERE id % 29 = 0');
+    db.exec('DELETE FROM requests WHERE id % 13 = 0');
+    updateAccount(db, 'team', { plan_type: 'subscription', monthly_fee_usd: 20 });
+    assertSameAsSql(db, now, 'after edits');
+    db.exec('DELETE FROM requests');
+    assertSameAsSql(db, now, 'empty');
+  });
+
+  await withDb('Repeated edits of a single quarter hour are never missed', async (db) => {
+    insertRequestBatch(db, sampleEvents(1, now));
+    for (const tokens of [1, 2, 3]) {
+      db.prepare('UPDATE requests SET output_tokens = ?').run(tokens);
+      assert.equal(readUsage(db, { includeProbes: true, includeRawHops: true }).total().output_tokens, tokens);
+    }
+  });
+
+  await withDb('Only touched quarter hours are built again', async (db) => {
+    insertRequestBatch(db, sampleEvents(400, now));
+    refreshUsageIndex(db);
+    const stale = () => db.prepare('SELECT COUNT(*) AS n FROM usage_slots WHERE rev = 0').get().n;
+    assert.equal(stale(), 0);
+    insertRequestBatch(db, sampleEvents(400, now));
+    db.exec("UPDATE requests SET title = 'new title', provider = provider");
+    assert.equal(stale(), 0, 'a repeated import and a new title change no total');
+    db.exec('UPDATE requests SET output_tokens = output_tokens + 1 WHERE id = 5');
+    assert.equal(stale(), 1);
+  });
+
+  await withDb('A page is answered while another process writes', async (db, file) => {
+    insertRequestBatch(db, sampleEvents(200, now));
+    assertSameAsSql(db, now, 'before');
+    insertRequestBatch(db, sampleEvents(50, now, 3));
+    const other = new DatabaseSync(file);
+    try {
+      other.exec('BEGIN IMMEDIATE');
+      const started = performance.now();
+      readUsage(db);
+      assert.ok(performance.now() - started < 2500, 'must not sit out the 5 second lock timeout');
+      assertSameAsSql(db, now, 'while locked');
+      other.exec("UPDATE requests SET output_tokens = 9 WHERE id = 3; COMMIT");
+      assertSameAsSql(db, now, 'after the other process');
+    } finally {
+      other.close();
+    }
+  });
+
+  await withDb('Times in other notations are stored in one shape', async (db) => {
+    const event = { source_tool: 'codex', account_id: 'x', model_id: 'gpt-6-astra', input_tokens: 5, output_tokens: 1 };
+    insertRequestBatch(db, [
+      { ...event, dedup_key: 'offset', created_at: '2026-12-20T03:10:00+03:00' },
+      { ...event, dedup_key: 'short', created_at: '2026-12-20T00:14:59Z' },
+    ]);
+    assert.deepEqual(db.prepare('SELECT created_at FROM requests ORDER BY id').all().map((r) => r.created_at),
+      ['2026-12-20T00:10:00.000Z', '2026-12-20T00:14:59.000Z']);
+    assert.equal(readUsage(db).requests, 2);
+    // A time that no other row can be ordered against sends every question to plain SQL.
+    db.exec("UPDATE requests SET created_at = '20 Dec 2026' WHERE dedup_key = 'short'");
+    assert.equal(readUsage(db), null);
+    assert.equal(getOverview(db).kpis.requests, 2);
+  });
+
+  await withDb('A database from before the totals is taken over once', async (db, file) => {
+    insertRequestBatch(db, sampleEvents(300, now));
+    db.exec(`DROP TRIGGER usage_slot_insert; DROP TRIGGER usage_slot_update; DROP TRIGGER usage_slot_delete;
+      DROP TABLE usage_slots; DELETE FROM meta WHERE key = 'usage_index'`);
+    closeDatabase(db, file);
+    const upgraded = openDatabase(file);
+    try {
+      assertSameAsSql(upgraded, now, 'upgraded');
+      assert.equal(sourceCounts(upgraded).reduce((n, s) => n + s.requests, 0), readUsage(upgraded).requests);
+    } finally {
+      closeDatabase(upgraded, file);
+    }
+    const again = openDatabase(file);
+    assert.equal(again.prepare('SELECT COUNT(*) AS n FROM usage_slots WHERE rev = 0').get().n, 0, 'not built twice');
+    closeDatabase(again, file);
+  });
+
+  await withDb('Session cards read the newest measured request', async (db) => {
+    insertRequestBatch(db, sampleEvents(600, now));
+    for (const tree of getSwarmTrees(db)) {
+      const rows = db.prepare(`SELECT * FROM requests WHERE session_id = ? AND merged_into_id IS NULL AND is_probe = 0
+        ORDER BY created_at DESC, id DESC`).all(tree.session_id);
+      const newest = rows.find((r) => r.ttft_ms !== null || r.tpot_ms !== null || r.tok_per_sec !== null) || rows[0];
+      assert.equal(tree.latest_ttft_ms, newest?.ttft_ms ?? null);
+      assert.equal(tree.unbilled_requests, rows.filter((r) => r.pricing_status === 'unknown').length);
+      assert.equal(tree.unpriced_requests, rows.filter((r) => ['unknown', 'reported'].includes(r.pricing_status)).length);
+    }
+  });
+}
