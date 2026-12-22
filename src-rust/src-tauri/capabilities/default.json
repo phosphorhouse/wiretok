@@ -7,7 +7,6 @@
     "urls": ["http://127.0.0.1:19840/*"]
   },
   "permissions": [
-    "core:default",
     "core:window:allow-start-dragging",
     "allow-toggle-hud",
     "allow-hide-hud",
