@@ -4751,7 +4751,7 @@ function escapeCsvCell(val) {
 
 /**
  * Export filtered requests and overview summary as sanitized CSV or JSON string.
- * Masks personal email account IDs directly whenever `privacyMask` is active.
+ * A masked export is made to be shared, so it holds no free text: titles and stored details stay empty.
  * @param {import('node:sqlite').DatabaseSync} db
  * @param {object} [filters]
  * @param {'csv'|'json'} [format='json']
@@ -4775,6 +4775,7 @@ export function exportData(db, filters = {}, format = 'json', cover = maskPrivat
     _allowLargeExport: true,
   });
 
+  const rows = privacyMask ? items.map((row) => ({ ...row, title: '', meta_json: null })) : items;
   if (fmt === 'csv') {
     const columns = [
       'id',
@@ -4818,7 +4819,7 @@ export function exportData(db, filters = {}, format = 'json', cover = maskPrivat
       'title',
     ];
     const headerLine = columns.join(',');
-    const lines = items.map((row) => columns.map((c) => escapeCsvCell(row[c])).join(','));
+    const lines = rows.map((row) => columns.map((c) => escapeCsvCell(row[c])).join(','));
     return [headerLine, ...lines].join('\n');
   }
 
@@ -4843,7 +4844,7 @@ export function exportData(db, filters = {}, format = 'json', cover = maskPrivat
     byAccount: overview.byAccount,
     byModel: overview.byModel,
     bySource: overview.bySource,
-    requests: items,
+    requests: rows,
   };
   return JSON.stringify(privacyMask ? cover(data) : data, null, 2);
 }

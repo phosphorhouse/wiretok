@@ -89,7 +89,7 @@ Each kind has a switch in **Settings → Context & Alerts**.
 
 - **A long history stays fast.** Overview reads prepared totals instead of every request. With about 143,000 stored requests it went from 2.7 s to 0.02 s on the same computer. The first start after the update prepares these totals once.
 - **Model check and warnings** are new, see above.
-- **Masking covers everything that leaves Wiretok:** the local API, exports and the command line hide e-mail addresses, API keys and the user name in paths. Stored captures and paired phones only get a short list of fields.
+- **Masking covers everything that leaves Wiretok:** the local API, exports and the command line hide e-mail addresses, API keys and the user name in paths. Stored captures and paired phones only get a short list of fields. A masked export leaves out titles and stored details. On the page, titles are words that people typed, so cleaning them is best effort.
 - **The mini window works in the Windows app:** its buttons open, resize and close it. In v0.4 the app refused them.
 
 ## What Changed in v0.4
