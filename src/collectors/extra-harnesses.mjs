@@ -531,6 +531,12 @@ export function collectCopilotCli(db, opts = {}) {
   const known = knownModelSet(db);
   const ctx = ctxMap(db);
   const milestoneMs = milestoneOf(db, opts);
+  // 0.4.0 used the resolved catalog ID in shutdown keys. Match those rows by
+  // source identity, even if a new catalog now resolves the same raw name differently.
+  const priorShutdown = db && hasTable(db, 'requests') ? db.prepare(`
+    SELECT dedup_key FROM requests WHERE session_id = ? AND source_tool = 'copilot-cli'
+      AND instr(dedup_key, ?) = 1 AND model_raw = ? LIMIT 1
+  `) : null;
   let files = 0;
   let changed = 0;
 
@@ -654,8 +660,11 @@ export function collectCopilotCli(db, opts = {}) {
             const cw = num(u.cacheWriteTokens ?? u.cache_write_tokens);
             if (inTok + outTok + cr + cw <= 0) continue;
             const { model_id, effort } = resolveModel(rawModel, known);
+            const sessionId = `copilot:${st.session_id}`;
+            const prefix = `${sessionId}:shutdown:${ln.lineNo}:`;
+            const prior = priorShutdown?.get(sessionId, prefix, rawModel.trim());
             res.events.push({
-              dedup_key: `copilot:${st.session_id}:shutdown:${ln.lineNo}:${model_id}`,
+              dedup_key: prior?.dedup_key ?? `${prefix}raw:${rawModel}`,
               dedup_sig: makeDedupSig('copilot-cli', tsIso, model_id, inTok, outTok, cr),
               source_tool: 'copilot-cli',
               created_at: tsIso,

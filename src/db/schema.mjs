@@ -433,7 +433,15 @@ export function runV04Migrations(db, now = new Date().toISOString(), opts = {}) 
   }
   const sessionCols = db.prepare('PRAGMA table_info(sessions)').all();
   if (!sessionCols.some(c => c.name === 'reported_context_window')) {
-    db.exec('ALTER TABLE sessions ADD COLUMN reported_context_window INTEGER');
+    // Old sessions mixed reported limits with catalog values and a synthetic 1M
+    // fallback. Preserve specific non-catalog limits without promoting that default.
+    db.exec(`SAVEPOINT migrate_session_limits;
+      ALTER TABLE sessions ADD COLUMN reported_context_window INTEGER;
+      UPDATE sessions SET reported_context_window = context_window
+      WHERE context_window > 0 AND context_window != 1000000
+        AND NOT EXISTS (SELECT 1 FROM models WHERE model_id = sessions.primary_model_id
+                        AND models.context_window = sessions.context_window);
+      RELEASE migrate_session_limits`);
   }
   if (!reqCols.has('queue_wait_ms')) {
     db.exec('ALTER TABLE requests ADD COLUMN queue_wait_ms REAL');

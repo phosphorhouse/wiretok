@@ -1,5 +1,9 @@
+import { sandbox } from './isolated-home.mjs';
+import fs from 'node:fs';
+import path from 'node:path';
+import { runSyncAll } from '../src/collectors/index.mjs';
 import assert from 'node:assert/strict';
-import { openDatabase, closeDatabase, insertRequestBatch, getOverview, listSessions, listRequests, updateSettings, computeRequestCost, listAccounts, listModels, updateAccount, updateModel } from '../src/db/index.mjs';
+import { openDatabase, closeDatabase, insertRequestBatch, getOverview, listSessions, listRequests, updateSettings, computeRequestCost, listAccounts, listModels, updateAccount, updateModel, runV04Migrations } from '../src/db/index.mjs';
 import { normalizeIngestEvent } from '../src/server/ingest.mjs';
 import { resolveModel } from '../src/collectors/util.mjs';
 import { syncLiveModels } from '../src/pricing/sync-models.mjs';
@@ -122,5 +126,49 @@ export async function runUsageSuite(check) {
     assert.deepEqual(days('America/New_York'), ['2026-03-07', '2026-03-09']);
     assert.deepEqual(days('Asia/Tokyo'), ['2026-03-08', '2026-03-09']);
     assert.deepEqual(days('not-a-zone'), days('UTC'));
+  });
+
+  await withDb('Copilot full re-scan preserves 0.4.0 shutdown totals across catalog changes', async (db) => {
+    const copilotSessionDir = path.join(sandbox, 'copilot-rescan');
+    const fixture = path.join(copilotSessionDir, 'demo', 'events.jsonl');
+    fs.mkdirSync(path.dirname(fixture), { recursive: true });
+    const timestamp = '2026-06-10T12:00:00.000Z';
+    const modelMetrics = {};
+    // Persisted fields from running the 0.4.0 collector against this fixture.
+    for (const [raw, model, cost] of [
+      ['gpt-6-codex-max', 'gpt-6-codex', 0.003],
+      ['claude-opus-5-5-thinking', 'claude-opus-5-5', 0.006],
+    ]) {
+      modelMetrics[raw] = { usage: { inputTokens: 1000, outputTokens: 100 } };
+      db.prepare(`INSERT INTO requests (dedup_key, created_at, source_tool, session_id, model_raw, raw_model,
+        model_id, input_tokens, output_tokens, api_list_cost_usd) VALUES (?, ?, 'copilot-cli', 'copilot:demo', ?, ?, ?, 1000, 100, ?)`)
+        .run(`copilot:demo:shutdown:1:${model}`, timestamp, raw, raw, model, cost);
+    }
+    const shutdown = { type: 'session.shutdown', timestamp, data: { modelMetrics } };
+    fs.writeFileSync(fixture, JSON.stringify(shutdown) + '\n');
+    const scan = async () => {
+      db.exec('DELETE FROM sync_cursors');
+      const result = await runSyncAll(db, { sources: ['copilot-cli'], copilotSessionDir, useRustScanner: false, returnEvents: true });
+      assert.deepEqual(result.errors, []);
+      assert.equal(result.events.length, 2);
+      const k = getOverview(db).kpis;
+      assert.deepEqual([k.totalRequests, k.total_tokens, k.api_list_cost_usd], [2, 2200, 0.009]);
+    };
+    await scan();
+    updateModel(db, 'claude-opus-5-5-thinking', { input_per_1m: 2, output_per_1m: 3 });
+    await scan();
+  });
+
+  await withDb('Upgrading a 0.4.0 session retains a specific limit but not a fallback million', (db) => {
+    db.exec(`ALTER TABLE sessions DROP COLUMN reported_context_window;
+      INSERT INTO sessions(session_id, source_tool, primary_model_id, context_window, latest_context_tokens, started_at, last_event_at)
+      VALUES ('old','codex','codex-next-v9',256000,218000,'2026-06-10','2026-06-10'),
+             ('fallback','codex','unlisted',1000000,218000,'2026-06-10','2026-06-10')`);
+    runV04Migrations(db);
+    runV04Migrations(db);
+    const sessions = listSessions(db).items;
+    const old = sessions.find(s => s.session_id === 'old');
+    assert.deepEqual([old.effective_context_window, old.utilization_pct], [256000, 85.2]);
+    assert.equal(sessions.find(s => s.session_id === 'fallback').utilization_pct, null);
   });
 }
