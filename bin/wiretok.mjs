@@ -32,7 +32,7 @@ import {
   getIntegrationStatusLive,
 } from '../src/integrations/integrator.mjs';
 import { DEFAULT_LAN_PORT } from '../src/server/lan-auth.mjs';
-import { maskPrivate, maskSettings, rememberAccounts, resolveShown } from '../src/server/privacy.mjs';
+import { accountToEdit, maskPrivate, maskSettings, rememberAccounts, resolveShown } from '../src/server/privacy.mjs';
 import { startServer } from '../src/server/server.mjs';
 
 const BOOLEAN_FLAGS = new Set([
@@ -683,7 +683,12 @@ async function main() {
   const db = dbApi.openDatabase(flags.db);
   if (dbApi.getSettings(db).privacyMask) {
     maskOutput(db, command);
-    Object.assign(flags, resolveShown(flags));
+    const changes = command === 'retag' || (command === 'quota' && flags.set);
+    if (command === 'retag') flags.account ||= flags.accountId || args[0];
+    Object.assign(flags, Object.fromEntries(Object.entries(flags).map(([name, value]) => {
+      const isTarget = changes && typeof value === 'string' && ['account', 'accountId'].includes(name);
+      return [name, isTarget ? accountToEdit(db, value, { masked: true }) : resolveShown(value, name)];
+    })));
   }
 
   try {
@@ -1316,7 +1321,7 @@ async function main() {
           const saved = dbApi.saveForensicCapture(db, rec);
           savedId = saved?.capture_id || rec.capture_id;
         }
-        const compact = compactAnalysis(analysis);
+        const compact = output.cover(compactAnalysis(analysis));
         if (jsonMode) {
           printJson({ ok: true, analysis: compact, savedId });
           break;

@@ -17,7 +17,7 @@ All notable changes to Wiretok are documented in this file.
 ### Fixed
 - **Masked addresses:** With masking on, no answer of the local API, no export and no command line output contains an e-mail address any more, also not inside a quota ID, a session name or a key. API keys, logins, the user name in paths, and the login and query of web addresses are removed as well, however they are spelled. What only might be an address or a key is hidden too.
 - **Stored captures and paired phones:** With masking on, a stored capture leaves with its measurements, verdict and evidence only. A paired phone gets the fields that its pages show, without endpoint addresses and stored request details.
-- Two people whose masked addresses look the same stay apart in every list, warning and export (`p***n@`, `p***n~2@`), and a filter by a masked name finds the right one, also on a paired phone.
+- Two people whose masked addresses look the same stay apart in every list, warning and export (`p***n@`, `p***n~2@`), and a filter by a masked name finds the right one, also on a paired phone. An edit is refused when a masked name does not say clearly which account is meant.
 - **Windows app:** Its pages may only call the commands they use and drag the mini window.
 - An open page catches up as soon as its window becomes visible again or the connection returns.
 - **Mini window in the Windows app:** Its buttons for opening, resizing, closing and going back to the dashboard work. The app had refused these commands from its own page.

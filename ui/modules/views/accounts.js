@@ -60,7 +60,7 @@ function editPlan(account, onSaved) {
     const num = (input) => (input.value === '' ? null : Math.max(0, Number(input.value)));
     save.disabled = true;
     try {
-      await patch(`/api/accounts/${encodeURIComponent(account.account_id)}`, {
+      await patch(`/api/accounts/${encodeURIComponent(account.account_id)}?privacyMask=${state.prefs.privacy ? 1 : 0}`, {
         plan_type: planSeg.value,
         display_name: labelIn.value.trim() || null,
         monthly_fee_usd: num(feeIn) ?? 0,

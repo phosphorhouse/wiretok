@@ -1,7 +1,7 @@
 /**
  * Wiretok — HTTP Static Asset Server, Security Headers, Safe Body Parser, and SSE Broadcast Hub.
  */
-import { forPairedViewer, maskSettings } from './privacy.mjs';
+import { forPairedViewer, maskPrivate, maskSettings } from './privacy.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -79,6 +79,8 @@ export function sendJson(res, status, data, extraHeaders = {}) {
 export function sendProblem(res, status, title, detail, extra = {}, extraHeaders = {}) {
   if (res.writableEnded) return;
   const safeDetail = detail || title;
+  // The page behind an error is not always a settings page, so its text is masked in full.
+  if (res.cover === maskSettings) res.cover = maskPrivate;
   const body = outgoing(res, {
     type: `https://httpstatuses.com/${status}`,
     title,
@@ -267,6 +269,8 @@ export function createSseHub(heartbeatMs = 15000, maxClients = 16, hubOpts = {})
   const clients = new Map(); // res -> { isLan: boolean }
   const transformForLan =
     typeof hubOpts?.transformForLan === 'function' ? hubOpts.transformForLan : null;
+  const coverFor =
+    typeof hubOpts?.coverFor === 'function' ? hubOpts.coverFor : (eventName, isLan) => (isLan ? forPairedViewer : maskPrivate);
   const onClientChange =
     typeof hubOpts?.onClientChange === 'function' ? hubOpts.onClientChange : null;
 
@@ -322,7 +326,7 @@ export function createSseHub(heartbeatMs = 15000, maxClients = 16, hubOpts = {})
     const safeInitial =
       connectPayload && typeof connectPayload === 'object' ? connectPayload : {};
     res.write(
-      `event: connected\ndata: ${JSON.stringify((isLan ? forPairedViewer : maskSettings)({ ts: new Date().toISOString(), ...safeInitial }))}\n\n`
+      `event: connected\ndata: ${JSON.stringify(coverFor('connected', isLan)({ ts: new Date().toISOString(), ...safeInitial }))}\n\n`
     );
     clients.set(res, { isLan });
     notifyChange();
@@ -358,14 +362,14 @@ export function createSseHub(heartbeatMs = 15000, maxClients = 16, hubOpts = {})
           lanFrameResolved = true;
           const redacted = transformForLan(eventName, payload);
           if (redacted !== null && redacted !== undefined && typeof redacted === 'object') {
-            lanFrame = `event: ${eventName}\ndata: ${JSON.stringify(forPairedViewer({ ts, ...redacted }))}\n\n`;
+            lanFrame = `event: ${eventName}\ndata: ${JSON.stringify(coverFor(eventName, true)({ ts, ...redacted }))}\n\n`;
           }
         }
         if (lanFrame === null) continue;
         frame = lanFrame;
       } else {
         if (localFrame === null) {
-          localFrame = `event: ${eventName}\ndata: ${JSON.stringify(maskSettings({ ts, ...payload }))}\n\n`;
+          localFrame = `event: ${eventName}\ndata: ${JSON.stringify(coverFor(eventName, false)({ ts, ...payload }))}\n\n`;
         }
         frame = localFrame;
       }

@@ -2,18 +2,21 @@
 import { sandbox } from './isolated-home.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
 import path from 'node:path';
+import { normalizeModelId } from '../src/contracts.mjs';
 import {
-  closeDatabase, exportData, insertRequestBatch, openDatabase, saveForensicCapture, updateSettings, upsertAccountIntel, upsertQuotaSnapshots,
+  closeDatabase, exportData, insertRequestBatch, listRequests, openDatabase, saveForensicCapture, updateSettings, upsertAccountIntel, upsertQuotaSnapshots,
 } from '../src/db/index.mjs';
 import { getForensicCaptureById, listForensicCaptures } from '../src/db/queries.mjs';
-import { maskPrivateText } from '../src/server/privacy.mjs';
+import { maskPrivate, maskPrivateText } from '../src/server/privacy.mjs';
 import { startServer } from '../src/server/server.mjs';
 
 const MINUTE = 60_000;
 const MADE_UP_KEY = `sk-${'proj'}-${'0123456789ABCDEF'.repeat(2)}`;
 const twice = (text) => encodeURIComponent(encodeURIComponent(text));
 const base64 = (text) => Buffer.from(text).toString('base64');
+const winHome = (...parts) => ['C:', 'Users', ...parts].join('\\');
 
 /** Each text with the parts of it that nobody may read. */
 const ADDRESSES = [
@@ -25,14 +28,15 @@ const ADDRESSES = [
   ['person&#64;example.test', 'person'], ['person&#x40;example&period;test', 'person'], ['person＠example.test', 'person'],
   ['person\\u0040example.test', 'person'], [Array.from({ length: 20 }).reduce(encodeURIComponent, 'person@example.test'), 'person'], ['person (at) example (dot) test', 'person'],
   ["'quoted name'@example.test", 'quoted'], ['“curly name”@example.test', 'curly'], ['person(home)@example.test', 'person', 'home'],
-  ['person@[IPv6:2001:db8::1]', 'person'], ['first/last@example.test', 'first', 'last@'], ['person @ example.test', 'person'],
+  ['person@[IPv6:2001:db8::1]', 'person'], ['first/last@example.test', 'first', 'last@'], ['person @ example.test', 'person'], ['billing.team  @  example.test', 'billing', 'team'],
+  ['"Privacy Demo" @example.test', 'Privacy', 'Demo'], ['given.family (work)@example.test', 'given', 'family'],
   ['per\u200bson@example.test', 'per\u200bson', 'person'], ['Work for longmailbox@', 'longmailbox'], ['person@localhost', 'person'],
   ['person=40example.test', 'person'], ['{"email":"person@example.test","n":1}', 'person'], ['person&commat;example.test', 'person'], ['mailto:person%40example%2Etest?subject=x', 'person'],
 ];
 const KEYS = [
   [`basic ${base64('user:passA')}`, base64('user:passA')], [`sk-proj-${'AbcdEFGh'.repeat(6)}`, 'AbcdEFGh'],
   ['https://a:Clear@host.test/t?a=ClearQuery', 'Clear'], [encodeURIComponent('https://u:Pass@host.test/t?key=ClearQuery'), 'Pass', 'ClearQuery'],
-  ['bearer SyntheticToken53z', 'Synthetic'], [`Bearer ${'abc'.repeat(9)}`, 'abcabc'],
+  ['bearer SyntheticToken53z', 'Synthetic'], ['API returned 401 for Bearer qmbjtzxvdpwrc', 'qmbj'], [`Bearer ${'abc'.repeat(9)}`, 'abcabc'],
   // Not tried yet
   [`bAsIc ${base64('user:pass')}`, base64('user:pass')], ['Authorization: Digest username="me", response="beefcafe"', 'beefcafe'],
   ['Cookie: theme=dark; session=abcdefgh', 'abcdefgh'], [`glpat-${'abcdefgh'.repeat(3)}`, 'abcdefgh'], ['/callback#access_token=clearvalue', 'clearvalue'],
@@ -117,13 +121,31 @@ export async function runMaskingSuite(check) {
     });
   }
 
-  await check('Masking leaves harmless texts alone and takes long ones quickly', () => {
+  await check('Masking leaves harmless texts alone', () => {
     for (const text of HARMLESS) assert.equal(maskPrivateText(text), text);
-    for (const part of ['x', 'x.', "'=", '=a', '-eyJ', 'a:', '/a', '%25', '"a', 'a@', '&#', 'a?b=', 'token', 'A1b', '=40', '-u ', '-token ', 'users/', 'Basic ']) {
+  });
+
+  await check('The time to mask a text grows evenly with its length', () => {
+    const parts = [' ', '\t\n', '\\', '\u200b\ud800', 'x', 'x.', '"', "'", '=', "'=", '=a', '-eyJ', 'a:', 'a://', ':', '/', '/a', 'www.', '%25', '"a', 'a@', '@', ' @', '&#', '&a', 'a?b=', '?', 'token', 'token ',
+      'token=', 'A1b', '=40', '-u ', '-u=', '--token ', 'users/', 'home\\', '~a', 'Basic ', 'cookie', '-----BEGIN KEY', '(', '( ', '[ at', '(a)', '*', '~1', '1.', '@1.', 'é', '"\\'];
+    const slow = [];
+    const time = (text) => {
       const started = performance.now();
-      maskPrivateText(`${part.repeat(200_000 / part.length)}@`);
-      assert.ok(performance.now() - started < 1500, `${part} took ${performance.now() - started} ms`);
+      maskPrivateText(text);
+      return performance.now() - started;
+    };
+    for (const part of parts) {
+      for (const [before, after] of [['', ''], ['Report ', ' end'], ['"', ' x@example.test'], ['a@', '?b=c'], ['Bearer ', ' //@']]) {
+        for (const length of [10_000, 50_000, 100_000]) {
+          const text = before + part.repeat(length / part.length) + after;
+          // The best of three, because another program can take the processor for a moment.
+          const taken = time(text) < 100 ? 0 : Math.min(time(`${text} `), time(`${text}  `));
+          if (taken >= 100) slow.push(`${JSON.stringify(before + part + after)} ${length}: ${Math.round(taken)} ms`);
+          if (taken >= 100) break;
+        }
+      }
     }
+    assert.deepEqual(slow, []);
   });
 
   await check('Stored captures leave with a short list of fields only', async () => {
@@ -221,6 +243,140 @@ export async function runMaskingSuite(check) {
       }
     }
     assert.match(cli(file, 'sessions', '--era', 'all'), /l\*\*\*t@example\.test/);
+  });
+
+  await check('An edit reaches the account that was shown, or nobody', async () => {
+    const [first, literal, later] = ['person@edit.test', 'p***n@edit.test', 'polson@edit.test'];
+    const file = await store('edit-label', (db) => {
+      insertRequestBatch(db, requests(1, { account_id: 'plain', title: `Meeting with ${later} and stranger@edit.test` }));
+      for (const person of [first, literal, later]) insertRequestBatch(db, requests(6, { account_id: person, session_id: `agent:${person}` }));
+    });
+    await withPhone(file, async (read, { db, ports }) => {
+      const url = `http://127.0.0.1:${ports[0]}`;
+      const edit = (id, body, query = '') => ask(`${url}/api/accounts/${encodeURIComponent(id)}${query}`, { method: 'PATCH', headers: { origin: url }, body });
+      const names = () => Object.fromEntries(db.prepare('SELECT account_id, display_name FROM accounts').all().map((row) => [row.account_id, row.display_name]));
+      const { rows } = parse(await read('local', 'requests?limit=100'));
+      const label = Object.fromEntries(rows.map((row) => [db.prepare('SELECT account_id FROM requests WHERE id = ?').get(row.id).account_id, row.account_id]));
+      assert.equal(new Set(Object.values(label)).size, 4, JSON.stringify(label));
+      const cards = parse(await read('local', 'accounts/compare')).accounts;
+      assert.equal(new Set(cards.map((card) => card.display_name)).size, 4, 'four accounts have four names on the page');
+      const before = names();
+      assert.equal((await edit(label[literal], { display_name: 'Second' })).status, 200);
+      assert.equal((await edit(label[later], { display_name: 'Third' })).status, 200);
+      assert.deepEqual(names(), { ...before, [literal]: 'Second', [later]: 'Third' });
+      // The label of the first person is also the real name of the second. Without a word about masking nobody can tell.
+      assert.equal((await edit(label[first], { display_name: 'Wrong' })).status, 409);
+      assert.equal((await edit(label[first], { display_name: 'First' }, '?privacyMask=1')).status, 200);
+      assert.equal((await edit(literal, { display_name: 'Open' }, '?privacyMask=0')).status, 200);
+      assert.equal((await edit('p***n~9@edit.test', { display_name: 'Nobody' })).status, 409, 'an unknown label creates no account');
+      assert.deepEqual(names(), { ...before, [first]: 'First', [literal]: 'Open', [later]: 'Third' });
+      // Saving a form without a change keeps what is stored, also when the page only knows the masked form.
+      db.prepare("UPDATE accounts SET display_name = 'other+name@edit.test' WHERE account_id = ?").run(later);
+      const shown = parse(await read('local', 'accounts')).accounts.find((item) => item.account_id === label[later]);
+      assert.doesNotMatch(shown.display_name, /other/);
+      assert.equal((await edit(label[later], { display_name: shown.display_name, plan_type: 'free' })).status, 200);
+      assert.equal(names()[later], 'other+name@edit.test');
+      assert.equal((await edit(label[later], { display_name: `My ${shown.display_name}` })).status, 409, 'a masked name is not saved as a name');
+      const moved = await ask(`${url}/api/retag`, { method: 'POST', headers: { origin: url }, body: { accountId: 'p***n~9@edit.test', era: 'all', from: '1970-01-01T00:00:00Z' } });
+      assert.equal(moved.status, 409);
+    });
+  });
+
+  await check('A title takes no label, and every process gives an account the same one', async () => {
+    const file = await store('title-first', (db) => {
+      insertRequestBatch(db, requests(1, { account_id: 'plain', title: 'Planning meeting for peter@sequence.test' }));
+    });
+    await withPhone(file, async (read, { db }) => {
+      const titleOnly = parse(await read('local', 'requests')).rows[0].title.split(' ').at(-1);
+      assert.doesNotMatch(titleOnly, /peter|~/);
+      insertRequestBatch(db, requests(6, { account_id: 'porter@sequence.test', session_id: 'agent:porter@sequence.test', input_tokens: 222 }));
+      insertRequestBatch(db, requests(6, { account_id: 'peter@sequence.test', session_id: 'agent:peter@sequence.test', input_tokens: 333 }));
+      for (const who of ['local', 'phone']) {
+        const { rows } = parse(await read(who, 'requests?limit=100'));
+        for (const tokens of [222, 333]) {
+          const { account_id: label } = rows.find((row) => row.input_tokens === tokens);
+          const filtered = parse(await read(who, `requests?accountId=${encodeURIComponent(label)}`)).rows;
+          assert.deepEqual([...new Set(filtered.map((row) => row.input_tokens))], [tokens], `${who} ${label}`);
+          const listed = parse(cli(file, 'requests', '--era', 'all', '--account', label, '--json'));
+          assert.deepEqual([...new Set(listed.rows.map((row) => row.input_tokens))], [tokens], `command line ${label}`);
+        }
+        assert.equal(rows.find((row) => row.title).title.split(' ').at(-1), rows.find((row) => row.input_tokens === 333).account_id, 'a known account has one label everywhere');
+        assert.equal(parse(await read(who, `requests?accountId=${encodeURIComponent(titleOnly)}`)).total, 0, 'the mask in a title leads to nobody');
+      }
+    });
+  });
+
+  await check('Secrets go whatever type or place they have, counters stay', async () => {
+    const strange = `ghp_${'CanaryHiddenFieldTestLoremIpsumDolor'}`;
+    const secret = { one_time_token: 783403, accessToken: 761904, pin: 4711, api_key: 815, auth_tokens: [99887], [strange]: 1, deep: { [strange]: { refresh_token: 55443 } } };
+    const counters = { input_tokens: 101, token_count: 102, totalTokenCount: 103, max_tokens: 104, tokens: { input: 105 }, first_token_ms: 106, tokens_per_sec: 107 };
+    const file = await store('number-secrets', (db) => {
+      insertRequestBatch(db, requests(1, {}));
+      db.prepare('UPDATE requests SET meta_json = ?').run(JSON.stringify({ ...secret, ...counters }));
+    });
+    await withPhone(file, async (read) => {
+      const { meta } = parse(await read('local', 'requests/1')).request;
+      assert.deepEqual({ ...meta, deep: undefined }, { ...counters, deep: undefined, '[REDACTED]': 1 });
+      for (const text of [await read('local', 'requests/1'), await read('local', 'export?format=json'), cli(file, 'requests', '--era', 'all', '--json')]) {
+        assert.deepEqual(shows(text, ['783403', '761904', '4711', '815,', '99887', '55443', 'CanaryHidden']), []);
+      }
+    });
+  });
+
+  await check('The live stream and the plain inspection follow the same rule', async () => {
+    const file = await store('stream', () => {});
+    await withPhone(file, async (read, { ports }) => {
+      const url = `http://127.0.0.1:${ports[0]}`;
+      const res = await fetch(`http://127.0.0.1:${ports[0]}/api/stream`, { signal: AbortSignal.timeout(20_000) });
+      const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
+      let frames = '';
+      try {
+        const edits = [['accounts', '/home/StreamAccount/agent', { plan_type: 'api' }], ['models', winHome('StreamModel', 'm.gguf'), { display_name: 'x' }], ['models', 'https://relay.test/m?key=StreamQuery', { display_name: 'y' }]];
+        for (const [kind, id, body] of edits) await ask(`${url}/api/${kind}/${encodeURIComponent(id)}`, { method: 'POST', headers: { origin: url }, body });
+        while (frames.split('_updated').length <= edits.length) frames += (await reader.read()).value;
+      } finally {
+        await reader.cancel();
+      }
+      assert.deepEqual(shows(frames, ['StreamAccount', 'StreamModel', 'StreamQuery']), []);
+    });
+    const sample = path.join(sandbox, 'answer.json');
+    for (const model of [winHome('LocalOwner', 'qwen.gguf'), 'https://relay.test/model?key=CliQuery', '/home/PosixOwner/model.gguf']) {
+      fs.writeFileSync(sample, JSON.stringify({ object: 'response', id: 'resp_dummy123456789', status: 'completed', model, output: [], usage: { input_tokens: 10, output_tokens: 4 } }));
+      for (const args of [[], ['--json']]) assert.deepEqual(shows(cli(file, 'inspect-sse', sample, '--mode', 'responses', ...args), ['LocalOwner', 'CliQuery', 'PosixOwner']), []);
+    }
+  });
+
+  await check('A capture is masked before it is shortened', async () => {
+    const file = await store('long-capture', (db) => {
+      const at = (word) => `${'a'.repeat(582)} user${word}MailboxAccount@demo.test`;
+      saveForensicCapture(db, { capture_id: 'cap', source_tool: 'tee-proxy', base_url: 'https://relay.test/v1', requested_model: at('Asked') });
+      db.prepare('UPDATE sse_forensics SET headers_json = ?, analysis_json = ?').run(JSON.stringify({ server: at('Server') }), JSON.stringify({ claimedModel: at('Claimed') }));
+    });
+    await withPhone(file, async (read) => {
+      for (const who of ['local', 'phone']) {
+        const text = await read(who, 'forensics/history');
+        assert.deepEqual(text.match(/user(?:Asked|Server|Claimed)\w*/g), null);
+        assert.ok(parse(text).captures[0].headers.server.length <= 600);
+      }
+    });
+  });
+
+  await check('Only a clear "off" opens an answer', async () => {
+    const file = await store('switch', (db) => {
+      insertRequestBatch(db, requests(6, { account_id: 'person@switch.test', session_id: 's', title: 'A quite personal title' }));
+      db.prepare('UPDATE requests SET meta_json = ?').run(JSON.stringify({ note: 'A quite personal note' }));
+    });
+    await withPhone(file, async (read) => {
+      const routes = ['requests', 'export?format=json', 'export?format=csv', 'accounts', 'warnings', 'overview'];
+      const asked = (route, value) => read('local', `${route}${route.includes('?') ? '&' : '?'}privacyMask=${value}`);
+      for (const route of routes) {
+        for (const value of ['TRUE', 'yes', 'On', '1', '2', 'maybe', '', 'null']) assert.doesNotMatch(await asked(route, value), /person@/, `${route} ${value}`);
+        for (const value of ['0', 'FALSE', 'off', 'No']) assert.match(await asked(route, value), /person@/, `${route} ${value}`);
+        assert.doesNotMatch(await read('phone', `${route}${route.includes('?') ? '&' : '?'}privacyMask=0`), /person@/, route);
+      }
+      assert.doesNotMatch(await asked('check-in', 'yes'), /person@/);
+      assert.match(await asked('export?format=csv', '0'), /quite personal title/);
+    });
   });
 
   await check('A paired phone gets listed fields only, a masked page at home keeps its details', async () => {

@@ -20,6 +20,7 @@ import {
   VERSION,
   getLocalSourcePaths,
   maskWorkspacePath,
+  readMaskFlag,
 } from '../contracts.mjs';
 import * as dbApi from '../db/index.mjs';
 import { getCheckIn } from '../db/check-in.mjs';
@@ -70,7 +71,7 @@ import {
   isLoopbackIp,
   isNonLoopbackForbiddenRoute,
 } from './lan-auth.mjs';
-import { forPairedViewer, maskPrivate, maskSettings, rememberAccounts, resolveShown } from './privacy.mjs';
+import { accountToEdit, forPairedViewer, maskPrivate, maskSettings, rememberAccounts, resolveShown, restoreShown } from './privacy.mjs';
 import { createSyncScheduler } from './watcher.mjs';
 
 /** Answers that are added up from the totals per quarter hour. */
@@ -335,7 +336,7 @@ function parseFilters(searchParams) {
     if (Number.isFinite(rl) && rl > 0) filters.recentLimit = Math.min(50, Math.max(1, rl));
   }
   const pm = searchParams.get('privacyMask');
-  if (pm !== null && pm !== '') filters.privacyMask = pm === '1' || pm === 'true';
+  if (pm !== null && pm !== '') filters.privacyMask = readMaskFlag(pm);
 
   const rawHops = searchParams.get('includeRawHops');
   if (rawHops !== null && rawHops !== '') {
@@ -436,6 +437,12 @@ export async function startServer(opts = {}) {
   let syncScheduler = null;
   const sseHub = createSseHub(SSE_HEARTBEAT_MS, SSE_MAX_CLIENTS, {
     transformForLan: transformSseForLan,
+    coverFor: (eventName, isLan) => {
+      const { privacyMask } = dbApi.getSettings(db);
+      if (isLan || privacyMask) rememberAccounts(db);
+      if (isLan) return forPairedViewer;
+      return privacyMask && eventName !== 'settings' ? maskPrivate : maskSettings;
+    },
     onClientChange: () => {
       syncScheduler?.notifyClientsChanged();
     },
@@ -921,15 +928,20 @@ export async function startServer(opts = {}) {
       const pathname = reqUrl.pathname;
       const method = (req.method || 'GET').toUpperCase();
       const loopback = isLoopbackIp(req.socket?.remoteAddress);
+      let maskAsked = false;
       if (pathname.startsWith('/api/')) {
-        const asked = reqUrl.searchParams.get('privacyMask');
-        const masked = !loopback || (asked ? asked !== '0' && asked !== 'false' : dbApi.getSettings(db).privacyMask);
+        const masked = !loopback || readMaskFlag(reqUrl.searchParams.get('privacyMask'), dbApi.getSettings(db).privacyMask);
+        maskAsked = Boolean(reqUrl.searchParams.get('privacyMask'));
         if (masked) {
           rememberAccounts(db);
           res.cover = !loopback ? forPairedViewer : OWN_SETTINGS.test(pathname) ? maskSettings : maskPrivate;
+          for (const [name, value] of [...reqUrl.searchParams]) reqUrl.searchParams.set(name, resolveShown(value, name));
         }
-        for (const [name, value] of [...reqUrl.searchParams]) reqUrl.searchParams.set(name, resolveShown(value));
+        // Decided once. Every route below reads the same answer.
+        reqUrl.searchParams.set('privacyMask', masked ? '1' : '0');
       }
+
+      const findAccount = (shown) => (typeof shown === 'string' ? accountToEdit(db, shown, { masked: Boolean(res.cover), sure: maskAsked }) : shown);
 
       if (method === 'TRACE') {
         sendProblem(
@@ -1120,7 +1132,7 @@ export async function startServer(opts = {}) {
         const params = reqUrl.searchParams;
         sendIfChanged(req, res, () => getCheckIn(db, {
           hours: params.get('hours'), after: params.get('after'), sinceRow: params.get('sinceRow'),
-          privacy: !loopback || params.get('privacyMask') !== '0',
+          privacy: params.get('privacyMask') === '1',
         }));
         return;
       }
@@ -1142,7 +1154,7 @@ export async function startServer(opts = {}) {
         return;
       }
       if (method === 'POST' && pathname === '/api/warnings/hide') {
-        const body = resolveShown(await readJsonBody(req));
+        const body = await readJsonBody(req);
         if (typeof body?.key !== 'string' || !body.key || body.key.length > 1000) {
           sendProblem(res, 400, 'Bad Request', 'key is required');
           return;
@@ -1155,10 +1167,6 @@ export async function startServer(opts = {}) {
       // Overview analytics
       if (method === 'GET' && pathname === '/api/overview') {
         const filters = parseFilters(reqUrl.searchParams);
-        if (!loopback) {
-          filters.privacyMask = true;
-          filters.maskAccountIdDirectly = true;
-        }
         const days = filters.days ?? 371;
         const timeZone = reqUrl.searchParams.get('timeZone')?.slice(0, 80);
         const view = reqUrl.searchParams.get('view') === 'dashboard' ? 'dashboard' : undefined;
@@ -1172,7 +1180,7 @@ export async function startServer(opts = {}) {
           teeProxy: teeStatus({ includeUpstream: loopback }),
           ...ov,
           era: filters.era || 'all',
-          privacyMask: !loopback ? true : Boolean(ov.privacyMask ?? settings.privacyMask),
+          privacyMask: filters.privacyMask,
           ...(view ? {} : {
             activeSessions,
             recentSessions,
@@ -1186,10 +1194,6 @@ export async function startServer(opts = {}) {
       // Requests log
       if (method === 'GET' && pathname === '/api/requests') {
         const filters = parseFilters(reqUrl.searchParams);
-        if (!loopback) {
-          filters.privacyMask = true;
-          filters.maskAccountIdDirectly = true;
-        }
         const settings = dbApi.getSettings(db);
         const result = dbApi.listRequests(db, filters);
         sendJson(res, 200, {
@@ -1202,7 +1206,7 @@ export async function startServer(opts = {}) {
           includeRawHops: result.includeRawHops,
           includeProbes: result.includeProbes,
           fxUsdTry: settings.fxUsdTry,
-          privacyMask: !loopback ? true : Boolean(filters.privacyMask ?? settings.privacyMask),
+          privacyMask: filters.privacyMask,
         });
         return;
       }
@@ -1212,14 +1216,8 @@ export async function startServer(opts = {}) {
       if (reqIdMatch) {
         const filters = parseFilters(reqUrl.searchParams);
         const settings = dbApi.getSettings(db);
-        const effectivePrivacy = !loopback
-          ? true
-          : filters.privacyMask !== undefined
-          ? filters.privacyMask
-          : settings.privacyMask;
         const detail = dbApi.getRequestById(db, Number(reqIdMatch[1]), {
-          privacyMask: effectivePrivacy,
-          maskAccountIdDirectly: !loopback,
+          privacyMask: filters.privacyMask,
         });
         if (!detail) {
           sendProblem(res, 404, 'Not Found', `Request #${reqIdMatch[1]} not found`);
@@ -1229,7 +1227,7 @@ export async function startServer(opts = {}) {
           ok: true,
           request: detail,
           fxUsdTry: settings.fxUsdTry,
-          privacyMask: effectivePrivacy,
+          privacyMask: filters.privacyMask,
         });
         return;
       }
@@ -1237,10 +1235,6 @@ export async function startServer(opts = {}) {
       // Sessions & Swarm trees
       if (method === 'GET' && pathname === '/api/sessions') {
         const filters = parseFilters(reqUrl.searchParams);
-        if (!loopback) {
-          filters.privacyMask = true;
-          filters.maskAccountIdDirectly = true;
-        }
         const settings = dbApi.getSettings(db);
         const result = dbApi.listSessions(db, filters);
         sendJson(res, 200, {
@@ -1248,41 +1242,31 @@ export async function startServer(opts = {}) {
           activeContextSessions: result.items,
           total: result.total,
           fxUsdTry: settings.fxUsdTry,
-          privacyMask: !loopback ? true : Boolean(filters.privacyMask ?? settings.privacyMask),
+          privacyMask: filters.privacyMask,
         });
         return;
       }
 
       if (method === 'GET' && pathname === '/api/swarm-trees') {
         const filters = parseFilters(reqUrl.searchParams);
-        if (!loopback) {
-          filters.privacyMask = true;
-          filters.maskAccountIdDirectly = true;
-        }
         const settings = dbApi.getSettings(db);
         const trees = dbApi.getSwarmTrees(db, filters);
         sendJson(res, 200, {
           trees,
           fxUsdTry: settings.fxUsdTry,
-          privacyMask: !loopback ? true : Boolean(filters.privacyMask ?? settings.privacyMask),
+          privacyMask: filters.privacyMask,
         });
         return;
       }
 
       if (method === 'GET' && (pathname === '/api/live-context' || pathname === '/api/context-live')) {
         const filters = parseFilters(reqUrl.searchParams);
-        if (!loopback) {
-          filters.privacyMask = true;
-          filters.maskAccountIdDirectly = true;
-        }
         const settings = dbApi.getSettings(db);
-        const effectivePrivacy =
-          !loopback || (filters.privacyMask !== undefined ? filters.privacyMask : settings.privacyMask);
         sendIfChanged(req, res, () => {
         const live =
           typeof dbApi.getLiveContext === 'function'
-            ? dbApi.getLiveContext(db, { ...filters, privacyMask: effectivePrivacy })
-            : fallbackLiveContext(db, { ...filters, privacyMask: effectivePrivacy });
+            ? dbApi.getLiveContext(db, filters)
+            : fallbackLiveContext(db, filters);
         const activeSessions = live.activeSessions || live.sessions || [];
         const recentSessions = live.recentSessions || [];
         return {
@@ -1294,7 +1278,7 @@ export async function startServer(opts = {}) {
           crit_pct: live.crit_pct ?? settings.compaction_crit_pct,
           collectionPaused: Boolean(settings.collection_paused),
           fxUsdTry: live.fxUsdTry ?? settings.fxUsdTry,
-          privacyMask: effectivePrivacy,
+          privacyMask: filters.privacyMask,
           updatedAt: live.updatedAt || new Date().toISOString(),
         };
         });
@@ -1304,10 +1288,6 @@ export async function startServer(opts = {}) {
       // Accounts compare (must precede /api/accounts/:id)
       if (method === 'GET' && pathname === '/api/accounts/compare') {
         const filters = parseFilters(reqUrl.searchParams);
-        if (!loopback) {
-          filters.privacyMask = true;
-          filters.maskAccountIdDirectly = true;
-        }
         sendIfChanged(req, res, () => ({ ok: true, ...dbApi.compareAccounts(db, filters) }));
         return;
       }
@@ -1315,28 +1295,26 @@ export async function startServer(opts = {}) {
       // Accounts
       if (method === 'GET' && pathname === '/api/accounts') {
         const filters = parseFilters(reqUrl.searchParams);
-        if (!loopback) {
-          filters.privacyMask = true;
-          filters.maskAccountIdDirectly = true;
-        }
         const settings = dbApi.getSettings(db);
         const accounts = dbApi.listAccounts(db, filters);
         sendJson(res, 200, {
           accounts,
           fxUsdTry: settings.fxUsdTry,
-          privacyMask: !loopback ? true : Boolean(filters.privacyMask ?? settings.privacyMask),
+          privacyMask: filters.privacyMask,
         });
         return;
       }
 
       if ((method === 'PATCH' || method === 'PUT' || method === 'POST') && pathname.startsWith('/api/accounts/')) {
-        const id = resolveShown(decodeURIComponent(pathname.slice('/api/accounts/'.length)));
-        if (!id) {
+        const shown = decodeURIComponent(pathname.slice('/api/accounts/'.length));
+        if (!shown) {
           sendProblem(res, 400, 'Bad Request', 'Missing account ID');
           return;
         }
-        const body = resolveShown(await readJsonBody(req));
-        const account = dbApi.updateAccount(db, id, body);
+        const id = findAccount(shown);
+        const sent = await readJsonBody(req);
+        const stored = db.prepare('SELECT display_name, email_or_label, group_name FROM accounts WHERE account_id = ?').get(id);
+        const account = dbApi.updateAccount(db, id, res.cover ? restoreShown(sent, stored, maskPrivate) : sent);
         sseHub.broadcast('sync', { kind: 'account_updated', accountId: id });
         sendJson(res, 200, { ok: true, account });
         return;
@@ -1503,7 +1481,7 @@ export async function startServer(opts = {}) {
           sendProblem(res, 403, 'Forbidden', 'Only loopback clients may toggle sync sources');
           return;
         }
-        const body = resolveShown(await readJsonBody(req));
+        const body = await readJsonBody(req);
         const source = typeof body?.source === 'string' ? body.source.trim() : '';
         if (!source || typeof body?.enabled !== 'boolean') {
           sendProblem(res, 400, 'Bad Request', 'Expected { source: string, enabled: boolean }');
@@ -1799,12 +1777,12 @@ export async function startServer(opts = {}) {
         const body = await readJsonBody(req);
         const scope = body.scope || '';
         const retagOpts = {
-          accountId: body.accountId || body.account_id || body.account,
+          accountId: findAccount(body.accountId || body.account_id || body.account),
           from: body.from,
           to: body.to,
           workspace: body.workspace,
           sourceTool: body.sourceTool || body.source_tool,
-          oldAccountId: body.oldAccountId || body.fromAccountId,
+          oldAccountId: findAccount(body.oldAccountId || body.fromAccountId),
           sessionId: body.sessionId || body.session_id,
           era: body.era,
           onlyUnattributed: body.onlyUnattributed,
@@ -1919,7 +1897,8 @@ export async function startServer(opts = {}) {
           sendProblem(res, 403, 'Forbidden', 'Only loopback clients may update settings');
           return;
         }
-        const body = resolveShown(await readJsonBody(req));
+        const sent = await readJsonBody(req);
+        const body = res.cover ? restoreShown(sent, dbApi.getSettings(db), maskSettings) : sent;
         if (!body || typeof body !== 'object' || Array.isArray(body)) {
           sendProblem(res, 400, 'Bad Request', 'Settings body must be a JSON object');
           return;
@@ -1978,7 +1957,9 @@ export async function startServer(opts = {}) {
       }
 
       if ((profileRoute || testRoute) && method === 'POST') {
-        const body = resolveShown(await readJsonBody(req, 64 * 1024));
+        const sent = await readJsonBody(req, 64 * 1024);
+        const stored = listForensicsMeta(db, profileRoute ? profilesKey : testsKey).find((item) => item.id === sent?.id);
+        const body = res.cover ? restoreShown(sent, stored, maskSettings) : sent;
         if (!labObject(body) || !labString(body.name, 120) || (body.id != null && (typeof body.id !== 'string' || !LAB_ID.test(body.id)))
           || body.id === 'builtin-omniroute' || BUILTIN_MODEL_TESTS.some(({ id }) => id === body.id)) {
           sendProblem(res, 400, 'Bad Request', 'A valid name and non-reserved ID are required');
@@ -2430,10 +2411,6 @@ export async function startServer(opts = {}) {
       // Forensics: History
       if (method === 'GET' && pathname === '/api/forensics/history') {
         const filters = parseFilters(reqUrl.searchParams);
-        if (!loopback) {
-          filters.privacyMask = true;
-          filters.maskAccountIdDirectly = true;
-        }
         const result = dbApi.listForensicCaptures(db, filters);
         sendJson(res, 200, {
           captures: result.items,
@@ -2481,7 +2458,6 @@ export async function startServer(opts = {}) {
       // Export CSV / JSON
       if (method === 'GET' && pathname === '/api/export') {
         const filters = parseFilters(reqUrl.searchParams);
-        if (!loopback) filters.privacyMask = true;
         const format = String(reqUrl.searchParams.get('format') || 'json').toLowerCase() === 'csv'
           ? 'csv'
           : 'json';
@@ -2513,7 +2489,7 @@ export async function startServer(opts = {}) {
         console.error('[wiretok:server:request]', err?.message || err);
       }
       const detail = status >= 500 ? 'Internal Server Error' : err?.message || 'Bad Request';
-      sendProblem(res, status, status >= 500 ? 'Internal Server Error' : 'Bad Request', detail);
+      sendProblem(res, status, status >= 500 ? 'Internal Server Error' : status === 409 ? 'Conflict' : 'Bad Request', detail);
     }
   };
 
