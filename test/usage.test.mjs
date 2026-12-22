@@ -2,6 +2,7 @@ import { sandbox } from './isolated-home.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { execFileSync } from 'node:child_process';
 import { runSyncAll } from '../src/collectors/index.mjs';
 import assert from 'node:assert/strict';
 import { openDatabase, closeDatabase, insertRequestBatch, getOverview, listSessions, listRequests, updateSettings, computeRequestCost, listAccounts, listModels, updateAccount, updateModel, runDedup, backfillTiming, runV04Migrations } from '../src/db/index.mjs';
@@ -231,5 +232,28 @@ export async function runUsageSuite(check) {
     for (const suffix of ['thinking', 'standard']) assert.equal(resolveModel(`future-v9-${suffix}`, known).model_id, 'future-v9');
     known.add('future-v9-thinking');
     for (const id of ['future-v9-thinking', 'future-v9-free', 'next-v10-thinking']) assert.equal(resolveModel(id, known).model_id, id);
+  });
+
+  await check('Models CLI distinguishes missing catalog rates from free rates', () => {
+    const file = path.join(sandbox, 'cli-models.sqlite');
+    const db = openDatabase(file);
+    try {
+      insertRequestBatch(db, [{ ...base, model_id: 'fixture-unknown' }]);
+      updateModel(db, 'fixture-free', { input_per_1m: 0, output_per_1m: 0 });
+    } finally { closeDatabase(db, file); }
+    const out = execFileSync(process.execPath, ['--no-warnings', 'bin/wiretok.mjs', 'models', '--db', file, '--q', 'fixture-'], { encoding: 'utf8' });
+    assert.match(out, /fixture-unknown.*--\s+--\s+--\s+1\s+Unknown/);
+    assert.match(out, /fixture-free.*\$0/);
+    assert.doesNotMatch(out, /\$(null|undefined|NaN)/);
+  });
+
+  await withDb('Calendar costs carry missing quote counts for unknown and mixed days', (db) => {
+    const missing = { ...base, model_id: 'unknown-new', created_at: '2026-03-03T02:00:00Z' };
+    insertRequestBatch(db, [missing, { ...missing, created_at: '2026-03-04T02:00:00Z', dedup_key: 'two' },
+      { ...base, created_at: '2026-03-04T04:00:00Z', dedup_key: 'three' }]);
+    const ov = getOverview(db);
+    for (const days of [ov.heatmap, ov.timeseries]) {
+      assert.deepEqual(days.map(d => [d.requests, d.unpriced_requests]), [[1, 1], [2, 1]]);
+    }
   });
 }

@@ -4347,6 +4347,7 @@ export function getOverview(db, filters = {}) {
       `SELECT
          date,
          requests,
+         unpriced_requests,
          input_tokens,
          uncached_input_tokens,
          cache_read_tokens,
@@ -4360,6 +4361,7 @@ export function getOverview(db, filters = {}) {
          SELECT
            ${dayExpression} AS date,
            COUNT(*) AS requests,
+           COUNT(*) FILTER (WHERE pricing_status IN ('unknown','reported')) AS unpriced_requests,
            COALESCE(SUM(input_tokens), 0) AS input_tokens,
            COALESCE(SUM(uncached_input_tokens), 0) AS uncached_input_tokens,
            COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
@@ -4396,6 +4398,7 @@ export function getOverview(db, filters = {}) {
       date: d.date,
       count: reqs,
       requests: reqs,
+      unpriced_requests: d.unpriced_requests,
       input_tokens: inTok,
       uncached_input_tokens: uncachedIn,
       cache_read_tokens: cacheRead,
@@ -4428,6 +4431,7 @@ export function getOverview(db, filters = {}) {
     date: d.date,
     count: d.requests,
     requests: d.requests,
+    unpriced_requests: d.unpriced_requests,
     tokens: d.tokens,
     api_list_cost_usd: d.api_list_cost_usd,
     billed_cost_usd: d.billed_cost_usd,

@@ -123,6 +123,16 @@ function fmtTok(val) {
   return String(Math.round(n));
 }
 
+function fmtRate(rate) {
+  return Number.isFinite(rate) ? `$${rate}` : '--';
+}
+
+function fmtModelListCost(model) {
+  const cost = fmtUsd(model.api_list_cost_usd);
+  if (!model.unpriced_requests) return cost;
+  return model.unpriced_requests === model.requests ? 'Unknown' : `${cost} (partial)`;
+}
+
 function fmtUsd(val, fx = DEFAULT_FX_USD_TRY, withTry = false) {
   const n = val == null ? NaN : Number(val);
   if (!Number.isFinite(n)) return '—';
@@ -873,11 +883,11 @@ async function main() {
             { label: 'Model', get: (m) => m.model_id },
             { label: 'Provider', get: (m) => m.provider },
             { label: 'Ctx', right: true, get: (m) => fmtTok(m.context_window || null) },
-            { label: 'In/1M', right: true, get: (m) => `$${m.input_per_1m}` },
-            { label: 'Out/1M', right: true, get: (m) => `$${m.output_per_1m}` },
-            { label: 'CR/1M', right: true, get: (m) => `$${m.cache_read_per_1m}` },
+            { label: 'In/1M', right: true, get: (m) => fmtRate(m.input_per_1m) },
+            { label: 'Out/1M', right: true, get: (m) => fmtRate(m.output_per_1m) },
+            { label: 'CR/1M', right: true, get: (m) => fmtRate(m.cache_read_per_1m) },
             { label: 'Reqs', right: true, get: (m) => fmtNum(m.requests) },
-            { label: 'API List', right: true, get: (m) => fmtUsd(m.api_list_cost_usd) },
+            { label: 'API List', right: true, get: fmtModelListCost },
             { label: 'Custom', get: (m) => (m.is_custom ? 'yes' : m.source) },
           ],
           models.slice(0, Number(flags.limit) || 60)

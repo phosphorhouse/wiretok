@@ -3,7 +3,7 @@ import { el, svg } from './dom.js';
 import { drawPath, reducedMotion } from './motion.js';
 import { showTip, hideTip, setBar, bar } from './ui.js';
 import { locale, t } from './store.js';
-import { fmtTokens, fmtInt, fmtMoney, fmtDate } from './format.js';
+import { fmtTokens, fmtInt, fmtCost, fmtDate } from './format.js';
 
 export function sparkline(values, { cls = '', height = 28 } = {}) {
   const data = (values || []).map((v) => Number(v) || 0);
@@ -109,7 +109,7 @@ export function heatmap(days, { metric = 'tokens' } = {}) {
             { class: 'mt-8' },
             el('b', null, fmtTokens(d.tokens || d.total_tokens)), ' ', t('unit.tokens'), ' · ',
             el('b', null, fmtInt(d.requests || d.count)), ' ', t('unit.requests'), ' · ',
-            el('b', null, fmtMoney(d.api_list_cost_usd))
+            el('b', null, fmtCost(d.api_list_cost_usd, d.unpriced_requests, d.requests ?? d.count))
           )
         : el('div', { class: 'mt-8 t-3' }, t('overview.noActivity'))
     );

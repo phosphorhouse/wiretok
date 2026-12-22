@@ -59,7 +59,7 @@ No cloud sync. No binary patches. Zero npm runtime packages.
 ### Reading the dashboard
 
 - Select a session in **Overview** to pin its readings. An override in **Models** or **Settings → Context & Alerts** takes precedence over the tool’s reported limit. Without either, Wiretok falls back to calibration, harness defaults or the catalog. Antigravity uses checkpoint calibration or its 512K default unless overridden. An unknown limit shows the token count without a percentage.
-- Session list cost uses the model’s API rates. Metered cost uses reported charges when available, otherwise an estimate. Fixed subscription fees belong to period totals, not individual sessions. Missing quotes show as unknown or partial rather than borrowing a similar model’s rates.
+- Session list cost uses the model’s API rates. Metered cost uses reported charges when available, otherwise an estimate. Fixed subscription fees belong to period totals, not individual sessions. For new requests, missing quotes show as unknown or partial. Upgrading does not recalculate historical estimates or token counts.
 - Cached input and reasoning are counted once. Cache share is reads divided by all input, including cache writes. The activity calendar groups requests by the browser’s local date.
 
 ## Highlights from v0.3
@@ -207,7 +207,7 @@ node --no-warnings bin/wiretok.mjs web --port 19840      # Launch local dashboar
 
 **Genel Bakış** ekranında bir oturum seçerek değerlerini sabitleyin. **Modeller** veya **Ayarlar** bölümünde belirlediğiniz sınır, aracın bildirdiği sınırdan önceliklidir. İkisi de yoksa kalibrasyon, araç varsayılanı veya model kataloğu kullanılır. Antigravity için özel bir sınır yoksa kalibrasyon veya 512K varsayılanı kullanılır. Sınır bilinmiyorsa yüzde gösterilmez.
 
-Oturumun liste tutarı API tarifesine göre hesaplanır. Kullanım tutarı için varsa sağlayıcının bildirdiği ücret, yoksa tahmin kullanılır. Sabit abonelik ücretleri yalnızca dönem toplamına eklenir. Eksik fiyatlar bilinmeyen veya kısmi tutar olarak gösterilir. Önbelleğe alınan girdi ve akıl yürütme tokenları bir kez sayılır. Önbellek oranı, okunan tokenların yazmalar dahil tüm girdiye oranıdır. Takvim tarayıcının yerel saat dilimini kullanır.
+Oturumun liste tutarı API tarifesine göre hesaplanır. Kullanım tutarı için varsa sağlayıcının bildirdiği ücret, yoksa tahmin kullanılır. Sabit abonelik ücretleri yalnızca dönem toplamına eklenir. Yeni isteklerde eksik fiyatlar bilinmeyen veya kısmi tutar olarak gösterilir. Güncelleme eski tahminleri veya token sayılarını yeniden hesaplamaz. Önbelleğe alınan girdi ve akıl yürütme tokenları bir kez sayılır. Önbellek oranı, okunan tokenların yazmalar dahil tüm girdiye oranıdır. Takvim tarayıcının yerel saat dilimini kullanır.
 
 </details>
 
