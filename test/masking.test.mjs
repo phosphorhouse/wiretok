@@ -398,7 +398,7 @@ export async function runMaskingSuite(check) {
     });
   });
 
-  await check('Only a clear "off" opens an answer', async () => {
+  await check('Only a clear "off" opens an answer, and a masked export has no free text', async () => {
     const file = await store('switch', (db) => {
       insertRequestBatch(db, requests(6, { account_id: 'person@switch.test', session_id: 's', title: 'A quite personal title' }));
       db.prepare('UPDATE requests SET meta_json = ?').run(JSON.stringify({ note: 'A quite personal note' }));
@@ -412,8 +412,17 @@ export async function runMaskingSuite(check) {
         assert.doesNotMatch(await read('phone', `${route}${route.includes('?') ? '&' : '?'}privacyMask=0`), /person@/, route);
       }
       assert.doesNotMatch(await asked('check-in', 'yes'), /person@/);
+      for (const who of ['local', 'phone']) {
+        assert.match(await read(who, 'requests'), /quite personal title/, 'the page still shows titles');
+        const { requests: exported } = parse(await read(who, 'export?format=json'));
+        assert.deepEqual(exported.map((row) => row.title), Array(6).fill(''));
+        const csv = await read(who, 'export?format=csv');
+        assert.match(csv.split('\n')[0], /,title$/);
+        assert.doesNotMatch(csv + JSON.stringify(exported), /quite personal/);
+      }
       assert.match(await asked('export?format=csv', '0'), /quite personal title/);
     });
+    for (const format of ['csv', 'json']) assert.doesNotMatch(cli(file, 'export', '--format', format), /quite personal/);
   });
 
   await check('A paired phone gets listed fields only, a masked page at home keeps its details', async () => {

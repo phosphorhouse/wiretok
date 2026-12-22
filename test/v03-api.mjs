@@ -223,16 +223,21 @@ export async function apiCases({ check, withServer }) {
     const formulae = ['=CMD()', '+1+1', '-1+1', '@SUM()'];
     const email = 'fixtureperson@example.test';
     const workspace = '/home/private-owner/project';
-    seed(db, formulae.map(title => ({ title, workspace, account_id: email })));
+    seed(db, formulae.map(text => ({ title: text, session_id: text, workspace, account_id: email })));
     const plain = await request(url, '/api/export?format=csv&era=all&privacyMask=0');
     assert.ok(plain.includes(email) && plain.includes(workspace), 'unmasked control must contain the fixture identifiers');
     const masked = await request(url, '/api/export?format=csv&era=all&privacyMask=1');
-    const [header, ...lines] = masked.trimEnd().split('\n');
-    const columns = header.split(',');
-    const values = field => lines.map(line => line.split(',')[columns.indexOf(field)]);
-    assert.deepEqual(values('title').sort(), formulae.map(f => "'" + f).sort());
-    assert.deepEqual([...new Set(values('account_id'))], ['f***n@example.test']);
-    assert.deepEqual([...new Set(values('workspace'))], ['/home/<user>/project']);
+    const values = (csv, field) => {
+      const [header, ...lines] = csv.split('\n');
+      return lines.map(line => line.split(',')[header.split(',').indexOf(field)]).sort();
+    };
+    const neutralized = formulae.map(f => "'" + f).sort();
+    assert.deepEqual(values(plain, 'title'), neutralized);
+    assert.deepEqual(values(plain, 'session_id'), neutralized);
+    assert.deepEqual(values(masked, 'session_id'), neutralized);
+    assert.deepEqual(values(masked, 'title'), ['', '', '', ''], 'a masked export holds no free text');
+    assert.deepEqual([...new Set(values(masked, 'account_id'))], ['f***n@example.test']);
+    assert.deepEqual([...new Set(values(masked, 'workspace'))], ['/home/<user>/project']);
     assert.ok(!masked.includes(email) && !masked.includes('private-owner'));
   });
 
