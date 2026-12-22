@@ -520,6 +520,21 @@ async function streamCases(check, withServer) {
     }
   });
 
+  await check('Quota writes report clock skew and broadcast only accepted snapshots', () => withServer(async ({ url }) => {
+    const stream = await readEvents(url);
+    try {
+      const future = { account_id: 'fast-clock', captured_at: new Date(Date.now() + 60000).toISOString(), remaining_pct: 20 };
+      const post = (body, status) => request(url, '/api/quotas', { method: 'POST', body, status });
+      await post(future, 400);
+      const { value } = await post([future, { account_id: 'on-time', remaining_pct: 50 }], 200);
+      assert.equal(value.upserted, 1);
+      assert.equal(value.rejectedFuture, 1);
+      const updates = () => stream.events.filter(e => e.data.kind === 'quotas_updated');
+      await until(() => updates().length, 'Missing quota update');
+      assert.deepEqual(updates().map(e => e.data.count), [1]);
+    } finally { await stream.close(); }
+  }));
+
   await check('SSE Lab HTTP routes persist only safe profile and test fields and guard loopback writes', () => withServer(async ({ db, url }) => {
     const endpoint = { baseUrl: 'https://fixture.example/v1', model, protocol: 'chat_completions' };
     const profile = { ...endpoint, name: 'Safe profile', token: fakeCredential, apiKey: fakeCredential, api_key: fakeCredential,

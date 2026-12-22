@@ -57,6 +57,15 @@ export async function runCheckInSuite(check) {
     assert.deepEqual(quotaOutlook(db, now + 120 * 60000), []);
   });
 
+  await withDb('A fresh zero needs attention even if its reset is unknown', db => {
+    upsertQuotaSnapshots(db, [sample(-1, 0, { reset_at: null }),
+      sample(-1, 10, { reset_at: null, account_id: 'partial' }),
+      sample(-20, 0, { reset_at: null, account_id: 'old' })]);
+    const rows = quotaOutlook(db, now);
+    assert.deepEqual(rows.map(row => row.state), ['exhausted', 'unknown', 'stale']);
+    assert.ok(rows.every(row => row.reset === null && row.eta === null));
+  });
+
   await withDb('Future readings cannot block a subsequent valid quota snapshot', db => {
     upsertQuotaSnapshot(db, sample(1440, 0));
     upsertQuotaSnapshot(db, sample(-1, 21));
@@ -105,11 +114,34 @@ export async function runCheckInSuite(check) {
     } finally { source.close(); }
   });
 
+  await withDb('Undated OmniRoute imports never outrank dated observations', async db => {
+    const dbPath = path.join(sandbox, 'omni-undated.sqlite');
+    const source = new DatabaseSync(dbPath);
+    try {
+      source.exec(`CREATE TABLE provider_quota_state (connection_id, model, tokens_used, token_limit, window_start, window_reset, updated_at);
+        INSERT INTO provider_quota_state VALUES ('demo', 'fixture', 5, 100, NULL, NULL, NULL)`);
+      const sync = async expectedWrites => {
+        const result = await runSyncAll(db, { sources: ['omniroute'], dbPath, fetchLiveUsage: false });
+        assert.deepEqual(result.errors, []);
+        assert.equal(result.quotaRows, expectedWrites);
+        return db.prepare('SELECT remaining_pct FROM quota_snapshots').get().remaining_pct;
+      };
+      assert.equal(await sync(1), 95);
+      assert.deepEqual(quotaOutlook(db, Date.now()), []);
+      source.prepare('UPDATE provider_quota_state SET tokens_used = 40, updated_at = ?').run(at(-5));
+      assert.equal(await sync(1), 60);
+      source.exec('UPDATE provider_quota_state SET tokens_used = 50, updated_at = NULL');
+      assert.equal(await sync(0), 60);
+      assert.equal(quotaOutlook(db, now)[0].remaining, 60);
+    } finally { source.close(); }
+  });
+
   await withDb('Codex rate-limit frames produce a repeatable outlook without reading chat content', async db => {
     const codexSessionsDir = path.join(sandbox, 'rate-limit-fixture');
     fs.mkdirSync(codexSessionsDir, { recursive: true });
     const frames = [-30, -15, 0].map((minute, i) => JSON.stringify({ timestamp: at(minute), type: 'event_msg',
-      payload: { type: 'token_count', rate_limits: { primary: { used_percent: 60 + i * 15, ...(i ? { resets_at: at(80) } : { resets_in_seconds: 6600 }) } } } }));
+      payload: { type: 'token_count', rate_limits: { secondary: { used_percent: '  ' },
+        primary: { used_percent: 60 + i * 15, ...(i ? { resets_at: at(80) } : { resets_in_seconds: 6600 }) } } } }));
     fs.writeFileSync(path.join(codexSessionsDir, 'usage.jsonl'), frames.join('\n') + '\n');
     for (let i = 0; i < 2; i++) {
       db.exec('DELETE FROM sync_cursors');
@@ -284,6 +316,9 @@ export async function exerciseCheckIn(browser) {
       await check('quota').locator('summary').press('Space');
       await check('quota').getByText(/3 readings over 30 min/).waitFor();
       assert.match(await check('toggle').textContent(), /May run out/);
+      upsertQuotaSnapshot(srv.db, { account_id: 'empty', remaining_pct: 0 });
+      await check('refresh').click();
+      await check('toggle').getByText(/Quota exhausted/).waitFor();
       await check('inspect').click();
       assert.match(await page.getByTestId('ctx-hero').textContent(), /94%/);
       await check('range').selectOption('1');

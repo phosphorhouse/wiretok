@@ -31,8 +31,8 @@ function project(series, now) {
     state: 'learning', eta: null, pointsPerHour: null, minutes: 0, samples: 1,
   };
   if (now - last.captured_ms > 15 * MINUTE) return { ...outlook, state: 'stale' };
-  if (!last.reset_ms) return { ...outlook, state: 'unknown' };
   if (last.remaining_pct === 0) return { ...outlook, state: 'exhausted' };
+  if (!last.reset_ms) return { ...outlook, state: 'unknown' };
   // Walk backwards only through uninterrupted observations in the same reset cycle.
   let first = last;
   let drops = 0;

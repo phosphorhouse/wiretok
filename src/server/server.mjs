@@ -1288,11 +1288,14 @@ export async function startServer(opts = {}) {
             throw err;
           }
         }
-        sseHub.broadcast('sync', { kind: 'quotas_updated', count: items.length });
-        sendJson(res, 200, {
-          ok: true,
-          upserted: result?.upserted ?? result?.count ?? items.length,
-        });
+        const rejectedFuture = result?.rejectedFuture ?? 0;
+        if (rejectedFuture === items.length) {
+          sendProblem(res, 400, 'Bad Request', 'Quota captured_at is in the future. Check the source clock.');
+          return;
+        }
+        const upserted = result?.upserted ?? result?.count ?? items.length;
+        if (upserted) sseHub.broadcast('sync', { kind: 'quotas_updated', count: upserted });
+        sendJson(res, 200, { ok: true, upserted, rejectedFuture });
         return;
       }
 

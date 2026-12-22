@@ -156,7 +156,7 @@ export function num(v, d = 0) {
 }
 
 export function numOrNull(v) {
-  if (v === null || v === undefined || v === '') return null;
+  if (v == null || (typeof v === 'string' && !v.trim())) return null;
   const n = Number(v);
   return Number.isFinite(n) ? n : null;
 }

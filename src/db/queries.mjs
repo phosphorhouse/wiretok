@@ -1149,7 +1149,8 @@ const UPSERT_QUOTA_SQL = `
     raw_json = excluded.raw_json,
     meta_json = excluded.meta_json,
     updated_at = excluded.updated_at
-  WHERE COALESCE(julianday(excluded.captured_at) >= julianday(quota_snapshots.captured_at), 1)
+  -- Only replace a dated reading with another dated reading.
+  WHERE COALESCE(julianday(excluded.captured_at), -1) >= COALESCE(julianday(quota_snapshots.captured_at), -1)
     OR julianday(quota_snapshots.captured_at) > julianday(excluded.updated_at)
 `;
 
@@ -1189,14 +1190,15 @@ function buildQuotaParams(q, now, record) {
       ? JSON.stringify(q.meta_json)
       : null;
 
+  const captured = q.undated ? '' : q.captured_at || now;
   record({
     source: sourceTool, account: accountId, provider, model: modelId, window: windowKey,
-    captured: q.undated ? null : q.captured_at || now, reset: resetAt,
+    captured, reset: resetAt,
     remaining: q.is_exhausted ? 0 : remainingPct ?? (usedPercent == null ? null : 100 - usedPercent),
   });
   return [
     quotaId,
-    q.captured_at || now,
+    captured,
     sourceTool,
     accountId,
     provider,
@@ -1251,6 +1253,7 @@ export function upsertQuotaSnapshots(db, items = []) {
   const now = new Date().toISOString();
   const stmt = db.prepare(UPSERT_QUOTA_SQL);
   let upserted = 0;
+  let rejectedFuture = 0;
 
   db.exec('SAVEPOINT save_quota');
   try {
@@ -1258,7 +1261,10 @@ export function upsertQuotaSnapshots(db, items = []) {
     const record = prepareQuotaHistory(db, nowMs);
     for (const item of list) {
       if (!item || typeof item !== 'object') continue;
-      if (Date.parse(item.captured_at) > nowMs) continue;
+      if (Date.parse(item.captured_at) > nowMs) {
+        rejectedFuture++;
+        continue;
+      }
       const res = stmt.run(...buildQuotaParams(item, now, record));
       if (res.changes > 0) upserted += 1;
     }
@@ -1268,7 +1274,7 @@ export function upsertQuotaSnapshots(db, items = []) {
     throw err;
   }
 
-  return { upserted, total: list.length };
+  return { upserted, total: list.length, rejectedFuture };
 }
 
 /**

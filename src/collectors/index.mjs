@@ -226,7 +226,7 @@ function writeQuotas(db, quotas, upsertBatch, upsertSingle) {
   if (typeof upsertBatch === 'function') {
     try {
       const r = upsertBatch(db, quotas);
-      const c = typeof r === 'number' ? r : Number(r?.inserted ?? r?.updated ?? quotas.length) || quotas.length;
+      const c = typeof r === 'number' ? r : Number(r?.upserted ?? r?.inserted ?? r?.updated ?? quotas.length);
       return { count: c, ok: true };
     } catch (err) {
       debugLog(err, 'writeQuotas:batch');
