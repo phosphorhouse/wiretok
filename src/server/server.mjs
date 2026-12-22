@@ -631,15 +631,7 @@ export async function startServer(opts = {}) {
         ? detectInstalledHarnesses(settings.custom_paths || {})
         : {};
     const rowCounts = new Map(
-      db
-        .prepare(
-          `SELECT source_tool, COUNT(*) AS cnt, MAX(created_at) AS latest_at
-           FROM requests
-           WHERE merged_into_id IS NULL AND COALESCE(is_probe, 0) = 0
-           GROUP BY source_tool`
-        )
-        .all()
-        .map((r) => [r.source_tool, { cnt: Number(r.cnt || 0), latest_at: r.latest_at || null }])
+      dbApi.sourceCounts(db).map((r) => [r.source_tool, { cnt: r.requests, latest_at: r.last_seen_at }])
     );
     const cursorStats = new Map(
       db
@@ -1081,7 +1073,8 @@ export async function startServer(opts = {}) {
         }
         const days = filters.days ?? 371;
         const timeZone = reqUrl.searchParams.get('timeZone')?.slice(0, 80);
-        const ov = dbApi.getOverview(db, { ...filters, days, timeZone });
+        const view = reqUrl.searchParams.get('view') === 'dashboard' ? 'dashboard' : undefined;
+        const ov = dbApi.getOverview(db, { ...filters, days, timeZone, view });
         const settings = dbApi.getSettings(db);
         const activeSessions = ov.activeSessions || ov.activeContextSessions || [];
         const recentSessions = ov.recentSessions || [];
@@ -1091,9 +1084,11 @@ export async function startServer(opts = {}) {
           ...ov,
           era: filters.era || 'all',
           privacyMask: !loopback ? true : Boolean(ov.privacyMask ?? settings.privacyMask),
-          activeSessions,
-          recentSessions,
-          activeContextSessions: ov.activeContextSessions || activeSessions,
+          ...(view ? {} : {
+            activeSessions,
+            recentSessions,
+            activeContextSessions: ov.activeContextSessions || activeSessions,
+          }),
         });
         return;
       }
@@ -2509,6 +2504,19 @@ export async function startServer(opts = {}) {
   // Non-blocking startup sync + FX refresh + event-driven watcher / adaptive idle scheduler
   if (opts.enableSyncLoop !== false) {
     if (!syncPaused) scheduleSync(50);
+    // After an upgrade every slot is stale. Prepare the totals in short steps, so the page answers meanwhile.
+    const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    const buildIndex = () => {
+      if (closed) return;
+      let left = 0;
+      try {
+        left = dbApi.refreshUsageIndex(db, 40).left || dbApi.warmUsageIndex(db, zone);
+      } catch (err) {
+        debugLog('usageIndex', err);
+      }
+      if (left) setTimeout(buildIndex, 20).unref();
+    };
+    setTimeout(buildIndex, 20).unref();
     dbApi.syncUsdTry(db).catch((err) => debugLog('syncUsdTry', err));
     syncScheduler.start();
   }

@@ -19,6 +19,7 @@ import {
   recomputeSessionTotals,
   runDedup,
 } from './maintenance.mjs';
+import { initUsageIndex } from './usage-index.mjs';
 
 const instances = new Map();
 
@@ -359,12 +360,9 @@ export function runV03Migrations(db, now = new Date().toISOString(), opts = {}) 
   }
 
   db.exec(`
-    CREATE INDEX IF NOT EXISTS idx_requests_merged_into_id ON requests(merged_into_id);
-    CREATE INDEX IF NOT EXISTS idx_requests_is_probe ON requests(is_probe);
     CREATE INDEX IF NOT EXISTS idx_requests_dedup_sig ON requests(dedup_sig);
     CREATE INDEX IF NOT EXISTS idx_requests_response_id ON requests(response_id);
     CREATE INDEX IF NOT EXISTS idx_requests_source_created ON requests(source_tool, created_at);
-    CREATE INDEX IF NOT EXISTS idx_requests_visible_created ON requests(merged_into_id, is_probe, created_at);
   `);
 
   const insertMetaStmt = db.prepare(`
@@ -815,8 +813,6 @@ export function initSchema(db, opts = {}) {
     CREATE INDEX IF NOT EXISTS idx_requests_created_at ON requests(created_at);
     CREATE INDEX IF NOT EXISTS idx_requests_account_id ON requests(account_id);
     CREATE INDEX IF NOT EXISTS idx_requests_model_id ON requests(model_id);
-    CREATE INDEX IF NOT EXISTS idx_requests_source_tool ON requests(source_tool);
-    CREATE INDEX IF NOT EXISTS idx_requests_era ON requests(era);
     CREATE INDEX IF NOT EXISTS idx_requests_session_id ON requests(session_id);
 
     CREATE INDEX IF NOT EXISTS idx_sessions_last_event_at ON sessions(last_event_at);
@@ -840,6 +836,7 @@ export function initSchema(db, opts = {}) {
   runV02Migrations(db, now);
   runV03Migrations(db, now, opts);
   runV04Migrations(db, now, opts);
+  initUsageIndex(db);
 
   // Seed baseline November 2026 models via INSERT OR IGNORE
   const insertModelStmt = db.prepare(`

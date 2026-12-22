@@ -43,7 +43,10 @@ export {
   saveForensicCapture,
   listForensicCaptures,
   exportData,
+  sourceCounts,
 } from './queries.mjs';
+
+export { refreshUsageIndex, warmUsageIndex } from './usage-index.mjs';
 
 export {
   resolveDbFilePath,
