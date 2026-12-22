@@ -58,9 +58,12 @@ export async function runIdentitySuite(check) {
   await check('Names differ only when the model really differs', () => {
     for (const [asked, answered] of [
       ['cc/claude-opus-5-6', 'claude-opus-5-6-20261201'], ['gpt-6-astra-high', 'gpt-6-astra'],
-      ['openrouter/anthropic/claude-opus-5-6:beta', 'claude-opus-5-6'], ['gpt-5', 'gpt-5.1'], ['Gemini 4 Neon (High)', 'gemini-4-neon'],
+      ['openrouter/anthropic/claude-opus-5-6:beta', 'claude-opus-5-6'], ['claude-sonnet-4-5', 'claude-sonnet-4.5'], ['Gemini 4 Neon (High)', 'gemini-4-neon'],
+      ['gpt-6-astra', 'gpt-6-astra-2026-12-01'],
     ]) assert.equal(compareNames(asked, answered), 'same', `${asked} ${answered}`);
-    assert.equal(compareNames('claude-opus-5-6', 'claude-haiku-5-5'), 'version');
+    for (const [asked, answered] of [
+      ['claude-opus-5-6', 'claude-haiku-5-5'], ['gpt-6-astra', 'gpt-6-astra-mini'], ['gpt-5', 'gpt-5.1'], ['claude-opus-4', 'claude-opus-4-1'],
+    ]) assert.equal(compareNames(asked, answered), 'version', `${asked} ${answered}`);
     assert.equal(compareNames('claude-opus-5-6', 'gpt-6-astra'), 'maker');
     assert.equal(compareNames('my-fast-alias', 'gpt-6-astra'), null, 'an alias says nothing');
   });
